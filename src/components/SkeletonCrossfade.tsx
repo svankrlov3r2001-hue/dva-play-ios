@@ -16,7 +16,7 @@ interface SkeletonCrossfadeProps {
   style?: StyleProp<ViewStyle>;
   /** True for dynamic-height modals/sheets so the skeleton sizes the container while loading */
   intrinsicHeight?: boolean;
-  /** Keep skeleton pre-mounted in background (default true for main screens, false for intrinsicHeight) */
+  /** Keep skeleton pre-mounted in background (default false so finished overlays unmount completely) */
   keepSkeletonMounted?: boolean;
   fadeDurationMs?: number;
   backgroundColor?: string;
@@ -32,7 +32,7 @@ export function SkeletonCrossfade({
   children,
   style,
   intrinsicHeight = false,
-  keepSkeletonMounted = !intrinsicHeight,
+  keepSkeletonMounted = false,
   fadeDurationMs = 300,
   backgroundColor = COLORS.bg,
 }: SkeletonCrossfadeProps) {

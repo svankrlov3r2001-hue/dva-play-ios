@@ -1,8 +1,9 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Animated,
   Easing,
   Image,
+  PanResponder,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -18,7 +19,14 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { COLORS } from '../constants/config';
 import { fetchPopupInfoApi, toggleWishlistApi } from '../services/api';
 import { isNetworkError, reportNetworkFailure } from '../services/networkService';
+import { resolvePlayableTrailer } from '../services/trailerService';
 import { MovieItem, PopupInfo, ServerEpisodeStatus } from '../types/models';
+import { AmbientAppBackground } from './AmbientAppBackground';
+import { showUnavailableMovieAlert } from './AppAlertModal';
+import { BouncyButton } from './BouncyButton';
+import { GlassSurface } from './GlassSurface';
+import { SkeletonCrossfade } from './SkeletonCrossfade';
+import { PreviewSheetSkeleton } from './SkeletonLoaders';
 
 function getServerEpisodeBadgeStyle(status?: ServerEpisodeStatus) {
   if (status === 'incomplete') {
@@ -33,16 +41,17 @@ function getServerEpisodeBadgeStyle(status?: ServerEpisodeStatus) {
       text: styles.epStatusTextDark,
     };
   }
+  if (status === 'stopped') {
+    return {
+      box: styles.epStatusStopped,
+      text: styles.epStatusTextLight,
+    };
+  }
   return {
     box: styles.epStatusComplete,
     text: styles.epStatusTextLight,
   };
 }
-import { AmbientAppBackground } from './AmbientAppBackground';
-import { BouncyButton } from './BouncyButton';
-import { GlassSurface } from './GlassSurface';
-import { SkeletonCrossfade } from './SkeletonCrossfade';
-import { PreviewSheetSkeleton } from './SkeletonLoaders';
 
 interface PreviewSheetModalProps {
   visible: boolean;
@@ -58,7 +67,7 @@ interface PreviewSheetModalProps {
     posterUrl?: string;
     thumbnailUrl?: string;
   }) => void;
-  onOpenDetail: (videosId: number) => void;
+  onOpenDetail: (videosId: number, options?: { instant?: boolean }) => void;
 }
 
 function formatCompactResumeText(raw?: string): string {
@@ -90,19 +99,30 @@ export function PreviewSheetModal({
 }: PreviewSheetModalProps) {
   const insets = useSafeAreaInsets();
   const { width: winWidth, height: winHeight } = useWindowDimensions();
+  const fullHeight = Math.max(winHeight, 480);
   const maxSheetHeight = Math.round(Math.max(winWidth, winHeight) * 0.84);
+  const bottomPad = Math.max(24, insets.bottom + 14);
+  const defaultEstimatedBodyH = Math.min(maxSheetHeight, 480 + bottomPad);
+  const initialBaseTop = Math.max(80, fullHeight - defaultEstimatedBodyH);
+
   const [loading, setLoading] = useState(false);
   const [info, setInfo] = useState<PopupInfo | null>(null);
   const [inWishlist, setInWishlist] = useState(false);
   const [isMuted, setIsMuted] = useState(true);
   const [trailerActive, setTrailerActive] = useState(false);
+  const [handingOverToDetail, setHandingOverToDetail] = useState(false);
 
   const isOpen = visible && !obscuredByPlayer;
   const backdropOpacity = useRef(new Animated.Value(0)).current;
-  const sheetTranslateY = useRef(new Animated.Value(360)).current;
-  const sheetScaleX = useRef(new Animated.Value(0.92)).current;
-  const sheetScaleY = useRef(new Animated.Value(1.06)).current;
+  const handoverOpacity = useRef(new Animated.Value(1)).current;
+  const openTranslateY = useRef(new Animated.Value(260)).current;
+  const baseTopAnim = useRef(new Animated.Value(initialBaseTop)).current;
+  const panOffsetY = useRef(new Animated.Value(0)).current;
+  const expandProgress = useRef(new Animated.Value(0)).current;
+  const sheetScaleX = useRef(new Animated.Value(0.95)).current;
+  const sheetScaleY = useRef(new Animated.Value(1.04)).current;
   const trailerOpacity = useRef(new Animated.Value(0)).current;
+
   const isMutedRef = useRef(isMuted);
   isMutedRef.current = isMuted;
   const activeTokenRef = useRef(0);
@@ -111,15 +131,232 @@ export function PreviewSheetModal({
   const revealedRef = useRef(false);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const onOpenDetailRef = useRef(onOpenDetail);
+  onOpenDetailRef.current = onOpenDetail;
+  const videosIdRef = useRef<number | null>(videosId);
+  videosIdRef.current = videosId;
   const initialWishlistRef = useRef(Boolean(initialMovie?.in_wishlist));
   initialWishlistRef.current = Boolean(initialMovie?.in_wishlist);
   const loadedVideosIdRef = useRef<number | null>(null);
+
+  const fullHeightRef = useRef(fullHeight);
+  fullHeightRef.current = fullHeight;
+  const maxSheetHeightRef = useRef(maxSheetHeight);
+  maxSheetHeightRef.current = maxSheetHeight;
+  const hasMeasuredBodyRef = useRef(false);
+  const liveBaseTopRef = useRef(initialBaseTop);
+  const liveExpandProgRef = useRef(0);
+  const dragAnchorRestTopRef = useRef(initialBaseTop);
+  const isDraggingRef = useRef(false);
+  const expandingToDetailRef = useRef(false);
+  const handoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const handoverAnimRef = useRef<Animated.CompositeAnimation | null>(null);
+
+  useEffect(() => {
+    const subTop = baseTopAnim.addListener(({ value }) => {
+      liveBaseTopRef.current = value;
+    });
+    const subProg = expandProgress.addListener(({ value }) => {
+      liveExpandProgRef.current = value;
+    });
+    return () => {
+      baseTopAnim.removeListener(subTop);
+      expandProgress.removeListener(subProg);
+    };
+  }, [baseTopAnim, expandProgress]);
+
+  const sheetTranslateY = useRef(
+    Animated.add(baseTopAnim, Animated.add(panOffsetY, openTranslateY))
+  ).current;
+
+  const previewContentOpacity = useRef(
+    expandProgress.interpolate({
+      inputRange: [0, 0.25, 0.85, 1],
+      outputRange: [1, 0.8, 0.08, 0],
+      extrapolate: 'clamp',
+    })
+  ).current;
+
+  const handleBarOpacity = useRef(
+    expandProgress.interpolate({
+      inputRange: [0, 0.88, 1],
+      outputRange: [1, 0.72, 0],
+      extrapolate: 'clamp',
+    })
+  ).current;
+
+  const solidDetailVeilOpacity = useRef(
+    expandProgress.interpolate({
+      inputRange: [0, 0.65, 1],
+      outputRange: [0, 0.68, 1],
+      extrapolate: 'clamp',
+    })
+  ).current;
 
   const player = useVideoPlayer(null, (p) => {
     p.loop = true;
     p.muted = true;
     p.timeUpdateEventInterval = 0.25;
   });
+  const playerRef = useRef(player);
+  playerRef.current = player;
+
+  const triggerPullToDetail = useCallback(() => {
+    if (expandingToDetailRef.current) return;
+    const targetId = videosIdRef.current;
+    if (!targetId) return;
+    expandingToDetailRef.current = true;
+    isDraggingRef.current = false;
+    setHandingOverToDetail(true);
+
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+    try {
+      playerRef.current.pause();
+    } catch {}
+
+    const targetUpOffset = -Math.max(40, dragAnchorRestTopRef.current);
+    const remaining = Math.max(0, Math.min(1, 1 - liveExpandProgRef.current));
+    const finishDuration = remaining <= 0.08 ? 45 : Math.max(95, Math.round(185 * remaining));
+
+    panOffsetY.stopAnimation();
+    expandProgress.stopAnimation();
+    openTranslateY.stopAnimation();
+
+    if (handoverAnimRef.current) {
+      handoverAnimRef.current.stop();
+      handoverAnimRef.current = null;
+    }
+
+    // Start mounting & fetching MovieDetailScreen right away under the top veil
+    onOpenDetailRef.current(targetId, { instant: true });
+
+    const expandAnim = Animated.parallel([
+      Animated.timing(panOffsetY, {
+        toValue: targetUpOffset,
+        duration: finishDuration,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }),
+      Animated.timing(expandProgress, {
+        toValue: 1,
+        duration: finishDuration,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }),
+      Animated.timing(backdropOpacity, {
+        toValue: 1,
+        duration: Math.min(140, finishDuration),
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }),
+    ]);
+    handoverAnimRef.current = expandAnim;
+
+    expandAnim.start(({ finished }) => {
+      if (!finished || !expandingToDetailRef.current) return;
+      handoverTimerRef.current = setTimeout(() => {
+        handoverTimerRef.current = null;
+        const fadeAnim = Animated.timing(handoverOpacity, {
+          toValue: 0,
+          duration: 165,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        });
+        handoverAnimRef.current = fadeAnim;
+        fadeAnim.start(() => {
+          handoverAnimRef.current = null;
+          onCloseRef.current();
+        });
+      }, 45);
+    });
+  }, [backdropOpacity, expandProgress, handoverOpacity, openTranslateY, panOffsetY]);
+
+  const triggerPullToDetailRef = useRef(triggerPullToDetail);
+  triggerPullToDetailRef.current = triggerPullToDetail;
+
+  const handlePanResponder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => !expandingToDetailRef.current,
+      onMoveShouldSetPanResponder: (_, g) =>
+        !expandingToDetailRef.current &&
+        Math.abs(g.dy) > Math.abs(g.dx) &&
+        Math.abs(g.dy) > 4,
+      onPanResponderTerminationRequest: () => false,
+      onPanResponderGrant: () => {
+        if (expandingToDetailRef.current) return;
+        isDraggingRef.current = true;
+        baseTopAnim.stopAnimation((val) => {
+          dragAnchorRestTopRef.current = Math.max(40, val || liveBaseTopRef.current);
+        });
+        panOffsetY.stopAnimation();
+        expandProgress.stopAnimation();
+      },
+      onPanResponderMove: (_, g) => {
+        if (expandingToDetailRef.current) return;
+        const restTop = Math.max(40, dragAnchorRestTopRef.current);
+        if (g.dy < 0) {
+          const clampedUp = Math.min(restTop, -g.dy);
+          const prog = Math.min(1, clampedUp / restTop);
+          panOffsetY.setValue(-clampedUp);
+          expandProgress.setValue(prog);
+          if (prog >= 0.96) {
+            triggerPullToDetailRef.current();
+          }
+        } else {
+          panOffsetY.setValue(Math.min(280, g.dy));
+          expandProgress.setValue(0);
+        }
+      },
+      onPanResponderRelease: (_, g) => {
+        if (expandingToDetailRef.current) return;
+        isDraggingRef.current = false;
+        const restTop = Math.max(40, dragAnchorRestTopRef.current);
+        const pullUpRatio = g.dy < 0 ? Math.min(1, -g.dy / restTop) : 0;
+
+        if (pullUpRatio >= 0.32 || g.vy < -0.45) {
+          triggerPullToDetailRef.current();
+          return;
+        }
+        if (g.dy > 64 || g.vy > 0.55) {
+          Haptics.selectionAsync();
+          onCloseRef.current();
+          return;
+        }
+        Animated.parallel([
+          Animated.spring(panOffsetY, {
+            toValue: 0,
+            stiffness: 240,
+            damping: 22,
+            useNativeDriver: true,
+          }),
+          Animated.timing(expandProgress, {
+            toValue: 0,
+            duration: 180,
+            easing: Easing.out(Easing.cubic),
+            useNativeDriver: true,
+          }),
+        ]).start();
+      },
+      onPanResponderTerminate: () => {
+        if (expandingToDetailRef.current) return;
+        isDraggingRef.current = false;
+        Animated.parallel([
+          Animated.spring(panOffsetY, {
+            toValue: 0,
+            stiffness: 240,
+            damping: 22,
+            useNativeDriver: true,
+          }),
+          Animated.timing(expandProgress, {
+            toValue: 0,
+            duration: 180,
+            easing: Easing.out(Easing.cubic),
+            useNativeDriver: true,
+          }),
+        ]).start();
+      },
+    })
+  ).current;
 
   useEffect(() => {
     const sSub = player.addListener('statusChange', (ev) => {
@@ -162,15 +399,45 @@ export function PreviewSheetModal({
   }, [player, trailerOpacity]);
 
   useEffect(() => {
+    if (handoverTimerRef.current) {
+      clearTimeout(handoverTimerRef.current);
+      handoverTimerRef.current = null;
+    }
+    if (handoverAnimRef.current) {
+      handoverAnimRef.current.stop();
+      handoverAnimRef.current = null;
+    }
     if (isOpen) {
+      hasMeasuredBodyRef.current = false;
+      isDraggingRef.current = false;
+      expandingToDetailRef.current = false;
+      setHandingOverToDetail(false);
       backdropOpacity.stopAnimation();
-      sheetTranslateY.stopAnimation();
+      handoverOpacity.stopAnimation();
+      openTranslateY.stopAnimation();
+      baseTopAnim.stopAnimation();
+      panOffsetY.stopAnimation();
+      expandProgress.stopAnimation();
       sheetScaleX.stopAnimation();
       sheetScaleY.stopAnimation();
+
+      const freshDefaultTop = Math.max(
+        80,
+        fullHeightRef.current -
+          Math.min(maxSheetHeightRef.current, 480 + Math.max(24, insets.bottom + 14))
+      );
+      liveBaseTopRef.current = freshDefaultTop;
+      liveExpandProgRef.current = 0;
+      dragAnchorRestTopRef.current = freshDefaultTop;
+      baseTopAnim.setValue(freshDefaultTop);
+      panOffsetY.setValue(0);
+      expandProgress.setValue(0);
+      handoverOpacity.setValue(1);
       backdropOpacity.setValue(0);
-      sheetTranslateY.setValue(240);
-      sheetScaleX.setValue(0.92);
-      sheetScaleY.setValue(1.06);
+      openTranslateY.setValue(240);
+      sheetScaleX.setValue(0.95);
+      sheetScaleY.setValue(1.04);
+
       Animated.parallel([
         Animated.timing(backdropOpacity, {
           toValue: 1,
@@ -178,7 +445,7 @@ export function PreviewSheetModal({
           easing: Easing.out(Easing.cubic),
           useNativeDriver: true,
         }),
-        Animated.spring(sheetTranslateY, {
+        Animated.spring(openTranslateY, {
           toValue: 0,
           stiffness: 175,
           damping: 14,
@@ -187,7 +454,7 @@ export function PreviewSheetModal({
         }),
         Animated.sequence([
           Animated.timing(sheetScaleX, {
-            toValue: 1.025,
+            toValue: 1.018,
             duration: 175,
             easing: Easing.bezier(0.34, 1.56, 0.64, 1),
             useNativeDriver: true,
@@ -195,14 +462,14 @@ export function PreviewSheetModal({
           Animated.spring(sheetScaleX, {
             toValue: 1,
             stiffness: 190,
-            damping: 8.5,
+            damping: 9.5,
             mass: 1.05,
             useNativeDriver: true,
           }),
         ]),
         Animated.sequence([
           Animated.timing(sheetScaleY, {
-            toValue: 0.975,
+            toValue: 0.982,
             duration: 175,
             easing: Easing.bezier(0.34, 1.56, 0.64, 1),
             useNativeDriver: true,
@@ -210,21 +477,33 @@ export function PreviewSheetModal({
           Animated.spring(sheetScaleY, {
             toValue: 1,
             stiffness: 190,
-            damping: 8.5,
+            damping: 9.5,
             mass: 1.05,
             useNativeDriver: true,
           }),
         ]),
       ]).start();
     } else {
+      hasMeasuredBodyRef.current = false;
+      isDraggingRef.current = false;
+      expandingToDetailRef.current = false;
+      setHandingOverToDetail(false);
       backdropOpacity.stopAnimation();
-      sheetTranslateY.stopAnimation();
+      handoverOpacity.stopAnimation();
+      openTranslateY.stopAnimation();
+      baseTopAnim.stopAnimation();
+      panOffsetY.stopAnimation();
+      expandProgress.stopAnimation();
       sheetScaleX.stopAnimation();
       sheetScaleY.stopAnimation();
+      liveExpandProgRef.current = 0;
       backdropOpacity.setValue(0);
-      sheetTranslateY.setValue(240);
-      sheetScaleX.setValue(0.92);
-      sheetScaleY.setValue(1.06);
+      handoverOpacity.setValue(1);
+      openTranslateY.setValue(240);
+      panOffsetY.setValue(0);
+      expandProgress.setValue(0);
+      sheetScaleX.setValue(0.95);
+      sheetScaleY.setValue(1.04);
       setTrailerActive(false);
       trailerOpacity.setValue(0);
       seekAppliedRef.current = false;
@@ -234,7 +513,31 @@ export function PreviewSheetModal({
       } catch {}
       player.replaceAsync(null).catch(() => {});
     }
-  }, [isOpen, backdropOpacity, sheetTranslateY, sheetScaleX, sheetScaleY, player, trailerOpacity]);
+    return () => {
+      if (handoverTimerRef.current) {
+        clearTimeout(handoverTimerRef.current);
+        handoverTimerRef.current = null;
+      }
+      if (handoverAnimRef.current) {
+        handoverAnimRef.current.stop();
+        handoverAnimRef.current = null;
+      }
+    };
+  }, [
+    isOpen,
+    videosId,
+    insets.bottom,
+    backdropOpacity,
+    handoverOpacity,
+    openTranslateY,
+    baseTopAnim,
+    panOffsetY,
+    expandProgress,
+    sheetScaleX,
+    sheetScaleY,
+    player,
+    trailerOpacity,
+  ]);
 
   useEffect(() => {
     player.muted = isMuted;
@@ -303,9 +606,6 @@ export function PreviewSheetModal({
     const token = ++activeTokenRef.current;
     let cancelled = false;
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => {
-      controller.abort();
-    }, 3500);
 
     seekAppliedRef.current = false;
     revealedRef.current = false;
@@ -313,39 +613,22 @@ export function PreviewSheetModal({
     trailerOpacity.setValue(0);
 
     (async () => {
-      let chosenTrailer = info.url_trailer_fallback;
-      let isHls = false;
+      const resolvedTrailer = await resolvePlayableTrailer({
+        titleDot: info.title_dot,
+        hlsUrl: info.url_trailer_hls,
+        streamUrl: info.url_trailer_stream,
+        fallbackUrl: info.url_trailer_fallback,
+        serverEpisodeStatus: info.server_episode_status,
+        signal: controller.signal,
+        timeoutMs: 3500,
+      });
 
-      if (info.title_dot) {
-        try {
-          const chk = await fetch('https://dangvietanh.io.vn/check_file_trailer', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
-            body: `name_movies=${encodeURIComponent(info.title_dot)}`,
-            signal: controller.signal,
-          });
-          if (chk.ok) {
-            const cJson: any = await chk.json();
-            if (cJson && (cJson.status === 'success' || cJson.exists || cJson.status === 'ok')) {
-              chosenTrailer = info.url_trailer_hls || info.url_trailer_stream;
-              isHls = true;
-            }
-          }
-        } catch {
-          // Timeout or network issue: silently keep fallback MP4 or backdrop poster
-        } finally {
-          clearTimeout(timeoutId);
-        }
-      } else {
-        clearTimeout(timeoutId);
-      }
-
-      if (cancelled || activeTokenRef.current !== token || !chosenTrailer) return;
+      if (cancelled || activeTokenRef.current !== token || !resolvedTrailer) return;
 
       try {
         await player.replaceAsync({
-          uri: chosenTrailer,
-          contentType: isHls ? 'hls' : 'progressive',
+          uri: resolvedTrailer.uri,
+          contentType: resolvedTrailer.contentType,
         });
       } catch {
         // Keep image backdrop cleanly
@@ -355,7 +638,6 @@ export function PreviewSheetModal({
     return () => {
       cancelled = true;
       activeTokenRef.current += 1;
-      clearTimeout(timeoutId);
       controller.abort();
       try {
         player.pause();
@@ -378,19 +660,51 @@ export function PreviewSheetModal({
   const previewBackdropUri =
     info?.image_poster_image || initialMovie?.poster_url || initialMovie?.thumbnail_url || '';
 
+  const handleBodyLayout = useCallback(
+    (event: { nativeEvent: { layout: { height: number } } }) => {
+      const measuredH = Math.ceil(event.nativeEvent.layout.height || 0);
+      if (measuredH <= 0 || isDraggingRef.current || expandingToDetailRef.current) {
+        return;
+      }
+      const cappedH = Math.min(maxSheetHeight, measuredH);
+      const nextRestTop = Math.max(40, fullHeight - cappedH);
+      dragAnchorRestTopRef.current = nextRestTop;
+
+      if (!hasMeasuredBodyRef.current) {
+        hasMeasuredBodyRef.current = true;
+        liveBaseTopRef.current = nextRestTop;
+        baseTopAnim.setValue(nextRestTop);
+        return;
+      }
+
+      if (Math.abs(liveBaseTopRef.current - nextRestTop) > 1.5) {
+        Animated.timing(baseTopAnim, {
+          toValue: nextRestTop,
+          duration: 190,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        }).start();
+      }
+    },
+    [baseTopAnim, fullHeight, maxSheetHeight]
+  );
+
   if (!isOpen) {
     return null;
   }
 
   return (
-    <View style={styles.overlayRoot}>
+    <Animated.View
+      pointerEvents={handingOverToDetail ? 'none' : 'auto'}
+      style={[styles.overlayRoot, { opacity: handoverOpacity }]}
+    >
       <Animated.View style={[styles.backdrop, { opacity: backdropOpacity }]}>
         <Pressable style={StyleSheet.absoluteFill} onPress={onClose} />
         <Animated.View
           style={[
             styles.sheetAnimWrap,
             {
-              maxHeight: maxSheetHeight,
+              height: fullHeight,
               transform: [
                 { translateY: sheetTranslateY },
                 { scaleX: sheetScaleX },
@@ -402,218 +716,253 @@ export function PreviewSheetModal({
           <GlassSurface
             intensity={34}
             radius={34}
-            style={[
-              styles.sheet,
-              { maxHeight: maxSheetHeight, paddingBottom: Math.max(24, insets.bottom + 14) },
-            ]}
+            style={[styles.sheet, { height: fullHeight }]}
           >
+            <Animated.View
+              pointerEvents="none"
+              style={[styles.solidDetailVeil, { opacity: solidDetailVeilOpacity }]}
+            />
             <View pointerEvents="none" style={styles.sheetAmbientWrap}>
               <AmbientAppBackground />
             </View>
 
-            {/* Backdrop / Live Trailer Header with seamless ::before-style bottom fade */}
-            <View style={styles.mediaBox}>
-              <View pointerEvents="none" style={styles.handleBar} />
-              {previewBackdropUri ? (
-                <Image
-                  source={{ uri: previewBackdropUri }}
-                  style={StyleSheet.absoluteFill}
-                  resizeMode="cover"
-                />
-              ) : null}
-
-              {trailerActive ? (
-                <Animated.View style={[StyleSheet.absoluteFill, { opacity: trailerOpacity }]}>
-                  <VideoView
-                    player={player}
-                    style={StyleSheet.absoluteFill}
-                    contentFit="cover"
-                    nativeControls={false}
-                  />
-                </Animated.View>
-              ) : null}
-
-              <LinearGradient
-                colors={[
-                  'rgba(7,9,15,0.16)',
-                  'rgba(7,9,15,0)',
-                  'rgba(7,9,15,0.40)',
-                  'rgba(7,9,15,0.82)',
-                  COLORS.bg,
-                ]}
-                locations={[0, 0.34, 0.54, 0.82, 1]}
-                style={StyleSheet.absoluteFill}
-                pointerEvents="none"
-              />
-
-              <BouncyButton style={styles.closeBtn} onPress={onClose}>
-                <Ionicons name="close" size={20} color="#FFF" />
-              </BouncyButton>
-
-              {trailerActive ? (
-                <BouncyButton
-                  style={styles.muteBtn}
-                  onPress={() => {
-                    Haptics.selectionAsync();
-                    setIsMuted((m) => !m);
-                  }}
-                >
-                  <Ionicons
-                    name={isMuted ? 'volume-mute' : 'volume-high'}
-                    size={18}
-                    color="#FFF"
-                  />
-                </BouncyButton>
-              ) : null}
-            </View>
-
-            <LinearGradient
-              colors={[COLORS.bg, 'rgba(7,9,15,0.68)', 'rgba(7,9,15,0)']}
-              locations={[0, 0.42, 1]}
-              style={styles.mediaBottomBridge}
-              pointerEvents="none"
-            />
-
-            <SkeletonCrossfade
-              loading={loading || !info}
-              intrinsicHeight
-              backgroundColor="transparent"
-              skeleton={<PreviewSheetSkeleton active={isOpen && (loading || !info)} />}
+            <View
+              onLayout={handleBodyLayout}
+              style={[
+                styles.sheetPreviewBody,
+                { maxHeight: maxSheetHeight, paddingBottom: bottomPad },
+              ]}
             >
-              {info ? (
-                <ScrollView
-                  bounces={false}
-                  showsVerticalScrollIndicator={false}
-                  contentContainerStyle={styles.content}
+              {/* Backdrop / Live Trailer Header with seamless ::before-style bottom fade */}
+              <View style={styles.mediaBox}>
+                <Animated.View
+                  style={[StyleSheet.absoluteFill, { opacity: previewContentOpacity }]}
                 >
-                  {info.image_name && info.image_name !== 'false' ? (
+                  {previewBackdropUri ? (
                     <Image
-                      source={{ uri: info.image_name }}
-                      style={styles.logoTitleImg}
-                      resizeMode="contain"
+                      source={{ uri: previewBackdropUri }}
+                      style={StyleSheet.absoluteFill}
+                      resizeMode="cover"
                     />
-                  ) : (
-                    <Text style={styles.titleText}>{info.title}</Text>
-                  )}
-
-                  <View style={styles.metaRow}>
-                    <View style={styles.starsRow}>
-                      {[0, 1, 2, 3, 4].map((idx) => (
-                        <Ionicons
-                          key={idx}
-                          name={idx < starCount ? 'star' : 'star-outline'}
-                          size={15}
-                          color={COLORS.accentGold}
-                        />
-                      ))}
-                      {imdbVal > 0 ? (
-                        <Text style={styles.imdbText}>{imdbVal.toFixed(1)}</Text>
-                      ) : null}
-                    </View>
-                    {info.release ? (
-                      <Text style={styles.metaText}>{info.release.slice(0, 4)}</Text>
-                    ) : null}
-                    {info.runtime ? <Text style={styles.metaText}>{info.runtime}</Text> : null}
-                    <View style={styles.qualityPill}>
-                      <Text style={styles.qualityText}>{info.video_quality || 'HD'}</Text>
-                    </View>
-                    {info.server_episode_label ? (() => {
-                      const epBadge = getServerEpisodeBadgeStyle(info.server_episode_status);
-                      return (
-                        <View style={[styles.epStatusPill, epBadge.box]}>
-                          <Text style={[styles.epStatusText, epBadge.text]}>
-                            {info.server_episode_label}
-                          </Text>
-                        </View>
-                      );
-                    })() : null}
-                  </View>
-
-                  {progressPct > 0 || info.time_remaining ? (
-                    <View style={styles.progressSection}>
-                      <View style={styles.progressHeader}>
-                        <Text style={styles.progressLabel}>Tiến độ xem</Text>
-                        <Text style={styles.progressRemain}>
-                          {info.time_remaining || `${progressPct}%`}
-                        </Text>
-                      </View>
-                      <View style={styles.progressBarBg}>
-                        <View style={[styles.progressBarFill, { width: `${progressPct}%` }]} />
-                      </View>
-                    </View>
                   ) : null}
 
-                  <Text style={styles.descText} numberOfLines={4}>
-                    {info.description || 'Thưởng thức nội dung chất lượng cao trên Đặng Việt Anh.'}
-                  </Text>
-
-                  <View style={styles.actionRow}>
-                    <BouncyButton
-                      bounciness="gentle"
-                      activeOpacity={0.88}
-                      style={styles.playBtn}
-                      onPress={() => {
-                        if (!info || info.videos_id !== videosId) return;
-                        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-                        try {
-                          player.pause();
-                        } catch {}
-                        onClose();
-                        if (!info.movies_url_getlink) {
-                          onOpenDetail(info.videos_id);
-                          return;
-                        }
-                        onPlay({
-                          videosId: info.videos_id,
-                          streamCode: info.movies_url_getlink,
-                          episodeId: info.episode_id,
-                          title: info.title,
-                          posterUrl: info.image_poster_image || initialMovie?.poster_url || '',
-                          thumbnailUrl: info.image_video_thumb || initialMovie?.thumbnail_url || '',
-                        });
-                      }}
-                    >
-                      <Ionicons name="play" size={20} color="#FFF" />
-                      <Text
-                        style={styles.playBtnText}
-                        numberOfLines={1}
-                        adjustsFontSizeToFit
-                        minimumFontScale={0.78}
-                      >
-                        {formatCompactResumeText(info.viewed_information) || 'Xem ngay'}
-                      </Text>
-                    </BouncyButton>
-
-                    <BouncyButton
-                      style={styles.iconActionBtn}
-                      onPress={handleToggleWishlist}
-                    >
-                      <Ionicons
-                        name={inWishlist ? 'bookmark' : 'bookmark-outline'}
-                        size={20}
-                        color={inWishlist ? COLORS.accent : '#FFF'}
+                  {trailerActive ? (
+                    <Animated.View style={[StyleSheet.absoluteFill, { opacity: trailerOpacity }]}>
+                      <VideoView
+                        player={player}
+                        style={StyleSheet.absoluteFill}
+                        contentFit="cover"
+                        nativeControls={false}
                       />
-                    </BouncyButton>
+                    </Animated.View>
+                  ) : null}
 
+                  <LinearGradient
+                    colors={[
+                      'rgba(7,9,15,0.16)',
+                      'rgba(7,9,15,0)',
+                      'rgba(7,9,15,0.40)',
+                      'rgba(7,9,15,0.82)',
+                      COLORS.bg,
+                    ]}
+                    locations={[0, 0.34, 0.54, 0.82, 1]}
+                    style={StyleSheet.absoluteFill}
+                    pointerEvents="none"
+                  />
+
+                  <BouncyButton
+                    style={styles.closeBtn}
+                    onPress={() => {
+                      Haptics.selectionAsync();
+                      onClose();
+                    }}
+                  >
+                    <Ionicons name="close" size={20} color="#FFF" />
+                  </BouncyButton>
+
+                  {trailerActive ? (
                     <BouncyButton
-                      style={styles.detailBtn}
+                      style={styles.muteBtn}
                       onPress={() => {
                         Haptics.selectionAsync();
-                        onClose();
-                        onOpenDetail(info.videos_id);
+                        setIsMuted((m) => !m);
                       }}
                     >
-                      <Ionicons name="information-circle-outline" size={20} color="#FFF" />
-                      <Text style={styles.detailBtnText}>Chi tiết</Text>
+                      <Ionicons
+                        name={isMuted ? 'volume-mute' : 'volume-high'}
+                        size={18}
+                        color="#FFF"
+                      />
                     </BouncyButton>
-                  </View>
-                </ScrollView>
-              ) : null}
-            </SkeletonCrossfade>
+                  ) : null}
+                </Animated.View>
+
+                <View
+                  style={styles.handleGrabZone}
+                  accessibilityLabel="Kéo lên để xem thông tin chi tiết phim"
+                  {...handlePanResponder.panHandlers}
+                >
+                  <Animated.View style={[styles.handleBar, { opacity: handleBarOpacity }]} />
+                </View>
+              </View>
+
+              <Animated.View
+                style={[styles.previewBodyFadeWrap, { opacity: previewContentOpacity }]}
+              >
+                <LinearGradient
+                  colors={[COLORS.bg, 'rgba(7,9,15,0.68)', 'rgba(7,9,15,0)']}
+                  locations={[0, 0.42, 1]}
+                  style={styles.mediaBottomBridge}
+                  pointerEvents="none"
+                />
+
+                <SkeletonCrossfade
+                  loading={loading || !info}
+                  intrinsicHeight
+                  style={styles.previewScrollMax}
+                  backgroundColor="transparent"
+                  skeleton={<PreviewSheetSkeleton active={isOpen && (loading || !info)} />}
+                >
+                  {info ? (
+                    <ScrollView
+                      bounces={false}
+                      showsVerticalScrollIndicator={false}
+                      style={styles.previewScrollMax}
+                      contentContainerStyle={styles.content}
+                    >
+                      {info.image_name && info.image_name !== 'false' ? (
+                        <Image
+                          source={{ uri: info.image_name }}
+                          style={styles.logoTitleImg}
+                          resizeMode="contain"
+                        />
+                      ) : (
+                        <Text style={styles.titleText}>{info.title}</Text>
+                      )}
+
+                      <View style={styles.metaRow}>
+                        <View style={styles.starsRow}>
+                          {[0, 1, 2, 3, 4].map((idx) => (
+                            <Ionicons
+                              key={idx}
+                              name={idx < starCount ? 'star' : 'star-outline'}
+                              size={15}
+                              color={COLORS.accentGold}
+                            />
+                          ))}
+                          {imdbVal > 0 ? (
+                            <Text style={styles.imdbText}>{imdbVal.toFixed(1)}</Text>
+                          ) : null}
+                        </View>
+                        {info.release ? (
+                          <Text style={styles.metaText}>{info.release.slice(0, 4)}</Text>
+                        ) : null}
+                        {info.runtime ? <Text style={styles.metaText}>{info.runtime}</Text> : null}
+                        <View style={styles.qualityPill}>
+                          <Text style={styles.qualityText}>{info.video_quality || 'HD'}</Text>
+                        </View>
+                        {info.server_episode_label ? (() => {
+                          const epBadge = getServerEpisodeBadgeStyle(info.server_episode_status);
+                          return (
+                            <View style={[styles.epStatusPill, epBadge.box]}>
+                              <Text style={[styles.epStatusText, epBadge.text]}>
+                                {info.server_episode_label}
+                              </Text>
+                            </View>
+                          );
+                        })() : null}
+                      </View>
+
+                      {progressPct > 0 || info.time_remaining ? (
+                        <View style={styles.progressSection}>
+                          <View style={styles.progressHeader}>
+                            <Text style={styles.progressLabel}>Tiến độ xem</Text>
+                            <Text style={styles.progressRemain}>
+                              {info.time_remaining || `${progressPct}%`}
+                            </Text>
+                          </View>
+                          <View style={styles.progressBarBg}>
+                            <View style={[styles.progressBarFill, { width: `${progressPct}%` }]} />
+                          </View>
+                        </View>
+                      ) : null}
+
+                      <Text style={styles.descText} numberOfLines={4}>
+                        {info.description || 'Thưởng thức nội dung chất lượng cao trên Đặng Việt Anh.'}
+                      </Text>
+
+                      <View style={styles.actionRow}>
+                        <BouncyButton
+                          bounciness="gentle"
+                          activeOpacity={0.88}
+                          style={styles.playBtn}
+                          onPress={() => {
+                            if (!info || info.videos_id !== videosId) return;
+                            if (showUnavailableMovieAlert(info.title, info.server_episode_status)) {
+                              return;
+                            }
+                            Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+                            try {
+                              player.pause();
+                            } catch {}
+                            onClose();
+                            if (!info.movies_url_getlink) {
+                              onOpenDetail(info.videos_id);
+                              return;
+                            }
+                            onPlay({
+                              videosId: info.videos_id,
+                              streamCode: info.movies_url_getlink,
+                              episodeId: info.episode_id,
+                              title: info.title,
+                              posterUrl: info.image_poster_image || initialMovie?.poster_url || '',
+                              thumbnailUrl: info.image_video_thumb || initialMovie?.thumbnail_url || '',
+                            });
+                          }}
+                        >
+                          <Ionicons name="play" size={20} color="#FFF" />
+                          <Text
+                            style={styles.playBtnText}
+                            numberOfLines={1}
+                            adjustsFontSizeToFit
+                            minimumFontScale={0.78}
+                          >
+                            {formatCompactResumeText(info.viewed_information) || 'Xem ngay'}
+                          </Text>
+                        </BouncyButton>
+
+                        <BouncyButton
+                          style={styles.iconActionBtn}
+                          onPress={handleToggleWishlist}
+                        >
+                          <Ionicons
+                            name={inWishlist ? 'bookmark' : 'bookmark-outline'}
+                            size={20}
+                            color={inWishlist ? COLORS.accent : '#FFF'}
+                          />
+                        </BouncyButton>
+
+                        <BouncyButton
+                          style={styles.detailBtn}
+                          onPress={() => {
+                            Haptics.selectionAsync();
+                            onClose();
+                            onOpenDetail(info.videos_id);
+                          }}
+                        >
+                          <Ionicons name="information-circle-outline" size={20} color="#FFF" />
+                          <Text style={styles.detailBtnText}>Chi tiết</Text>
+                        </BouncyButton>
+                      </View>
+                    </ScrollView>
+                  ) : null}
+                </SkeletonCrossfade>
+              </Animated.View>
+            </View>
           </GlassSurface>
         </Animated.View>
       </Animated.View>
-    </View>
+    </Animated.View>
   );
 }
 
@@ -625,19 +974,32 @@ const styles = StyleSheet.create({
     bottom: 0,
     left: 0,
     zIndex: 600,
+    overflow: 'hidden',
   },
   backdrop: {
     flex: 1,
     backgroundColor: 'rgba(0,0,0,0.62)',
-    justifyContent: 'flex-end',
   },
   sheetAnimWrap: {
-    width: '100%',
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
   },
   sheet: {
     backgroundColor: 'rgba(13, 10, 16, 0.72)',
     borderBottomLeftRadius: 0,
     borderBottomRightRadius: 0,
+  },
+  solidDetailVeil: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    backgroundColor: COLORS.bg,
+    borderTopLeftRadius: 34,
+    borderTopRightRadius: 34,
   },
   sheetAmbientWrap: {
     position: 'absolute',
@@ -650,20 +1012,37 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
     opacity: 0.72,
   },
-  handleBar: {
+  sheetPreviewBody: {
+    width: '100%',
+    flexShrink: 1,
+  },
+  previewBodyFadeWrap: {
+    width: '100%',
+    flexShrink: 1,
+  },
+  previewScrollMax: {
+    flexShrink: 1,
+  },
+  handleGrabZone: {
     position: 'absolute',
-    top: 10,
-    alignSelf: 'center',
-    width: 42,
+    top: 0,
+    left: 52,
+    right: 52,
+    height: 64,
+    alignItems: 'center',
+    paddingTop: 10,
+    zIndex: 12,
+  },
+  handleBar: {
+    width: 44,
     height: 4.5,
     borderRadius: 3,
-    backgroundColor: 'rgba(255,255,255,0.38)',
-    zIndex: 10,
+    backgroundColor: 'rgba(255,255,255,0.52)',
   },
   mediaBox: {
     width: '100%',
     height: 225,
-    backgroundColor: COLORS.bg,
+    backgroundColor: 'transparent',
     borderTopLeftRadius: 34,
     borderTopRightRadius: 34,
     position: 'relative',
@@ -765,6 +1144,10 @@ const styles = StyleSheet.create({
   epStatusUpcoming: {
     backgroundColor: 'rgba(250, 204, 21, 0.94)',
     borderColor: 'rgba(254, 240, 138, 0.78)',
+  },
+  epStatusStopped: {
+    backgroundColor: 'rgba(71, 85, 105, 0.92)',
+    borderColor: 'rgba(148, 163, 184, 0.52)',
   },
   epStatusText: {
     fontSize: 11,

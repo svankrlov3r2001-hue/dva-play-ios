@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   FlatList,
   Image,
@@ -154,6 +154,7 @@ export function LibraryScreen({
   const [loading, setLoading] = useState(!offlineOnlyMode);
   const [refreshing, setRefreshing] = useState(false);
   const [networkRestored, setNetworkRestored] = useState(false);
+  const lastWatchRevRef = useRef(watchProgressRevision);
 
   const activeTab = offlineOnlyMode ? 'offline' : tab;
 
@@ -177,10 +178,8 @@ export function LibraryScreen({
           void reportNetworkFailure();
         }
       } finally {
-        if (!silent) {
-          setLoading(false);
-          setRefreshing(false);
-        }
+        setLoading(false);
+        setRefreshing(false);
       }
     },
     [offlineOnlyMode]
@@ -195,7 +194,9 @@ export function LibraryScreen({
   }, [loadLibrary]);
 
   useEffect(() => {
-    if (watchProgressRevision > 0 && !offlineOnlyMode) {
+    if (watchProgressRevision === lastWatchRevRef.current) return;
+    lastWatchRevRef.current = watchProgressRevision;
+    if (!offlineOnlyMode) {
       void loadLibrary(false, true);
     }
   }, [watchProgressRevision, offlineOnlyMode, loadLibrary]);

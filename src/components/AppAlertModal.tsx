@@ -11,6 +11,7 @@ import * as Haptics from 'expo-haptics';
 import { BouncyButton } from './BouncyButton';
 import { GlassSurface, WaterDropPopupView } from './GlassSurface';
 import { COLORS } from '../constants/config';
+import { ServerEpisodeStatus } from '../types/models';
 
 export interface AppAlertButton {
   text?: string;
@@ -156,6 +157,38 @@ export function dismissCurrentAppAlert(): void {
   if (activeAlert) {
     advanceQueue();
   }
+}
+
+/**
+ * Blocks playback and displays a clear, polished notice when a movie is
+ * upcoming ("Sắp công chiếu") or discontinued ("Dừng công chiếu").
+ * Returns true if playback should be prevented.
+ */
+export function showUnavailableMovieAlert(
+  movieTitle?: string,
+  status?: ServerEpisodeStatus
+): boolean {
+  if (status !== 'upcoming' && status !== 'stopped') {
+    return false;
+  }
+  const cleanTitle = String(movieTitle || '').trim();
+  const quotedTitle = cleanTitle ? `"${cleanTitle}"` : 'này';
+  if (status === 'upcoming') {
+    showAppAlert(
+      'Sắp công chiếu',
+      `Bộ phim ${quotedTitle} sẽ được công chiếu trong thời gian sớm nhất. Vui lòng quay lại sau để thưởng thức!`,
+      [{ text: 'Đã hiểu', style: 'default' }],
+      { tone: 'info' }
+    );
+    return true;
+  }
+  showAppAlert(
+    'Đã dừng công chiếu',
+    `Bộ phim ${quotedTitle} hiện đã dừng công chiếu trên hệ thống. Rất mong bạn thông cảm, vui lòng quay lại sau hoặc lựa chọn tác phẩm khác!`,
+    [{ text: 'Đã hiểu', style: 'default' }],
+    { tone: 'warning' }
+  );
+  return true;
 }
 
 function AppAlertOverlayCard({

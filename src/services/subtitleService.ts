@@ -181,6 +181,21 @@ export const TRANSLATE_LANGUAGES: { code: string; name: string }[] = [
   { code: 'zu', name: 'Tiếng Zulu' },
 ];
 
+export const DIRECT_SUBTITLE_BASE_URL = 'https://dangvietanh.com/getlink/uploads/subtitles';
+
+function encodeSubtitleSegments(path: string): string {
+  return path
+    .split('/')
+    .map((seg) => {
+      try {
+        return encodeURIComponent(decodeURIComponent(seg));
+      } catch {
+        return encodeURIComponent(seg);
+      }
+    })
+    .join('/');
+}
+
 export function encodeSubtitlePathUrl(rawUrl: string): string {
   const clean = String(rawUrl || '').trim();
   if (!clean) return '';
@@ -195,17 +210,14 @@ export function encodeSubtitlePathUrl(rawUrl: string): string {
     const ampIdx = afterSsl.indexOf('&');
     const rawPath = ampIdx >= 0 ? afterSsl.slice(0, ampIdx) : afterSsl;
     const suffix = ampIdx >= 0 ? afterSsl.slice(ampIdx) : '';
-    const encodedPath = rawPath
-      .split('/')
-      .map((seg) => {
-        try {
-          return encodeURIComponent(decodeURIComponent(seg));
-        } catch {
-          return encodeURIComponent(seg);
-        }
-      })
-      .join('/');
-    return `${beforeSsl}${encodedPath}${suffix}`;
+    return `${beforeSsl}${encodeSubtitleSegments(rawPath)}${suffix}`;
+  }
+  const directMarker = '/getlink/uploads/subtitles/';
+  const directIdx = clean.indexOf(directMarker);
+  if (directIdx >= 0) {
+    const originAndPrefix = clean.slice(0, directIdx + directMarker.length);
+    const relPath = clean.slice(directIdx + directMarker.length);
+    return `${originAndPrefix}${encodeSubtitleSegments(relPath)}`;
   }
   try {
     return encodeURI(clean);
@@ -215,18 +227,22 @@ export function encodeSubtitlePathUrl(rawUrl: string): string {
 }
 
 export function buildSubtitleUrls(serverFileKey?: string): { vnUrl: string; enUrl: string } {
-  const cleanKey = String(serverFileKey || '').replace(/\.(mp4|m3u8)$/i, '').trim();
+  const cleanKey = String(serverFileKey || '')
+    .replace(/\.(mp4|m3u8)$/i, '')
+    .replace(/_vi$/i, '')
+    .trim();
   if (!cleanKey) return { vnUrl: '', enUrl: '' };
   const theloai =
     cleanKey.includes('.Tập.') || /[.\s]T[ậâa]p/i.test(cleanKey) ? 'Phim.Bộ' : 'Phim.Lẻ';
   const baseCode = cleanKey.split(/[.\s]T[ậâa]p/i)[0] || cleanKey.replace(/\.Tập\..*$/, '');
+  const fileName = `${cleanKey}.vtt`;
   return {
-    vnUrl: encodeSubtitlePathUrl(
-      `https://sub.dangvietanh.com/dashboard?ssl=${theloai}/${baseCode}/Subtitle/VN/${cleanKey}.vtt&dtpd=0&vtpd=80&vtpdtt=0`
-    ),
-    enUrl: encodeSubtitlePathUrl(
-      `https://sub.dangvietanh.com/dashboard?ssl=${theloai}/${baseCode}/Subtitle/EN/${cleanKey}.vtt&dtpd=0&vtpd=80&vtpdtt=0`
-    ),
+    vnUrl: `${DIRECT_SUBTITLE_BASE_URL}/${[theloai, baseCode, 'Subtitle', 'VN', fileName]
+      .map(encodeURIComponent)
+      .join('/')}`,
+    enUrl: `${DIRECT_SUBTITLE_BASE_URL}/${[theloai, baseCode, 'Subtitle', 'EN', fileName]
+      .map(encodeURIComponent)
+      .join('/')}`,
   };
 }
 
@@ -471,7 +487,25 @@ export async function loadDualSubtitles(opts: {
   const vnUrl = constructed.vnUrl || resolvedVn || resolvedSubtitles[0]?.url || '';
   const enUrl = constructed.enUrl || resolvedEn || '';
 
-  // Prefer local offline VTT files when available (unless explicitly busting remote cache if offline file missing)
+  // TEMP TEST MODE: Read remote HTTPS direct `.vtt` files first (bypassing Priority 1 offline cache)
+  // to verify direct subtitle loading & PiP subtitles without dashboard.php.
+  // Restore Priority 1 (offline) -> 2 (direct/constructed) -> 3 (resolved) after verification.
+  if (vnUrl || enUrl) {
+    const [vnRaw, enRaw] = await Promise.all([
+      fetchTextSafe(vnUrl, bustCache),
+      fetchTextSafe(enUrl, bustCache),
+    ]);
+    if (vnRaw || enRaw) {
+      return {
+        vnCues: parseVttCues(vnRaw),
+        enCues: parseVttCues(enRaw),
+        vnUrl,
+        enUrl,
+      };
+    }
+  }
+
+  // Fallback to local offline VTT files when remote direct files are unreachable
   if (offlineItem?.subtitles && offlineItem.subtitles.length > 0) {
     const localVn = offlineItem.subtitles.find((s) => s.lang === 'vi') || offlineItem.subtitles[0];
     const localEn = offlineItem.subtitles.find((s) => s.lang === 'en');
@@ -489,13 +523,9 @@ export async function loadDualSubtitles(opts: {
     }
   }
 
-  const [vnRaw, enRaw] = await Promise.all([
-    fetchTextSafe(vnUrl, bustCache),
-    fetchTextSafe(enUrl, bustCache),
-  ]);
   return {
-    vnCues: parseVttCues(vnRaw),
-    enCues: parseVttCues(enRaw),
+    vnCues: [],
+    enCues: [],
     vnUrl,
     enUrl,
   };
@@ -553,18 +583,39 @@ export function getAdaptiveVoiceForTime(
   return 'google';
 }
 
+export const TTS_SERVER_REQUEST_SPEED = 1;
+
+export function cleanTtsSpokenText(text: string): string {
+  return String(text || '')
+    .replace(/<[^>]*>/g, '')
+    .replace(/\n/g, ' ')
+    .replace(/[\[\]♪=]/g, '')
+    .replace(/\.{2,}/g, '')
+    .replace(/!+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function mapRequiredSpeedToStep(requiredSpeed: number): number {
+  if (!Number.isFinite(requiredSpeed) || requiredSpeed <= 1.05) {
+    return 1;
+  }
+  if (requiredSpeed <= 1.25) {
+    return 1.15;
+  }
+  if (requiredSpeed <= 1.5) {
+    return 1.35;
+  }
+  if (requiredSpeed <= 1.8) {
+    return 1.6;
+  }
+  return 1.85;
+}
+
 export function estimateNaturalTtsDurationSec(cleanText: string): number {
-  const normalized = String(cleanText || '').replace(/\s+/g, ' ').trim();
-  if (!normalized) return 0.75;
-  const words = normalized.split(' ').filter(Boolean).length;
-  const chars = normalized.length;
-  const punctuationPauses = (normalized.match(/[,;:.!?…]/g) || []).length;
-  const byWords = words * 0.285;
-  const byChars = chars / 14.5;
-  return Math.max(
-    0.75,
-    Math.max(byWords, byChars) * 0.92 + Math.min(punctuationPauses, 4) * 0.14 + 0.25
-  );
+  const normalized = cleanTtsSpokenText(cleanText);
+  if (!normalized) return 0.5;
+  return Math.max(0.35, normalized.length / 15);
 }
 
 export function findNextSpeakableCue(
@@ -588,45 +639,33 @@ export function computeCueSpeechWindowSec(opts: {
   nextCueStart?: number | null;
   videoPlaybackRate?: number;
 }): number {
-  const cueDur = Math.max(0.4, opts.cueEnd + (opts.extendSec || 0) - opts.cueStart);
-  const maxBorrowSec = 1.8;
-  const breathMarginSec = 0.12;
-  let usableVideoSec: number;
+  const rawDur = Math.max(0.25, opts.cueEnd + (opts.extendSec || 0) - opts.cueStart);
+  let usableVideoSec = rawDur;
   if (typeof opts.nextCueStart === 'number' && opts.nextCueStart > opts.cueStart) {
-    const roomToNext = Math.max(0.4, opts.nextCueStart - opts.cueStart - breathMarginSec);
-    usableVideoSec = Math.min(cueDur + maxBorrowSec, Math.max(cueDur * 0.85, roomToNext));
-  } else {
-    usableVideoSec = cueDur + maxBorrowSec;
+    const roomToNext = Math.max(0.25, opts.nextCueStart - opts.cueStart);
+    usableVideoSec = Math.min(rawDur, roomToNext);
   }
   const videoRate = Math.max(0.5, Math.min(2.0, opts.videoPlaybackRate || 1.0));
   return usableVideoSec / videoRate;
 }
 
+/**
+ * Mirrors web `subtitleUI/script.js` stepped speed curve (`1, 1.15, 1.35, 1.60, 1.85`)
+ * and applies playback speed directly inside the iOS app (`AVPlayer` with pitch preservation)
+ * while fetching clean `speed=1` MP3 audio from `tts_proxy.php` (zero server ffmpeg dependency).
+ */
 export function calculateTtsSpeed(
   cleanText: string,
-  speechWindowSec: number,
-  effectiveVoice: 'hoaimy' | 'namminh' | 'google'
+  subDurationSec: number,
+  effectiveVoice?: 'hoaimy' | 'namminh' | 'google'
 ): number {
-  if (!cleanText || speechWindowSec <= 0) return 1;
-
-  // Google voice returns clean native high-bitrate MP3 only at speed=1;
-  // gentle speed matching is performed locally via AVPlayer preservesPitch=true.
-  if (effectiveVoice === 'google') {
-    return 1;
-  }
-
-  const safeWindow = Math.max(1.4, speechWindowSec);
-  const estDur = estimateNaturalTtsDurationSec(cleanText);
-  const requiredSpeed = estDur / safeWindow;
-
-  if (cleanText.trim().length <= 18) {
-    return requiredSpeed > 1.22 ? 1.1 : 1;
-  }
-
-  if (requiredSpeed <= 1.06) return 1;
-  if (requiredSpeed <= 1.18) return 1.1;
-  if (requiredSpeed <= 1.32) return 1.2;
-  return 1.25;
+  void effectiveVoice;
+  const cleaned = cleanTtsSpokenText(cleanText);
+  if (!cleaned || subDurationSec <= 0) return 1;
+  const expectedDuration = cleaned.length / 15;
+  const safeSubDuration = Math.max(0.1, subDurationSec - 0.1);
+  const requiredSpeed = expectedDuration / safeSubDuration;
+  return mapRequiredSpeedToStep(requiredSpeed);
 }
 
 export function computeLocalTtsPlaybackRate(opts: {
@@ -635,20 +674,18 @@ export function computeLocalTtsPlaybackRate(opts: {
   effectiveVoice: 'hoaimy' | 'namminh' | 'google';
   serverSpeed: number;
   videoPlaybackRate?: number;
+  alreadyPlayedSec?: number;
 }): number {
-  void opts.serverSpeed;
-  const speechDur = Math.max(0.45, opts.actualAudioDurSec - 0.16);
-  const safeWindow = Math.max(1.3, opts.availableWallSec);
-  if (speechDur <= safeWindow) return 1;
-
-  const rawRatio = speechDur / safeWindow;
-  const videoRate = Math.max(0.5, Math.min(2.0, opts.videoPlaybackRate || 1.0));
-  const videoScale = videoRate > 1.05 ? Math.min(1.18, 1 + (videoRate - 1) * 0.45) : 1;
-  const baseMax = opts.effectiveVoice === 'google' ? 1.35 : 1.2;
-  const hardCeiling = opts.effectiveVoice === 'google' ? 1.5 : 1.35;
-  const maxLocal = Math.min(hardCeiling, baseMax * videoScale);
-
-  return Math.round(Math.max(1, Math.min(maxLocal, rawRatio)) * 100) / 100;
+  void opts.effectiveVoice;
+  void opts.videoPlaybackRate;
+  const played = Math.max(0, opts.alreadyPlayedSec || 0);
+  const remainingAudioSec = Math.max(0.2, opts.actualAudioDurSec - played - 0.14);
+  const safeSubDuration = Math.max(0.1, opts.availableWallSec - 0.1);
+  const effectiveSpeed = Math.max(0.5, opts.serverSpeed || 1);
+  const normalizedSpeechSec = remainingAudioSec * effectiveSpeed;
+  const requiredSpeed = normalizedSpeechSec / safeSubDuration;
+  const targetTotalSpeed = mapRequiredSpeedToStep(requiredSpeed);
+  return Math.round((targetTotalSpeed / effectiveSpeed) * 100) / 100;
 }
 
 export function buildTtsProxyUrl(

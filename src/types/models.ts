@@ -16,7 +16,7 @@ export interface AuthCookies {
   pass_val: string;
 }
 
-export type ServerEpisodeStatus = 'complete' | 'incomplete' | 'upcoming' | 'available' | '';
+export type ServerEpisodeStatus = 'complete' | 'incomplete' | 'upcoming' | 'stopped' | 'available' | '';
 
 export interface MovieItem {
   videos_id: number;
@@ -26,6 +26,7 @@ export interface MovieItem {
   subtitle?: string;
   slug?: string;
   description?: string;
+  release?: string;
   year?: string;
   runtime?: string;
   video_quality?: string;

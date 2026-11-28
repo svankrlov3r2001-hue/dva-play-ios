@@ -19,6 +19,7 @@ import {
 import {
   buildTtsProxyUrl,
   calculateTtsSpeed,
+  cleanTtsSpokenText,
   computeAutoSubtitleLayout,
   computeCueSpeechWindowSec,
   computeLocalTtsPlaybackRate,
@@ -30,6 +31,7 @@ import {
   SUBTITLE_COLOR_PALETTE,
   SUBTITLE_FONT_OPTIONS,
   translateTextViaApi,
+  TTS_SERVER_REQUEST_SPEED,
 } from '../services/subtitleService';
 
 const TTS_START_LEAD_SEC = 0.22;
@@ -414,7 +416,7 @@ function AiVoicePlayerEngine({
       if (!cue || cue.isTop || !isSpeakableSubtitleText(cue.text)) return null;
       const lang = translateLangRef.current;
       const trans = lang ? translationCacheRef.current.get(`${lang}::${cue.text}`) : '';
-      const text = (trans || cue.text).trim();
+      const text = cleanTtsSpokenText(trans || cue.text);
       if (!isSpeakableSubtitleText(text)) return null;
       const spokenLangValue = trans && lang ? lang : 'vi';
       const effVoice = getAdaptiveVoiceForTime(voiceModeRef.current || 'adaptive', cue.start);
@@ -426,7 +428,9 @@ function AiVoicePlayerEngine({
         nextCueStart: afterCue?.start ?? null,
         videoPlaybackRate: playbackRateRef.current,
       });
-      const serverSpeed = calculateTtsSpeed(text, speechWindowSec, effVoice);
+      // Always request clean 1.0x audio from tts_proxy.php (avoiding server ffmpeg)
+      // and perform stepped speed-up locally on iOS AVPlayer with pitch preservation.
+      const serverSpeed = TTS_SERVER_REQUEST_SPEED;
       const remoteUrl = buildTtsProxyUrl(text, spokenLangValue, serverSpeed, effVoice, false);
       const prewarmUrl = buildTtsProxyUrl(text, spokenLangValue, serverSpeed, effVoice, true);
       return {
@@ -495,12 +499,14 @@ function AiVoicePlayerEngine({
 
   const computeAvailableWallSecForTask = useCallback((task: QueuedTtsTask): number => {
     const nowPos = currentTimeRef.current;
+    const fullCueEnd = task.cueEnd + extendSecRef.current;
+    const fullSubDur = Math.max(0.25, fullCueEnd - task.cueStart);
     const effectiveStart = Math.max(task.cueStart, nowPos);
-    const effectiveEnd = Math.max(task.cueEnd, effectiveStart + 0.5);
+    const effectiveEnd = Math.max(fullCueEnd, effectiveStart + Math.min(0.45, fullSubDur * 0.5));
     return computeCueSpeechWindowSec({
       cueStart: effectiveStart,
       cueEnd: effectiveEnd,
-      extendSec: extendSecRef.current,
+      extendSec: 0,
       nextCueStart: task.nextCueStart,
       videoPlaybackRate: playbackRateRef.current,
     });
@@ -514,6 +520,10 @@ function AiVoicePlayerEngine({
       onSafetyFinish: () => void
     ) => {
       if (actualAudioDurSec <= 0.2) return;
+      let playerPos = 0;
+      try {
+        playerPos = Math.max(0, player.currentTime || 0);
+      } catch {}
       const availableWallSec = computeAvailableWallSecForTask(task);
       const refinedRate = computeLocalTtsPlaybackRate({
         actualAudioDurSec,
@@ -521,16 +531,13 @@ function AiVoicePlayerEngine({
         effectiveVoice: task.effVoice,
         serverSpeed: task.serverSpeed,
         videoPlaybackRate: playbackRateRef.current,
+        alreadyPlayedSec: playerPos,
       });
       try {
         player.preservesPitch = true;
         player.playbackRate = refinedRate;
       } catch {}
 
-      let playerPos = 0;
-      try {
-        playerPos = Math.max(0, player.currentTime || 0);
-      } catch {}
       const remainingAudioWallMs = Math.max(
         250,
         ((Math.max(0.2, actualAudioDurSec - playerPos)) / Math.max(0.5, refinedRate)) * 1000
@@ -565,17 +572,11 @@ function AiVoicePlayerEngine({
       currentTaskRef.current = task;
 
       const estAudioDurSec = Math.max(
-        0.55,
+        0.35,
         estimateNaturalTtsDurationSec(task.spokenText) / Math.max(0.5, task.serverSpeed)
       );
       const initialWallSec = computeAvailableWallSecForTask(task);
-      const initialLocalRate = computeLocalTtsPlaybackRate({
-        actualAudioDurSec: estAudioDurSec,
-        availableWallSec: initialWallSec,
-        effectiveVoice: task.effVoice,
-        serverSpeed: task.serverSpeed,
-        videoPlaybackRate: playbackRateRef.current,
-      });
+      const initialLocalRate = calculateTtsSpeed(task.spokenText, initialWallSec, task.effVoice);
       const estWallMs = (estAudioDurSec / Math.max(0.5, initialLocalRate)) * 1000;
       currentFinishEstMsRef.current = Date.now() + estWallMs;
 
@@ -1064,7 +1065,12 @@ function AiVoicePlayerEngine({
       return;
     }
 
-    const cueSig = `${episodeSignature}|${reloadNonce}|${activeCue.start}|${spokenText}`;
+    const cleanSpoken = cleanTtsSpokenText(spokenText);
+    if (!isSpeakableSubtitleText(cleanSpoken)) {
+      return;
+    }
+
+    const cueSig = `${episodeSignature}|${reloadNonce}|${activeCue.start}|${cleanSpoken}`;
     if (lastSpokenSigRef.current === cueSig) return;
     lastSpokenSigRef.current = cueSig;
 
@@ -1077,13 +1083,13 @@ function AiVoicePlayerEngine({
       nextCueStart: nextCue?.start ?? null,
       videoPlaybackRate: playbackRateRef.current,
     });
-    const serverSpeed = calculateTtsSpeed(spokenText, speechWindowSec, effVoice);
-    const remoteUrl = buildTtsProxyUrl(spokenText, spokenLang, serverSpeed, effVoice, false);
+    const serverSpeed = TTS_SERVER_REQUEST_SPEED;
+    const remoteUrl = buildTtsProxyUrl(cleanSpoken, spokenLang, serverSpeed, effVoice, false);
 
     const task: QueuedTtsTask = {
       cueSig,
       cueIndex: mainVnIndex,
-      spokenText,
+      spokenText: cleanSpoken,
       spokenLang,
       effVoice,
       serverSpeed,

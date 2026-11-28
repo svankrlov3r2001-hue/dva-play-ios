@@ -1139,6 +1139,37 @@ export function PlayerModal({
 
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+  const pipSubCuesJsonRef = useRef('');
+  const syncPipSubtitleCues = useCallback(
+    (
+      nextVnCues: ParsedVttCue[],
+      nextEnCues: ParsedVttCue[],
+      mediaUrl?: string,
+      onlyForUrl = false,
+      fallbackDurationSec = 0
+    ): string => {
+      const json = buildPipCuesJsonFromData(
+        nextVnCues,
+        nextEnCues,
+        {
+          subShowVi: settingsRef.current.subShowVi,
+          subShowEn: settingsRef.current.subShowEn,
+          subReverse: settingsRef.current.subReverse,
+          subDelaySec: settingsRef.current.subDelaySec || 0,
+          subExtendSec: settingsRef.current.subExtendSec || 0,
+        },
+        fallbackDurationSec
+      );
+      if (!onlyForUrl) {
+        pipSubCuesJsonRef.current = json;
+      }
+      if (!onlyForUrl || json) {
+        setNativePipSubtitleCues(json, mediaUrl ?? (activeMediaUrlRef.current || undefined), onlyForUrl);
+      }
+      return json;
+    },
+    []
+  );
   const resolvedRef = useRef<StreamResolvedData | null>(resolved);
   resolvedRef.current = resolved;
   const paramsRef = useRef(params);
@@ -2167,15 +2198,7 @@ export function PlayerModal({
         setEnCues(dual.enCues);
         setVnSubUrl(dual.vnUrl);
         setEnSubUrl(dual.enUrl);
-        setNativePipSubtitleCues(
-          buildPipCuesJsonFromData(dual.vnCues, dual.enCues, {
-            subShowVi: settingsRef.current.subShowVi,
-            subShowEn: settingsRef.current.subShowEn,
-            subReverse: settingsRef.current.subReverse,
-            subDelaySec: settingsRef.current.subDelaySec || 0,
-            subExtendSec: settingsRef.current.subExtendSec || 0,
-          })
-        );
+        syncPipSubtitleCues(dual.vnCues, dual.enCues);
 
         const canUseInitialResume = Boolean(
           params.initialResumeSec &&
@@ -2379,15 +2402,7 @@ export function PlayerModal({
         setEnCues(dualSubs.enCues);
         setVnSubUrl(effectiveVnUrl);
         setEnSubUrl(effectiveEnUrl);
-        setNativePipSubtitleCues(
-          buildPipCuesJsonFromData(dualSubs.vnCues, dualSubs.enCues, {
-            subShowVi: settingsRef.current.subShowVi,
-            subShowEn: settingsRef.current.subShowEn,
-            subReverse: settingsRef.current.subReverse,
-            subDelaySec: settingsRef.current.subDelaySec || 0,
-            subExtendSec: settingsRef.current.subExtendSec || 0,
-          })
-        );
+        syncPipSubtitleCues(dualSubs.vnCues, dualSubs.enCues);
 
         let initialServers = buildInitialServerStates({
           serverFileKey: sfk,
@@ -2729,21 +2744,13 @@ export function PlayerModal({
       };
       preloadedNextRef.current = pkg;
 
-      const nextPipJson = buildPipCuesJsonFromData(
+      syncPipSubtitleCues(
         dual.vnCues,
         dual.enCues,
-        {
-          subShowVi: settingsRef.current.subShowVi,
-          subShowEn: settingsRef.current.subShowEn,
-          subReverse: settingsRef.current.subReverse,
-          subDelaySec: settingsRef.current.subDelaySec || 0,
-          subExtendSec: settingsRef.current.subExtendSec || 0,
-        },
+        wrapped.uri,
+        true,
         nextResolved.end_credits_sec > 30 ? nextResolved.end_credits_sec + 120 : 0
       );
-      if (nextPipJson) {
-        setNativePipSubtitleCues(nextPipJson, wrapped.uri, true);
-      }
 
       const inactive = getInactivePlayer();
       inactive.muted = true;
@@ -2965,15 +2972,7 @@ export function PlayerModal({
       setEnCues(pkg.enCues);
       setVnSubUrl(pkg.vnUrl);
       setEnSubUrl(pkg.enUrl);
-      setNativePipSubtitleCues(
-        buildPipCuesJsonFromData(pkg.vnCues, pkg.enCues, {
-          subShowVi: settingsRef.current.subShowVi,
-          subShowEn: settingsRef.current.subShowEn,
-          subReverse: settingsRef.current.subReverse,
-          subDelaySec: settingsRef.current.subDelaySec || 0,
-          subExtendSec: settingsRef.current.subExtendSec || 0,
-        })
-      );
+      syncPipSubtitleCues(pkg.vnCues, pkg.enCues, pkg.streamUrl);
       setServers(pkg.servers);
       setActiveServerId(pkg.serverId);
       activeServerIdRef.current = pkg.serverId;
@@ -3250,15 +3249,7 @@ export function PlayerModal({
       setEnCues(dual.enCues);
       setVnSubUrl(dual.vnUrl);
       setEnSubUrl(dual.enUrl);
-      setNativePipSubtitleCues(
-        buildPipCuesJsonFromData(dual.vnCues, dual.enCues, {
-          subShowVi: settingsRef.current.subShowVi,
-          subShowEn: settingsRef.current.subShowEn,
-          subReverse: settingsRef.current.subReverse,
-          subDelaySec: settingsRef.current.subDelaySec || 0,
-          subExtendSec: settingsRef.current.subExtendSec || 0,
-        })
-      );
+      syncPipSubtitleCues(dual.vnCues, dual.enCues);
       showToast(
         'Đã nạp lại phụ đề & thuyết minh',
         'Phụ đề và giọng đọc đã được đồng bộ lại',
@@ -4793,7 +4784,6 @@ export function PlayerModal({
     enCues,
     duration,
   ]);
-  const pipSubCuesJsonRef = useRef('');
   pipSubCuesJsonRef.current = pipSubCuesJson;
 
   useEffect(() => {

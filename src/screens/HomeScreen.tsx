@@ -152,6 +152,7 @@ export function HomeScreen({
   const viewportHeightRef = useRef(0);
   const revealRafRef = useRef<number | null>(null);
   const requestSeqRef = useRef(0);
+  const lastWatchRevRef = useRef(watchProgressRevision);
 
   const revealVisibleSections = useCallback((scrollY: number, viewportH: number) => {
     if (viewportH <= 0) return;
@@ -281,9 +282,9 @@ export function HomeScreen({
   }, [mode, selectedGenreId, loadData]);
 
   useEffect(() => {
-    if (watchProgressRevision > 0) {
-      void loadData(mode, selectedGenreId, false, true);
-    }
+    if (watchProgressRevision === lastWatchRevRef.current) return;
+    lastWatchRevRef.current = watchProgressRevision;
+    void loadData(mode, selectedGenreId, false, true);
   }, [watchProgressRevision, mode, selectedGenreId, loadData]);
 
   const handleToggleWishlist = async (item: MovieItem) => {

@@ -6,10 +6,10 @@ export const EXPO_UPDATES_URL = 'https://dangvietanh.com/dva_ios/api/updates.php
 
 export const APP_NAME = 'Đặng Việt Anh';
 export const APP_BUNDLE_ID = 'com.dangvietanh.dvaplay';
-export const APP_VERSION = '1.0.52';
-export const APP_VERSION_CODE = 53;
+export const APP_VERSION = '1.0.53';
+export const APP_VERSION_CODE = 54;
 export const APP_RUNTIME_VERSION = '1.0.0';
-export const APP_RELEASE_DATE = '28/11/2026';
+export const APP_RELEASE_DATE = '29/11/2026';
 
 export const MAX_AUTO_DOWNLOAD_NEXT_COUNT = 5;
 

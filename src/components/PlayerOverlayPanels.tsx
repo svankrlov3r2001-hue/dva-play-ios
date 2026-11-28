@@ -38,6 +38,12 @@ function getServerEpisodeBadgeStyle(status?: ServerEpisodeStatus) {
       text: styles.epStatusTextDark,
     };
   }
+  if (status === 'stopped') {
+    return {
+      box: styles.epStatusStopped,
+      text: styles.epStatusTextLight,
+    };
+  }
   return {
     box: styles.epStatusComplete,
     text: styles.epStatusTextLight,
@@ -923,6 +929,10 @@ const styles = StyleSheet.create({
   epStatusUpcoming: {
     backgroundColor: 'rgba(250, 204, 21, 0.94)',
     borderColor: 'rgba(254, 240, 138, 0.78)',
+  },
+  epStatusStopped: {
+    backgroundColor: 'rgba(71, 85, 105, 0.92)',
+    borderColor: 'rgba(148, 163, 184, 0.52)',
   },
   epStatusText: {
     fontSize: 11.5,

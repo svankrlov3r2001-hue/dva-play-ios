@@ -14,7 +14,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import * as Haptics from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AmbientAppBackground } from '../components/AmbientAppBackground';
-import { showAppAlert } from '../components/AppAlertModal';
+import { showAppAlert, showUnavailableMovieAlert } from '../components/AppAlertModal';
 import { BouncyButton } from '../components/BouncyButton';
 import { GlassSurface } from '../components/GlassSurface';
 import { MovieCard } from '../components/MovieCard';
@@ -53,6 +53,12 @@ function getServerEpisodeBadgeStyle(status?: ServerEpisodeStatus) {
     return {
       box: styles.epStatusUpcoming,
       text: styles.epStatusTextDark,
+    };
+  }
+  if (status === 'stopped') {
+    return {
+      box: styles.epStatusStopped,
+      text: styles.epStatusTextLight,
     };
   }
   return {
@@ -122,6 +128,7 @@ interface MovieDetailScreenProps {
   }) => void;
   onSelectRelated: (videosId: number) => void;
   obscuredByPlayer?: boolean;
+  instantEnter?: boolean;
   watchProgressRevision?: number;
 }
 
@@ -133,6 +140,7 @@ export function MovieDetailScreen({
   onOpenCastWithMovie,
   onSelectRelated,
   obscuredByPlayer = false,
+  instantEnter = false,
   watchProgressRevision = 0,
 }: MovieDetailScreenProps) {
   const insets = useSafeAreaInsets();
@@ -147,9 +155,17 @@ export function MovieDetailScreen({
   const [offlineSheetOpen, setOfflineSheetOpen] = useState(false);
   const enterAnim = useRef(new Animated.Value(0)).current;
   const detailReqSeqRef = useRef(0);
+  const lastWatchRevRef = useRef(watchProgressRevision);
+  const instantEnterRef = useRef(instantEnter);
+  instantEnterRef.current = instantEnter;
 
   useEffect(() => {
     if (visible) {
+      enterAnim.stopAnimation();
+      if (instantEnterRef.current) {
+        enterAnim.setValue(1);
+        return;
+      }
       enterAnim.setValue(0);
       Animated.timing(enterAnim, {
         toValue: 1,
@@ -216,7 +232,7 @@ export function MovieDetailScreen({
         void reportNetworkFailure();
       }
     } finally {
-      if (!silent && detailReqSeqRef.current === seq) setLoading(false);
+      if (detailReqSeqRef.current === seq) setLoading(false);
     }
   }, []);
 
@@ -227,14 +243,19 @@ export function MovieDetailScreen({
 
   useEffect(() => {
     if (visible && videosId) {
-      loadDetails(videosId, false);
+      void loadDetails(videosId, false);
     } else if (!visible) {
+      detailReqSeqRef.current += 1;
       setMovie(null);
+      setLoadError(null);
+      setLoading(true);
     }
   }, [visible, videosId, loadDetails]);
 
   useEffect(() => {
-    if (watchProgressRevision > 0 && visible && videosId) {
+    if (watchProgressRevision === lastWatchRevRef.current) return;
+    lastWatchRevRef.current = watchProgressRevision;
+    if (visible && videosId) {
       void loadDetails(videosId, true);
     }
   }, [watchProgressRevision, visible, videosId, loadDetails]);
@@ -259,6 +280,7 @@ export function MovieDetailScreen({
 
   const handlePlayPrimary = () => {
     if (!movie || movie.videos_id !== videosId) return;
+    if (showUnavailableMovieAlert(movie.title, movie.server_episode_status)) return;
     const hist = movie.watch_history;
     const defaultSeasonEps = movie.seasons?.[0]?.episodes?.length ? movie.seasons[0].episodes : movie.episodes;
     const firstEp = pickFirstEpisodeInList(defaultSeasonEps);
@@ -598,6 +620,9 @@ export function MovieDetailScreen({
                             key={ep.episodes_id}
                             style={[styles.epBtn, isActive && styles.epBtnActive]}
                             onPress={() => {
+                              if (showUnavailableMovieAlert(movie.title, movie.server_episode_status)) {
+                                return;
+                              }
                               Haptics.selectionAsync();
                               onPlay({
                                 videosId: movie.videos_id,
@@ -641,6 +666,9 @@ export function MovieDetailScreen({
                           key={src.video_file_id}
                           style={styles.epBtn}
                           onPress={() => {
+                            if (showUnavailableMovieAlert(movie.title, movie.server_episode_status)) {
+                              return;
+                            }
                             Haptics.selectionAsync();
                             onPlay({
                               videosId: movie.videos_id,
@@ -1117,6 +1145,10 @@ const styles = StyleSheet.create({
   epStatusUpcoming: {
     backgroundColor: 'rgba(250, 204, 21, 0.94)',
     borderColor: 'rgba(254, 240, 138, 0.78)',
+  },
+  epStatusStopped: {
+    backgroundColor: 'rgba(71, 85, 105, 0.92)',
+    borderColor: 'rgba(148, 163, 184, 0.52)',
   },
   epStatusText: {
     fontSize: 11,

@@ -20,6 +20,12 @@ function getServerEpisodeBadgeStyle(status?: ServerEpisodeStatus) {
       text: styles.epStatusTextDark,
     };
   }
+  if (status === 'stopped') {
+    return {
+      box: styles.epStatusStopped,
+      text: styles.epStatusTextLight,
+    };
+  }
   return {
     box: styles.epStatusComplete,
     text: styles.epStatusTextLight,
@@ -324,7 +330,12 @@ export function MovieCard({
           const epBadge = getServerEpisodeBadgeStyle(item.server_episode_status);
           return (
             <View style={[styles.epStatusBadge, epBadge.box]}>
-              <Text style={[styles.epStatusBadgeText, epBadge.text]} numberOfLines={1}>
+              <Text
+                style={[styles.epStatusBadgeText, epBadge.text]}
+                numberOfLines={1}
+                adjustsFontSizeToFit
+                minimumFontScale={0.82}
+              >
                 {item.server_episode_label}
               </Text>
             </View>
@@ -393,9 +404,9 @@ const styles = StyleSheet.create({
     zIndex: 4,
     borderRadius: 999,
     borderWidth: 1,
-    paddingHorizontal: 7,
+    paddingHorizontal: 6.5,
     paddingVertical: 2.5,
-    maxWidth: '88%',
+    maxWidth: '90%',
   },
   epStatusIncomplete: {
     backgroundColor: 'rgba(220, 38, 38, 0.88)',
@@ -409,8 +420,12 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(250, 204, 21, 0.94)',
     borderColor: 'rgba(254, 240, 138, 0.78)',
   },
+  epStatusStopped: {
+    backgroundColor: 'rgba(71, 85, 105, 0.92)',
+    borderColor: 'rgba(148, 163, 184, 0.52)',
+  },
   epStatusBadgeText: {
-    fontSize: 10,
+    fontSize: 9.5,
     fontWeight: '700',
   },
   epStatusTextLight: {

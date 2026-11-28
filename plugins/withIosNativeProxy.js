@@ -5019,7 +5019,70 @@ function patchNodeModules(projectRoot) {
     }
   }
 
-  return { fetchModuleChanged, webViewChanged, videoModuleChanged, videoViewChanged, videoPlayerItemChanged, orientationCtrlChanged };
+  const videoPlayerPath = path.join(
+    projectRoot,
+    'node_modules',
+    'expo-video',
+    'ios',
+    'VideoPlayer.swift'
+  );
+  let videoPlayerChanged = false;
+  if (fs.existsSync(videoPlayerPath)) {
+    const raw = fs.readFileSync(videoPlayerPath, 'utf8');
+    const patched = applyExpoVideoPlayerPatch(raw);
+    if (patched !== raw.replace(/\r\n/g, '\n')) {
+      fs.writeFileSync(videoPlayerPath, patched, 'utf8');
+      videoPlayerChanged = true;
+    }
+  }
+
+  return { fetchModuleChanged, webViewChanged, videoModuleChanged, videoViewChanged, videoPlayerItemChanged, videoPlayerChanged, orientationCtrlChanged };
+}
+
+function applyExpoVideoPlayerPatch(source) {
+  let content = source.replace(/\r\n/g, '\n');
+  if (content.includes('dvaPreferredPitchAlgorithm')) {
+    return content;
+  }
+
+  const preservesAnchor = `  var preservesPitch = true {
+    didSet {
+      ref.currentItem?.audioTimePitchAlgorithm = preservesPitch ? .spectral : .varispeed
+    }
+  }`;
+  if (!content.includes(preservesAnchor)) {
+    throw new Error('Could not find preservesPitch anchor in VideoPlayer.swift');
+  }
+
+  const preservesReplacement = `  private func dvaPreferredPitchAlgorithm(for item: AVPlayerItem?) -> AVAudioTimePitchAlgorithm {
+    guard preservesPitch else {
+      return .varispeed
+    }
+    if let urlAsset = item?.asset as? AVURLAsset {
+      let raw = urlAsset.url.absoluteString
+      if raw.contains("/dva_tts/") || raw.contains("tts_proxy") {
+        return .timeDomain
+      }
+    }
+    return .spectral
+  }
+
+  var preservesPitch = true {
+    didSet {
+      ref.currentItem?.audioTimePitchAlgorithm = dvaPreferredPitchAlgorithm(for: ref.currentItem)
+    }
+  }`;
+
+  content = content.replace(preservesAnchor, preservesReplacement);
+  content = content.replace(
+    'playerItem.audioTimePitchAlgorithm = preservesPitch ? .spectral : .varispeed',
+    'playerItem.audioTimePitchAlgorithm = dvaPreferredPitchAlgorithm(for: playerItem)'
+  );
+  content = content.replace(
+    'playerItem.audioTimePitchAlgorithm = self.preservesPitch ? .spectral : .varispeed',
+    'playerItem.audioTimePitchAlgorithm = self.dvaPreferredPitchAlgorithm(for: playerItem)'
+  );
+  return content;
 }
 
 /**
@@ -5042,6 +5105,7 @@ withIosNativeProxy.applyRncWebViewPatch = applyRncWebViewPatch;
 withIosNativeProxy.applyExpoVideoModulePatch = applyExpoVideoModulePatch;
 withIosNativeProxy.applyExpoVideoViewPatch = applyExpoVideoViewPatch;
 withIosNativeProxy.applyExpoVideoPlayerItemPatch = applyExpoVideoPlayerItemPatch;
+withIosNativeProxy.applyExpoVideoPlayerPatch = applyExpoVideoPlayerPatch;
 withIosNativeProxy.applyExpoOrientationControllerPatch = applyExpoOrientationControllerPatch;
 withIosNativeProxy.patchNodeModules = patchNodeModules;
 module.exports = withIosNativeProxy;

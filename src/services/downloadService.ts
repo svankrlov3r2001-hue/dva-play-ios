@@ -23,7 +23,7 @@ import {
 } from './api';
 import { buildLocalOfflineUrl, isNativePipProxySupported, setNativeBackgroundDownloadActive } from './localMediaServer';
 import { isNetworkError, isOnCellularNetwork, probeConnectivity } from './networkService';
-import { encodeSubtitlePathUrl } from './subtitleService';
+import { buildSubtitleUrls } from './subtitleService';
 
 const OFFLINE_DIR = `${FileSystem.documentDirectory ?? ''}dva_offline/`;
 const INDEX_FILE = `${FileSystem.documentDirectory ?? ''}dva_offline_index.json`;
@@ -300,21 +300,6 @@ function buildDownloadId(params: {
   const safeCode =
     String(params.stream_code || '').replace(/[^a-zA-Z0-9_-]/g, '_') || String(params.videos_id);
   return `${params.videos_id}_${params.episode_id || 0}_${safeCode}`;
-}
-
-function constructSubtitleUrl(serverFileKey: string, lang: 'vn' | 'en'): string {
-  const cleanName = serverFileKey.replace(/\.(mp4|m3u8)$/i, '').replace(/_vi$/i, '');
-  let category = 'Phim.Lẻ';
-  let movieName = cleanName;
-  if (cleanName.includes('.Tập.') || /[\.\s]T[ậâa]p/i.test(cleanName)) {
-    category = 'Phim.Bộ';
-    movieName = cleanName.split(/[\.\s]T[ậâa]p/i)[0] || cleanName;
-  }
-  const langFolder = lang === 'vn' ? 'VN' : 'EN';
-  return encodeSubtitlePathUrl(
-    'https://sub.dangvietanh.com/dashboard?ssl=' +
-      `${category}/${movieName}/Subtitle/${langFolder}/${cleanName}.vtt&dtpd=0&vtpd=80&vtpdtt=0`
-  );
 }
 
 async function ensureDir(dir = OFFLINE_DIR): Promise<void> {
@@ -1818,12 +1803,11 @@ async function downloadSubtitlesAndPoster(
     subCandidates.push(...resolvedData.subtitles);
   }
   if (serverFileKey) {
-    const vnUrl = constructSubtitleUrl(serverFileKey, 'vn');
-    const enUrl = constructSubtitleUrl(serverFileKey, 'en');
-    if (!subCandidates.some((s) => s.lang === 'vi' || s.lang === 'vn')) {
+    const { vnUrl, enUrl } = buildSubtitleUrls(serverFileKey);
+    if (vnUrl && !subCandidates.some((s) => s.lang === 'vi' || s.lang === 'vn')) {
       subCandidates.push({ label: 'Tiếng Việt', url: vnUrl, lang: 'vi' });
     }
-    if (!subCandidates.some((s) => s.lang === 'en')) {
+    if (enUrl && !subCandidates.some((s) => s.lang === 'en')) {
       subCandidates.push({ label: 'English', url: enUrl, lang: 'en' });
     }
   }

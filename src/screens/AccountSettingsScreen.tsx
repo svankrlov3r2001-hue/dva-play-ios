@@ -1644,6 +1644,18 @@ export function AccountSettingsScreen({
                       versionCode: APP_VERSION_CODE,
                       versionName: APP_VERSION,
                       date: APP_RELEASE_DATE,
+                      title: 'Thuyết Minh Bắt Nhịp Chuẩn, Khung Tải Dịu Mắt & Phụ Đề Ổn Định',
+                      changes: [
+                        'Nâng cấp tốc độ Giọng thuyết minh tự động điều chỉnh linh hoạt theo độ dài từng câu phụ đề ngay trên máy, đọc nhanh bắt kịp nhịp phim mà vẫn giữ giọng nói tự nhiên, không bị méo tiếng',
+                        'Hiển thị rõ trạng thái Sắp công chiếu và Dừng công chiếu trên thẻ phim cùng thông báo thân thiện khi chọn xem phim chưa mở chiếu',
+                        'Bổ sung thao tác kéo thanh trên bảng xem trước lên hết màn hình để mở mượt trang Chi tiết phim, giữ kiểu đóng gọn gàng và làm dịu nền khung tải gợi ý trên Trang chủ',
+                        'Tối ưu tải phụ đề trực tiếp nhanh và sạch hơn, tăng độ ổn định khi xem phim cũng như khi Thu nhỏ khung hình',
+                      ],
+                    },
+                    {
+                      versionCode: 53,
+                      versionName: '1.0.52',
+                      date: '28/11/2026',
                       title: 'Đồng Bộ Khung Tải Gợi Ý & Chuyển Cảnh Trình Phát Mượt Mà',
                       changes: [
                         'Kéo ảnh bìa và đoạn giới thiệu trong bảng xem trước thông tin phim tràn đều sát mép bo tròn trên cùng với thanh kéo gọn gàng bên trong',

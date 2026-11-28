@@ -21,7 +21,7 @@ import {
   useSafeAreaInsets,
 } from 'react-native-safe-area-context';
 import { AmbientAppBackground } from './src/components/AmbientAppBackground';
-import { AppAlertHost } from './src/components/AppAlertModal';
+import { AppAlertHost, showUnavailableMovieAlert } from './src/components/AppAlertModal';
 import { AppMenuBar, AppTabKey } from './src/components/AppMenuBar';
 import { AppUpdateModal } from './src/components/AppUpdateModal';
 import { GlassSurface } from './src/components/GlassSurface';
@@ -147,6 +147,7 @@ function RootAppContent() {
   const [previewId, setPreviewId] = useState<number | null>(null);
   const [previewMovie, setPreviewMovie] = useState<MovieItem | null>(null);
   const [detailId, setDetailId] = useState<number | null>(null);
+  const [detailInstant, setDetailInstant] = useState(false);
   const [offlineDetailId, setOfflineDetailId] = useState<number | null>(null);
   const [playerParams, setPlayerParams] = useState<PlayerLaunchParams | null>(null);
   const [playerPhase, setPlayerPhase] = useState<PlayerTransitionPhase>('idle');
@@ -695,6 +696,9 @@ function RootAppContent() {
   }, [clearTransitionTimers]);
 
   const handlePlayDirect = (item: MovieItem) => {
+    if (showUnavailableMovieAlert(item.title_primary || item.title, item.server_episode_status)) {
+      return;
+    }
     if (item.stream_code) {
       launchPlayerWithCurtain({
         videosId: item.videos_id,
@@ -850,6 +854,7 @@ function RootAppContent() {
 
   const handleCloseDetail = useCallback(() => {
     setDetailId(null);
+    setDetailInstant(false);
   }, []);
 
   const handleClosePreview = useCallback(() => {
@@ -1068,6 +1073,7 @@ function RootAppContent() {
               visible={detailId !== null}
               videosId={detailId}
               obscuredByPlayer={hidePortraitStage || playerParams !== null}
+              instantEnter={detailInstant}
               watchProgressRevision={watchProgressRevision}
               onClose={handleCloseDetail}
               onPlay={(p) => launchPlayerWithCurtain(p)}
@@ -1075,7 +1081,10 @@ function RootAppContent() {
                 setCastMovie(m);
                 setCastVisible(true);
               }}
-              onSelectRelated={(newId) => setDetailId(newId)}
+              onSelectRelated={(newId) => {
+                setDetailInstant(false);
+                setDetailId(newId);
+              }}
             />
 
             <PreviewSheetModal
@@ -1094,7 +1103,10 @@ function RootAppContent() {
                   thumbnailUrl: p.thumbnailUrl,
                 })
               }
-              onOpenDetail={(id) => setDetailId(id)}
+              onOpenDetail={(id, opts) => {
+                setDetailInstant(Boolean(opts?.instant));
+                setDetailId(id);
+              }}
             />
 
             <AccountSettingsScreen

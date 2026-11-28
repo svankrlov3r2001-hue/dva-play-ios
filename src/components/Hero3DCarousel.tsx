@@ -20,6 +20,7 @@ import { BouncyButton } from './BouncyButton';
 import { GlassSurface } from './GlassSurface';
 import { LazyImage } from './LazyImage';
 import { useShimmerProgress } from './SkeletonLoaders';
+import { resolvePlayableTrailer } from '../services/trailerService';
 
 interface Hero3DCarouselProps {
   items: MovieItem[];
@@ -348,53 +349,27 @@ export function Hero3DCarousel({
       return undefined;
     }
 
-    let resolvedUrl = '';
-    let resolvedContentType: 'hls' | 'progressive' = 'progressive';
     const abortCtrl = new AbortController();
-
-    const resolveTrailerAsync = async () => {
-      const titleDot = computeTitleDot(activeItem);
-      if (!titleDot) return;
-      try {
-        const res = await fetch('https://dangvietanh.io.vn/check_file_trailer', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
-          body: `name_movies=${encodeURIComponent(titleDot)}`,
-          signal: abortCtrl.signal,
-        });
-        if (res.ok) {
-          const json: any = await res.json();
-          if (json && json.status === 'success') {
-            const safeDot = encodeURIComponent(titleDot);
-            resolvedUrl = `https://dangvietanh.io.vn/trailer/${safeDot}/${safeDot}.m3u8`;
-            resolvedContentType = 'hls';
-            return;
-          }
-        }
-      } catch {
-        if (abortCtrl.signal.aborted) return;
-      }
-      const fallbackCode =
-        activeItem.is_tvseries === 1 ? `${titleDot}.Tập.01` : titleDot;
-      resolvedUrl = `https://dangvietanh.io.vn/?code=${encodeURIComponent(fallbackCode)}`;
-      resolvedContentType = 'progressive';
-    };
-
-    const resolverPromise = resolveTrailerAsync();
+    const resolverPromise = resolvePlayableTrailer({
+      titleDot: computeTitleDot(activeItem),
+      isTvSeries: activeItem.is_tvseries,
+      serverEpisodeStatus: activeItem.server_episode_status,
+      signal: abortCtrl.signal,
+    });
 
     // Begin buffering trailer shortly after slide settles while keeping 3D deck fanned until 1st second plays
     const preloadTimer = setTimeout(() => {
       void (async () => {
-        await resolverPromise;
-        if (sequenceTokenRef.current !== token || !isActiveRef.current || !resolvedUrl) return;
+        const resolvedTrailer = await resolverPromise;
+        if (sequenceTokenRef.current !== token || !isActiveRef.current || !resolvedTrailer) return;
         trailerTargetStartRef.current = 200;
         trailerInitialSeekDoneRef.current = false;
         trailerFirstPostSeekSecRef.current = null;
         trailerCollapseTriggeredRef.current = false;
         try {
           await trailerPlayer.replaceAsync({
-            uri: resolvedUrl,
-            contentType: resolvedContentType,
+            uri: resolvedTrailer.uri,
+            contentType: resolvedTrailer.contentType,
           });
           if (
             sequenceTokenRef.current === token &&
