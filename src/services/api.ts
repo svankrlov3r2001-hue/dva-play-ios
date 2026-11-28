@@ -46,10 +46,32 @@ async function apiRequest<T>(
     headers['Content-Type'] = 'application/json';
   }
 
-  const res = await fetch(url, {
-    ...options,
-    headers,
-  });
+  let timeoutCtrl: AbortController | null = null;
+  let timeoutId: ReturnType<typeof setTimeout> | null = null;
+  if (!options.signal) {
+    timeoutCtrl = new AbortController();
+    timeoutId = setTimeout(() => {
+      timeoutCtrl?.abort();
+    }, 12000);
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      ...options,
+      headers,
+      signal: options.signal ?? timeoutCtrl?.signal,
+    });
+  } catch (err: any) {
+    if (err?.name === 'AbortError' && timeoutCtrl) {
+      throw new Error('Kết nối máy chủ quá thời gian chờ.');
+    }
+    throw err;
+  } finally {
+    if (timeoutId !== null) {
+      clearTimeout(timeoutId);
+    }
+  }
 
   const text = await res.text();
   let json: any = null;

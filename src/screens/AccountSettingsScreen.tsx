@@ -1644,6 +1644,18 @@ export function AccountSettingsScreen({
                       versionCode: APP_VERSION_CODE,
                       versionName: APP_VERSION,
                       date: APP_RELEASE_DATE,
+                      title: 'Đồng Bộ Khung Tải Gợi Ý & Chuyển Cảnh Trình Phát Mượt Mà',
+                      changes: [
+                        'Kéo ảnh bìa và đoạn giới thiệu trong bảng xem trước thông tin phim tràn đều sát mép bo tròn trên cùng với thanh kéo gọn gàng bên trong',
+                        'Khắc phục triệt để tình trạng kẹt ở khung tải gợi ý khi mở trang Chi tiết phim và đồng bộ vị trí khung tải trùng khớp từng phần nội dung',
+                        'Căn chỉnh đồng bộ hoàn toàn vị trí khung tải gợi ý trên Trang chủ khớp với bộ thẻ phim nổi bật và danh sách phim bên dưới',
+                        'Tối ưu trình tự mở trình phát phim: chuyển nền đen, xoay ngang hoàn chỉnh rồi mới hiện khung tải gợi ý và mờ dần nhẹ nhàng vào giao diện xem phim',
+                      ],
+                    },
+                    {
+                      versionCode: 50,
+                      versionName: '1.0.49',
+                      date: '28/11/2026',
                       title: 'Hiệu Ứng Nảy Mượt Khi Chỉnh Thước Phụ Đề',
                       changes: [
                         'Khắc phục triệt để lỗi mất thanh chỉnh Kích cỡ chữ hoặc thanh Vị trí sau khi thả tay khỏi thanh kéo còn lại',

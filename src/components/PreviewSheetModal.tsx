@@ -410,10 +410,10 @@ export function PreviewSheetModal({
             <View pointerEvents="none" style={styles.sheetAmbientWrap}>
               <AmbientAppBackground />
             </View>
-            <View style={styles.handleBar} />
 
             {/* Backdrop / Live Trailer Header with seamless ::before-style bottom fade */}
             <View style={styles.mediaBox}>
+              <View pointerEvents="none" style={styles.handleBar} />
               {previewBackdropUri ? (
                 <Image
                   source={{ uri: previewBackdropUri }}
@@ -651,18 +651,18 @@ const styles = StyleSheet.create({
     opacity: 0.72,
   },
   handleBar: {
+    position: 'absolute',
+    top: 10,
     alignSelf: 'center',
     width: 42,
     height: 4.5,
     borderRadius: 3,
-    backgroundColor: 'rgba(255,255,255,0.28)',
-    marginTop: 10,
-    marginBottom: 8,
+    backgroundColor: 'rgba(255,255,255,0.38)',
     zIndex: 10,
   },
   mediaBox: {
     width: '100%',
-    height: 215,
+    height: 225,
     backgroundColor: COLORS.bg,
     borderTopLeftRadius: 34,
     borderTopRightRadius: 34,

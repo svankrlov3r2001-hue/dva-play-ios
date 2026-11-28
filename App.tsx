@@ -631,7 +631,7 @@ function RootAppContent() {
     if (playerPhase !== 'rotating') return;
     rotatingFallbackRef.current = setTimeout(() => {
       activateQueuedPlayer();
-    }, 520);
+    }, 950);
     return () => {
       if (rotatingFallbackRef.current) {
         clearTimeout(rotatingFallbackRef.current);
@@ -640,14 +640,14 @@ function RootAppContent() {
     };
   }, [playerPhase, activateQueuedPlayer]);
 
-  // Step 2 -> 3: Mount PlayerModal only after landscape bounds settle
+  // Step 2 -> 3: Mount PlayerModal only after landscape rotation animation fully settles
   useEffect(() => {
     if (playerPhase !== 'rotating') return;
     if (winWidth > winHeight) {
       if (rotatingStableRef.current) clearTimeout(rotatingStableRef.current);
       rotatingStableRef.current = setTimeout(() => {
         activateQueuedPlayer();
-      }, 60);
+      }, 340);
     }
     return () => {
       if (rotatingStableRef.current) {

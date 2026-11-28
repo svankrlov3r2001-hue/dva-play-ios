@@ -1000,6 +1000,7 @@ export function PlayerModal({
   const [firstFrameReady, setFirstFrameReady] = useState(false);
   const [renderSkeleton, setRenderSkeleton] = useState(true);
   const skeletonOpacity = useRef(new Animated.Value(0)).current;
+  const playerRevealOpacity = useRef(new Animated.Value(0)).current;
   const skeletonShownAtRef = useRef(0);
 
   const [currentTime, setCurrentTime] = useState(0);
@@ -2038,6 +2039,9 @@ export function PlayerModal({
       setNextCountdownSec(null);
       setSeekReturnSec(null);
       setFirstFrameReady(false);
+      playerRevealOpacity.stopAnimation();
+      playerRevealOpacity.setValue(0);
+      setRenderSkeleton(true);
       setIsPlaying(false);
       setIsBuffering(true);
       lastTimeAdvanceRef.current = null;
@@ -4170,18 +4174,22 @@ export function PlayerModal({
     settings.offlineDownloadConcurrency,
   ]);
 
-  // Skeleton fade animation (minimum 220ms smooth reveal, guaranteed unmount even if iOS interrupts CoreAnimation)
+  // Skeleton fade animation: black screen -> rotated -> fade in Skeleton -> crossfade Skeleton out & reveal Player
   const showPlayerSkeleton = visible && !firstFrameReady;
   useEffect(() => {
     if (!visible) {
       skeletonOpacity.stopAnimation();
       skeletonOpacity.setValue(0);
+      playerRevealOpacity.stopAnimation();
+      playerRevealOpacity.setValue(0);
       skeletonShownAtRef.current = 0;
       setRenderSkeleton(true);
       return;
     }
     if (showPlayerSkeleton) {
       let active = true;
+      playerRevealOpacity.stopAnimation();
+      playerRevealOpacity.setValue(0);
       if (skeletonShownAtRef.current === 0) {
         skeletonShownAtRef.current = Date.now();
         skeletonOpacity.stopAnimation();
@@ -4190,7 +4198,7 @@ export function PlayerModal({
       setRenderSkeleton(true);
       const fadeInAnim = Animated.timing(skeletonOpacity, {
         toValue: 1,
-        duration: 200,
+        duration: 180,
         easing: Easing.out(Easing.cubic),
         useNativeDriver: true,
       });
@@ -4208,32 +4216,43 @@ export function PlayerModal({
 
     let cancelled = false;
     let fadeOutAnim: Animated.CompositeAnimation | null = null;
-    const elapsed = skeletonShownAtRef.current > 0 ? Date.now() - skeletonShownAtRef.current : 220;
-    const waitMs = Math.max(0, 220 - elapsed);
+    const elapsed = skeletonShownAtRef.current > 0 ? Date.now() - skeletonShownAtRef.current : 320;
+    const waitMs = Math.max(0, 320 - elapsed);
 
     const finishHide = () => {
       if (cancelled) return;
       skeletonShownAtRef.current = 0;
       skeletonOpacity.stopAnimation();
       skeletonOpacity.setValue(0);
+      playerRevealOpacity.stopAnimation();
+      playerRevealOpacity.setValue(1);
       setRenderSkeleton(false);
     };
 
     const timer = setTimeout(() => {
       if (cancelled) return;
       skeletonOpacity.stopAnimation();
-      fadeOutAnim = Animated.timing(skeletonOpacity, {
-        toValue: 0,
-        duration: 260,
-        easing: Easing.out(Easing.cubic),
-        useNativeDriver: true,
-      });
+      playerRevealOpacity.stopAnimation();
+      fadeOutAnim = Animated.parallel([
+        Animated.timing(skeletonOpacity, {
+          toValue: 0,
+          duration: 320,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        }),
+        Animated.timing(playerRevealOpacity, {
+          toValue: 1,
+          duration: 320,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        }),
+      ]);
       fadeOutAnim.start(() => {
         finishHide();
       });
     }, waitMs);
 
-    const hardHideTimer = setTimeout(finishHide, waitMs + 360);
+    const hardHideTimer = setTimeout(finishHide, waitMs + 420);
 
     return () => {
       cancelled = true;
@@ -4241,8 +4260,9 @@ export function PlayerModal({
       clearTimeout(hardHideTimer);
       if (fadeOutAnim) fadeOutAnim.stop();
       skeletonOpacity.stopAnimation();
+      playerRevealOpacity.stopAnimation();
     };
-  }, [visible, showPlayerSkeleton, skeletonOpacity]);
+  }, [visible, showPlayerSkeleton, skeletonOpacity, playerRevealOpacity]);
 
   // Close cleanup
   const handleClose = useCallback(() => {
@@ -4917,6 +4937,10 @@ export function PlayerModal({
   return (
     <View style={styles.playerRoot}>
       <View style={styles.stage}>
+        <Animated.View
+          pointerEvents={showPlayerSkeleton ? 'none' : 'box-none'}
+          style={[styles.stageRevealWrap, { opacity: playerRevealOpacity }]}
+        >
         {/* Layer A */}
         <Animated.View
           pointerEvents={activeLayer === 'A' ? 'auto' : 'none'}
@@ -5963,6 +5987,7 @@ export function PlayerModal({
             ) : null}
           </View>
         ) : null}
+        </Animated.View>
 
         {/* Native iOS Modals (ALL 100% Liquid Glass radius 40, NO border) */}
         <PlayerServerPanelModal
@@ -6390,6 +6415,10 @@ const styles = StyleSheet.create({
   stage: {
     flex: 1,
     backgroundColor: '#000000',
+  },
+  stageRevealWrap: {
+    flex: 1,
+    backgroundColor: 'transparent',
   },
   layerFill: {
     position: 'absolute',

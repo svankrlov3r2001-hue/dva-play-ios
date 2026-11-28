@@ -137,6 +137,7 @@ export function MovieDetailScreen({
 }: MovieDetailScreenProps) {
   const insets = useSafeAreaInsets();
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [movie, setMovie] = useState<MovieDetail | null>(null);
   const [related, setRelated] = useState<MovieItem[]>([]);
   const [selectedSeasonIdx, setSelectedSeasonIdx] = useState(0);
@@ -166,13 +167,28 @@ export function MovieDetailScreen({
     const seq = ++detailReqSeqRef.current;
     if (!silent) {
       setLoading(true);
+      setLoadError(null);
       setMovie(null);
       setSelectedSeasonIdx(0);
       setActiveTab('episodes');
     }
     try {
-      const res = await fetchMovieDetailsApi(id);
+      const fetchWithRetry = async () => {
+        try {
+          return await fetchMovieDetailsApi(id);
+        } catch (firstErr) {
+          if (detailReqSeqRef.current !== seq || silent) throw firstErr;
+          await new Promise((resolve) => setTimeout(resolve, 800));
+          if (detailReqSeqRef.current !== seq) throw firstErr;
+          return await fetchMovieDetailsApi(id);
+        }
+      };
+      const res = await fetchWithRetry();
       if (detailReqSeqRef.current !== seq) return;
+      if (!res?.movie) {
+        throw new Error('Không tìm thấy thông tin phim.');
+      }
+      setLoadError(null);
       setMovie(res.movie);
       setRelated(res.related || []);
       setInWishlist(Boolean(res.movie?.in_wishlist));
@@ -193,10 +209,11 @@ export function MovieDetailScreen({
       }
     } catch (err: any) {
       if (detailReqSeqRef.current !== seq) return;
+      if (!silent) {
+        setLoadError(err?.message || 'Không thể tải chi tiết phim.');
+      }
       if (isNetworkError(err)) {
         void reportNetworkFailure();
-      } else if (!silent) {
-        showAppAlert('Lỗi', err?.message || 'Không thể tải chi tiết phim.');
       }
     } finally {
       if (!silent && detailReqSeqRef.current === seq) setLoading(false);
@@ -294,16 +311,16 @@ export function MovieDetailScreen({
       <AmbientAppBackground />
       <View style={styles.container}>
         <SkeletonCrossfade
-          loading={loading || !movie}
+          loading={loading}
           backgroundColor="transparent"
           skeleton={
             <View style={{ flex: 1 }}>
-              <MovieDetailSkeleton topInset={insets.top} active={visible && (loading || !movie)} />
+              <MovieDetailSkeleton topInset={insets.top} active={visible && loading} />
               <BouncyButton
                 onPress={onClose}
-                style={[styles.floatingBack, { top: insets.top + 10, zIndex: 20 }]}
+                style={[styles.floatingBack, { top: insets.top + 8, zIndex: 20 }]}
               >
-                <Ionicons name="arrow-back" size={22} color="#FFF" />
+                <Ionicons name="arrow-back" size={21} color="#FFF" />
               </BouncyButton>
             </View>
           }
@@ -704,7 +721,35 @@ export function MovieDetailScreen({
               </View>
             ) : null}
           </ScrollView>
-          ) : null}
+          ) : (
+            <View style={styles.errorStateWrap}>
+              <View style={[styles.topBar, { top: insets.top + 8 }]}>
+                <BouncyButton style={styles.roundGlassBtn} onPress={onClose}>
+                  <Ionicons name="arrow-back" size={21} color="#FFF" />
+                </BouncyButton>
+              </View>
+              <Ionicons name="cloud-offline-outline" size={44} color={COLORS.muted} />
+              <Text style={styles.errorTitle}>Không thể tải thông tin phim</Text>
+              <Text style={styles.errorDesc}>
+                {loadError || 'Vui lòng kiểm tra kết nối mạng và thử lại.'}
+              </Text>
+              <View style={styles.errorActions}>
+                <BouncyButton
+                  style={styles.retryBtn}
+                  onPress={() => {
+                    Haptics.selectionAsync();
+                    if (videosId) void loadDetails(videosId, false);
+                  }}
+                >
+                  <Ionicons name="refresh" size={17} color="#FFF" />
+                  <Text style={styles.retryBtnText}>Thử lại</Text>
+                </BouncyButton>
+                <BouncyButton style={styles.errorBackBtn} onPress={onClose}>
+                  <Text style={styles.errorBackBtnText}>Quay lại</Text>
+                </BouncyButton>
+              </View>
+            </View>
+          )}
         </SkeletonCrossfade>
         {obscuredByPlayer ? <View style={styles.playerLaunchVeil} /> : null}
         {movie ? (() => {
@@ -764,6 +809,57 @@ const styles = StyleSheet.create({
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  errorStateWrap: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 28,
+    gap: 10,
+  },
+  errorTitle: {
+    color: '#FFF',
+    fontSize: 17,
+    fontWeight: '700',
+    textAlign: 'center',
+    marginTop: 6,
+  },
+  errorDesc: {
+    color: COLORS.muted,
+    fontSize: 13.5,
+    textAlign: 'center',
+    lineHeight: 19,
+    marginBottom: 6,
+  },
+  errorActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  retryBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: COLORS.accent,
+    paddingHorizontal: 20,
+    paddingVertical: 11,
+    borderRadius: RADII.pill,
+  },
+  retryBtnText: {
+    color: '#FFF',
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  errorBackBtn: {
+    paddingHorizontal: 18,
+    paddingVertical: 11,
+    borderRadius: RADII.pill,
+    backgroundColor: 'rgba(255,255,255,0.1)',
+  },
+  errorBackBtnText: {
+    color: COLORS.textSecondary,
+    fontSize: 14,
+    fontWeight: '600',
   },
   floatingBack: {
     position: 'absolute',

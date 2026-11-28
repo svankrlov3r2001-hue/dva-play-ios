@@ -73,32 +73,28 @@ export function SkeletonCrossfade({
         contentOpacity.setValue(1);
         setRenderSkeleton(false);
       };
-      const rafId = requestAnimationFrame(() => {
-        if (cancelled) return;
-        skeletonOpacity.stopAnimation();
-        contentOpacity.stopAnimation();
-        anim = Animated.parallel([
-          Animated.timing(skeletonOpacity, {
-            toValue: 0,
-            duration: fadeDurationMs,
-            easing: Easing.out(Easing.cubic),
-            useNativeDriver: true,
-          }),
-          Animated.timing(contentOpacity, {
-            toValue: 1,
-            duration: fadeDurationMs + 40,
-            easing: Easing.out(Easing.cubic),
-            useNativeDriver: true,
-          }),
-        ]);
-        anim.start(() => {
-          finishReveal();
-        });
+      skeletonOpacity.stopAnimation();
+      contentOpacity.stopAnimation();
+      anim = Animated.parallel([
+        Animated.timing(skeletonOpacity, {
+          toValue: 0,
+          duration: fadeDurationMs,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        }),
+        Animated.timing(contentOpacity, {
+          toValue: 1,
+          duration: fadeDurationMs + 40,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        }),
+      ]);
+      anim.start(() => {
+        finishReveal();
       });
-      const fallbackTimer = setTimeout(finishReveal, fadeDurationMs + 160);
+      const fallbackTimer = setTimeout(finishReveal, fadeDurationMs + 120);
       return () => {
         cancelled = true;
-        cancelAnimationFrame(rafId);
         clearTimeout(fallbackTimer);
         if (anim) anim.stop();
         skeletonOpacity.stopAnimation();

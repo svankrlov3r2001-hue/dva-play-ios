@@ -131,58 +131,144 @@ export function HomeHubSkeleton({
   const cardH = Math.round(cardW * 1.44);
 
   return (
-    <View style={[styles.hubContainer, { paddingTop: topInset + 114 }]}>
-      <View style={[styles.skHeroStage, { height: cardH + 16 }]}>
-        <SkeletonBox
-          progress={progress}
-          width={cardW}
-          height={cardH}
-          radius={26}
-          style={[
-            styles.skHeroSide,
-            { opacity: 0.45, transform: [{ translateX: -94 }, { translateY: 12 }, { scale: 0.78 }] },
-          ]}
-        />
-        <SkeletonBox
-          progress={progress}
-          width={cardW}
-          height={cardH}
-          radius={26}
-          style={[
-            styles.skHeroSide,
-            { opacity: 0.45, transform: [{ translateX: 94 }, { translateY: 12 }, { scale: 0.78 }] },
-          ]}
-        />
-        <SkeletonBox
-          progress={progress}
-          width={cardW}
-          height={cardH}
-          radius={28}
-          style={styles.skHeroCenter}
-        />
-      </View>
+    <View style={[styles.hubContainer, { paddingTop: topInset + 104 }]}>
+      <View style={styles.skHeroShell}>
+        <View style={[styles.skHeroStage, { height: cardH + 22 }]}>
+          <SkeletonBox
+            progress={progress}
+            width={cardW}
+            height={cardH}
+            radius={24}
+            style={[
+              styles.skHeroSide,
+              {
+                opacity: 0.52,
+                zIndex: 10,
+                transform: [
+                  { translateX: -64 },
+                  { translateY: 16 },
+                  { skewY: '9deg' },
+                  { scale: 0.72 },
+                ],
+              },
+            ]}
+          />
+          <SkeletonBox
+            progress={progress}
+            width={cardW}
+            height={cardH}
+            radius={24}
+            style={[
+              styles.skHeroSide,
+              {
+                opacity: 0.52,
+                zIndex: 10,
+                transform: [
+                  { translateX: 64 },
+                  { translateY: 16 },
+                  { skewY: '-9deg' },
+                  { scale: 0.72 },
+                ],
+              },
+            ]}
+          />
+          <SkeletonBox
+            progress={progress}
+            width={cardW}
+            height={cardH}
+            radius={24}
+            style={[
+              styles.skHeroSide,
+              {
+                opacity: 0.88,
+                zIndex: 20,
+                transform: [
+                  { translateX: -76 },
+                  { translateY: 8 },
+                  { skewY: '3.2deg' },
+                  { scale: 0.86 },
+                ],
+              },
+            ]}
+          />
+          <SkeletonBox
+            progress={progress}
+            width={cardW}
+            height={cardH}
+            radius={24}
+            style={[
+              styles.skHeroSide,
+              {
+                opacity: 0.88,
+                zIndex: 20,
+                transform: [
+                  { translateX: 76 },
+                  { translateY: 8 },
+                  { skewY: '-3.2deg' },
+                  { scale: 0.86 },
+                ],
+              },
+            ]}
+          />
+          <SkeletonBox
+            progress={progress}
+            width={cardW}
+            height={cardH}
+            radius={24}
+            style={styles.skHeroCenter}
+          />
+        </View>
 
-      <View style={styles.skHeroInfo}>
-        <SkeletonBox progress={progress} width={76} height={22} radius={RADII.pill} />
-        <SkeletonBox progress={progress} width="78%" height={26} radius={10} />
-        <SkeletonBox progress={progress} width="46%" height={15} radius={8} />
-        <SkeletonBox progress={progress} width="94%" height={12} radius={6} />
-        <SkeletonBox progress={progress} width="82%" height={12} radius={6} />
-        <View style={styles.rowGap10}>
-          <SkeletonBox progress={progress} width={132} height={44} radius={RADII.pill} />
-          <SkeletonBox progress={progress} width={44} height={44} radius={22} />
-          <SkeletonBox progress={progress} width={44} height={44} radius={22} />
+        <View style={styles.skHeroInfo}>
+          <SkeletonBox progress={progress} width={72} height={24} radius={24} />
+          <SkeletonBox progress={progress} width="76%" height={28} radius={10} />
+          <SkeletonBox progress={progress} width="44%" height={15} radius={7} />
+          <SkeletonBox progress={progress} width="38%" height={15} radius={7} />
+          <View style={{ width: '100%', gap: 6 }}>
+            <SkeletonBox progress={progress} width="94%" height={13} radius={6} />
+            <SkeletonBox progress={progress} width="78%" height={13} radius={6} />
+          </View>
+          <View style={[styles.rowGap10, { marginTop: 4 }]}>
+            <SkeletonBox progress={progress} width={134} height={42} radius={24} />
+            <SkeletonBox progress={progress} width={42} height={42} radius={21} />
+            <SkeletonBox progress={progress} width={42} height={42} radius={21} />
+          </View>
+          <View style={styles.skHeroNavRow}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+              <SkeletonBox progress={progress} width={22} height={7} radius={4} />
+              <SkeletonBox progress={progress} width={7} height={7} radius={4} />
+              <SkeletonBox progress={progress} width={7} height={7} radius={4} />
+              <SkeletonBox progress={progress} width={7} height={7} radius={4} />
+              <SkeletonBox progress={progress} width={7} height={7} radius={4} />
+            </View>
+            <View style={styles.rowGap8}>
+              <SkeletonBox progress={progress} width={32} height={32} radius={16} />
+              <SkeletonBox progress={progress} width={32} height={32} radius={16} />
+            </View>
+          </View>
         </View>
       </View>
 
       <View style={styles.skSection}>
-        <SkeletonBox progress={progress} width={150} height={18} radius={8} />
-        <View style={styles.rowGap12}>
+        <SkeletonBox progress={progress} width={156} height={20} radius={8} />
+        <View style={styles.skCardRow}>
           {[0, 1].map((idx) => (
-            <View key={`land-${idx}`} style={{ width: 205, gap: 8 }}>
-              <SkeletonBox progress={progress} width={205} height={116} radius={40} />
-              <SkeletonBox progress={progress} width="80%" height={14} radius={6} />
-              <SkeletonBox progress={progress} width="52%" height={11} radius={6} />
+            <View key={`land-${idx}`} style={{ width: 242 }}>
+              <SkeletonBox
+                progress={progress}
+                width={242}
+                height={136}
+                radius={40}
+                style={{ marginBottom: 9 }}
+              />
+              <SkeletonBox progress={progress} width="76%" height={14} radius={6} />
+              <SkeletonBox
+                progress={progress}
+                width="48%"
+                height={11}
+                radius={5}
+                style={{ marginTop: 4 }}
+              />
             </View>
           ))}
         </View>
@@ -260,39 +346,56 @@ export function MovieDetailSkeleton({
   active?: boolean;
 }) {
   const progress = useShimmerProgress(active);
-  const { width: winWidth, height: winHeight } = useWindowDimensions();
-  const portraitWidth = Math.min(winWidth, winHeight);
-  const bannerHeight = Math.min(260, Math.round(portraitWidth * 0.66));
   return (
     <View style={styles.detailWrap}>
-      <SkeletonBox progress={progress} width="100%" height={bannerHeight} radius={0} />
-      <View style={[styles.detailBody, { marginTop: -56 }]}>
-        <View style={styles.rowGap12}>
-          <SkeletonBox progress={progress} width={100} height={146} radius={16} />
-          <View style={{ flex: 1, gap: 10, justifyContent: 'flex-end' }}>
-            <SkeletonBox progress={progress} width="85%" height={24} radius={8} />
-            <SkeletonBox progress={progress} width="62%" height={15} radius={7} />
+      {/* Hero Banner matching MovieDetailScreen styles.heroBox (height: 360) */}
+      <View style={styles.detailHeroBox}>
+        <SkeletonBox
+          progress={progress}
+          width="100%"
+          height={360}
+          radius={0}
+          style={StyleSheet.absoluteFill}
+        />
+        <View style={styles.detailPosterSummary}>
+          <SkeletonBox progress={progress} width={102} height={150} radius={18} />
+          <View style={{ flex: 1, gap: 8 }}>
+            <SkeletonBox progress={progress} width="86%" height={24} radius={8} />
             <View style={styles.rowGap8}>
-              <SkeletonBox progress={progress} width={52} height={22} radius={11} />
-              <SkeletonBox progress={progress} width={48} height={22} radius={11} />
-              <SkeletonBox progress={progress} width={58} height={22} radius={11} />
+              <SkeletonBox progress={progress} width={52} height={22} radius={8} />
+              <SkeletonBox progress={progress} width={44} height={20} radius={7} />
+              <SkeletonBox progress={progress} width={48} height={20} radius={7} />
+              <SkeletonBox progress={progress} width={56} height={20} radius={999} />
             </View>
+            <SkeletonBox progress={progress} width="68%" height={14} radius={6} />
           </View>
         </View>
-        <SkeletonBox progress={progress} width="100%" height={48} radius={18} style={{ marginTop: 8 }} />
-        <View style={styles.rowGap12}>
-          <SkeletonBox progress={progress} width={88} height={54} radius={14} style={{ flex: 1 }} />
-          <SkeletonBox progress={progress} width={88} height={54} radius={14} style={{ flex: 1 }} />
-          <SkeletonBox progress={progress} width={88} height={54} radius={14} style={{ flex: 1 }} />
+      </View>
+
+      {/* Primary Actions matching styles.actionsSection */}
+      <View style={styles.detailActionsSection}>
+        <SkeletonBox progress={progress} width="100%" height={50} radius={RADII.md} />
+        <SkeletonBox progress={progress} width="100%" height={62} radius={RADII.md} />
+      </View>
+
+      {/* Detail Tabs matching styles.tabsRow */}
+      <View style={styles.detailTabsRow}>
+        <SkeletonBox progress={progress} width={148} height={33} radius={999} />
+        <SkeletonBox progress={progress} width={92} height={33} radius={999} />
+        <SkeletonBox progress={progress} width={92} height={33} radius={999} />
+      </View>
+
+      {/* Tab Body matching styles.tabBody */}
+      <View style={styles.detailTabBody}>
+        <View style={{ gap: 8, marginBottom: 18 }}>
+          <SkeletonBox progress={progress} width="96%" height={13} radius={6} />
+          <SkeletonBox progress={progress} width="90%" height={13} radius={6} />
+          <SkeletonBox progress={progress} width="72%" height={13} radius={6} />
         </View>
-        <View style={{ gap: 8, marginTop: 6 }}>
-          <SkeletonBox progress={progress} width="95%" height={13} radius={6} />
-          <SkeletonBox progress={progress} width="88%" height={13} radius={6} />
-          <SkeletonBox progress={progress} width="70%" height={13} radius={6} />
-        </View>
-        <View style={styles.rowGap10}>
-          {[0, 1, 2, 3].map((i) => (
-            <SkeletonBox key={i} progress={progress} width={72} height={40} radius={12} />
+        <SkeletonBox progress={progress} width={145} height={18} radius={8} style={{ marginBottom: 10 }} />
+        <View style={styles.detailEpGrid}>
+          {[0, 1, 2, 3, 4, 5, 6, 7].map((i) => (
+            <SkeletonBox key={i} progress={progress} width="22%" height={39} radius={12} />
           ))}
         </View>
       </View>
@@ -456,28 +559,46 @@ const styles = StyleSheet.create({
   },
   hubContainer: {
     flex: 1,
-    paddingHorizontal: 16,
-    gap: 18,
+  },
+  skHeroShell: {
+    paddingHorizontal: 18,
+    paddingBottom: 14,
   },
   skHeroStage: {
     alignItems: 'center',
     justifyContent: 'center',
     position: 'relative',
+    marginTop: 6,
+    marginBottom: 14,
   },
   skHeroSide: {
     position: 'absolute',
   },
   skHeroCenter: {
-    zIndex: 5,
-    borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.12)',
+    zIndex: 100,
+    borderWidth: 1.5,
+    borderColor: 'rgba(255,255,255,0.22)',
   },
   skHeroInfo: {
-    gap: 10,
+    alignItems: 'flex-start',
+    gap: 8,
+  },
+  skHeroNavRow: {
+    width: '100%',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: 6,
   },
   skSection: {
+    paddingHorizontal: 16,
     gap: 12,
-    marginTop: 6,
+    marginTop: 8,
+  },
+  skCardRow: {
+    flexDirection: 'row',
+    gap: 14,
+    overflow: 'hidden',
   },
   rowGap8: {
     flexDirection: 'row',
@@ -511,9 +632,36 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: 'transparent',
   },
-  detailBody: {
-    paddingHorizontal: 16,
+  detailHeroBox: {
+    height: 360,
+    position: 'relative',
+    justifyContent: 'flex-end',
+  },
+  detailPosterSummary: {
+    flexDirection: 'row',
+    alignItems: 'flex-end',
     gap: 14,
+    paddingHorizontal: 16,
+    paddingBottom: 14,
+  },
+  detailActionsSection: {
+    paddingHorizontal: 16,
+    gap: 12,
+    marginBottom: 18,
+  },
+  detailTabsRow: {
+    flexDirection: 'row',
+    paddingHorizontal: 16,
+    gap: 8,
+    marginBottom: 12,
+  },
+  detailTabBody: {
+    paddingHorizontal: 16,
+  },
+  detailEpGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
   },
   playerRoot: {
     position: 'absolute',
