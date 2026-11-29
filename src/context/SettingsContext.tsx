@@ -66,6 +66,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   offlineAutoDeleteDays: 7,
   offlineAntiStallEnabled: true,
   offlineThrottleWhileWatching: true,
+  offlineDownloadNotifyEnabled: true,
+  movieNotificationsEnabled: false,
   autoOptimalServer: true,
   autoDubNext: false,
   contrastLevel: 'Mặc định',

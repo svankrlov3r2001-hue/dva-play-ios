@@ -429,6 +429,8 @@ export interface AppSettings {
   offlineAutoDeleteDays: number;
   offlineAntiStallEnabled: boolean;
   offlineThrottleWhileWatching: boolean;
+  offlineDownloadNotifyEnabled: boolean;
+  movieNotificationsEnabled: boolean;
   // General player settings (ported from setting_ST)
   autoOptimalServer: boolean;
   autoDubNext: boolean;

@@ -66,6 +66,12 @@ import AVFoundation
 #endif
 #if os(iOS) && canImport(AuthenticationServices)
 import AuthenticationServices
+#endif
+#if os(iOS) && canImport(UserNotifications)
+import UserNotifications
+#endif
+#if os(iOS) && canImport(BackgroundTasks)
+import BackgroundTasks
 #endif`
   );
 
@@ -2946,6 +2952,365 @@ private final class DvaWebAuthSessionManager: NSObject, ASWebAuthenticationPrese
 }
 #endif
 
+#if os(iOS) && canImport(UserNotifications) && canImport(UIKit)
+private final class DvaNotificationCenter: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
+  static let shared = DvaNotificationCenter()
+  static let bgRefreshId = "com.dangvietanh.dvaplay.notif-refresh"
+  private static let prefEnabledKey = "dva_movie_notif_enabled"
+  private static let prefLastIdKey = "dva_movie_notif_last_id"
+  private static let prefApiUrlKey = "dva_movie_notif_api_url"
+  private static let defaultApiUrl = "https://dangvietanh.com/dva_ios/api/notifications.php"
+
+  private let lock = NSLock()
+  private var initialized = false
+  private var bgRegistered = false
+  private var pendingTapJson: String = ""
+
+  func ensureInitialized() {
+    lock.lock()
+    let already = initialized
+    initialized = true
+    let needBgReg = !bgRegistered
+    bgRegistered = true
+    lock.unlock()
+
+    if !already {
+      UNUserNotificationCenter.current().delegate = self
+      NotificationCenter.default.addObserver(
+        self,
+        selector: #selector(handleDidEnterBackground),
+        name: UIApplication.didEnterBackgroundNotification,
+        object: nil
+      )
+    }
+
+#if canImport(BackgroundTasks)
+    if needBgReg {
+      _ = BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.bgRefreshId, using: nil) { task in
+        guard let refreshTask = task as? BGAppRefreshTask else {
+          task.setTaskCompleted(success: false)
+          return
+        }
+        DvaNotificationCenter.shared.handleBackgroundRefresh(task: refreshTask)
+      }
+    }
+#endif
+  }
+
+  @objc private func handleDidEnterBackground() {
+    scheduleBackgroundRefreshIfEnabled()
+  }
+
+  func scheduleBackgroundRefreshIfEnabled() {
+#if canImport(BackgroundTasks)
+    let enabled = UserDefaults.standard.bool(forKey: Self.prefEnabledKey)
+    if !enabled {
+      BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.bgRefreshId)
+      return
+    }
+    let req = BGAppRefreshTaskRequest(identifier: Self.bgRefreshId)
+    req.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
+    try? BGTaskScheduler.shared.submit(req)
+#endif
+  }
+
+  func configureMovieNotifications(enabled: Bool, apiUrl: String, lastId: Int) -> Bool {
+    ensureInitialized()
+    let defaults = UserDefaults.standard
+    defaults.set(enabled, forKey: Self.prefEnabledKey)
+    let trimmedUrl = apiUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !trimmedUrl.isEmpty {
+      defaults.set(trimmedUrl, forKey: Self.prefApiUrlKey)
+    }
+    if lastId > 0 {
+      let prev = defaults.integer(forKey: Self.prefLastIdKey)
+      if lastId > prev {
+        defaults.set(lastId, forKey: Self.prefLastIdKey)
+      }
+    }
+    scheduleBackgroundRefreshIfEnabled()
+    return true
+  }
+
+  func getMovieNotificationLastId() -> Int {
+    return UserDefaults.standard.integer(forKey: Self.prefLastIdKey)
+  }
+
+  func consumePendingTapJson() -> String {
+    lock.lock()
+    let out = pendingTapJson
+    pendingTapJson = ""
+    lock.unlock()
+    return out
+  }
+
+  func requestPermission(completion: @escaping @Sendable (String) -> Void) {
+    ensureInitialized()
+    UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
+      if granted {
+        completion("granted")
+      } else {
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+          completion(Self.mapAuthStatus(settings.authorizationStatus))
+        }
+      }
+    }
+  }
+
+  func getPermissionStatus(completion: @escaping @Sendable (String) -> Void) {
+    ensureInitialized()
+    UNUserNotificationCenter.current().getNotificationSettings { settings in
+      completion(Self.mapAuthStatus(settings.authorizationStatus))
+    }
+  }
+
+  private static func mapAuthStatus(_ status: UNAuthorizationStatus) -> String {
+    switch status {
+    case .authorized, .provisional, .ephemeral:
+      return "granted"
+    case .denied:
+      return "denied"
+    case .notDetermined:
+      return "notDetermined"
+    @unknown default:
+      return "notDetermined"
+    }
+  }
+
+  func openAppSettings() -> Bool {
+    DispatchQueue.main.async {
+      if let url = URL(string: UIApplication.openSettingsURLString) {
+        UIApplication.shared.open(url, options: [:], completionHandler: nil)
+      }
+    }
+    return true
+  }
+
+  func postFromJson(_ payloadJson: String) -> Bool {
+    ensureInitialized()
+    guard let data = payloadJson.data(using: .utf8),
+          let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+      return false
+    }
+    let id = (dict["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "dva-notif-\\(Int(Date().timeIntervalSince1970))"
+    let title = (dict["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Đặng Việt Anh"
+    let body = (dict["body"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let imageUrl = (dict["imageUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let kind = (dict["kind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "info"
+    let videosId = (dict["videosId"] as? Int) ?? Int((dict["videosId"] as? Double) ?? 0)
+    let url = (dict["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let onlyWhenBackground = (dict["onlyWhenBackground"] as? Bool) ?? false
+    let timeSensitive = (dict["timeSensitive"] as? Bool) ?? false
+
+    DispatchQueue.main.async {
+      if onlyWhenBackground && UIApplication.shared.applicationState == .active {
+        return
+      }
+      self.deliverNotification(
+        id: id,
+        title: title,
+        body: body,
+        imageUrl: imageUrl,
+        kind: kind,
+        videosId: videosId,
+        url: url,
+        timeSensitive: timeSensitive,
+        completion: nil
+      )
+    }
+    return true
+  }
+
+  private func prepareAttachment(from imageUrl: String) -> UNNotificationAttachment? {
+    let trimmed = imageUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("dva_notif_img", isDirectory: true)
+    try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+    let lower = trimmed.lowercased()
+    let ext = lower.contains(".png") ? "png" : "jpg"
+    let destUrl = tmpDir.appendingPathComponent("\\(UUID().uuidString).\\(ext)")
+
+    if trimmed.hasPrefix("file://"), let srcUrl = URL(string: trimmed) {
+      do {
+        try FileManager.default.copyItem(at: srcUrl, to: destUrl)
+        return try UNNotificationAttachment(identifier: "poster", url: destUrl, options: nil)
+      } catch {
+        return nil
+      }
+    }
+
+    guard (trimmed.hasPrefix("https://") || trimmed.hasPrefix("http://")),
+          let remoteUrl = URL(string: trimmed) else {
+      return nil
+    }
+
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.timeoutIntervalForRequest = 4.0
+    cfg.timeoutIntervalForResource = 5.0
+    let session = URLSession(configuration: cfg)
+    let sem = DispatchSemaphore(value: 0)
+    var imgData: Data? = nil
+    let task = session.dataTask(with: remoteUrl) { data, resp, _ in
+      if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+         let d = data, d.count > 256, d.count < 4_000_000 {
+        imgData = d
+      }
+      sem.signal()
+    }
+    task.resume()
+    _ = sem.wait(timeout: .now() + 5.0)
+    session.finishTasksAndInvalidate()
+
+    guard let validData = imgData else { return nil }
+    do {
+      try validData.write(to: destUrl, options: .atomic)
+      return try UNNotificationAttachment(identifier: "poster", url: destUrl, options: nil)
+    } catch {
+      return nil
+    }
+  }
+
+  private func deliverNotification(
+    id: String,
+    title: String,
+    body: String,
+    imageUrl: String,
+    kind: String,
+    videosId: Int,
+    url: String,
+    timeSensitive: Bool,
+    completion: (@Sendable () -> Void)?
+  ) {
+    DispatchQueue.global(qos: .utility).async {
+      let content = UNMutableNotificationContent()
+      content.title = title.isEmpty ? "Đặng Việt Anh" : title
+      content.body = body
+      content.sound = .default
+      content.userInfo = [
+        "kind": kind,
+        "videosId": videosId,
+        "title": title,
+        "url": url
+      ]
+      if timeSensitive {
+        content.interruptionLevel = .timeSensitive
+      }
+      if let attachment = self.prepareAttachment(from: imageUrl) {
+        content.attachments = [attachment]
+      }
+      let req = UNNotificationRequest(identifier: id, content: content, trigger: nil)
+      UNUserNotificationCenter.current().add(req) { _ in
+        completion?()
+      }
+    }
+  }
+
+#if canImport(BackgroundTasks)
+  private func handleBackgroundRefresh(task: BGAppRefreshTask) {
+    scheduleBackgroundRefreshIfEnabled()
+    let defaults = UserDefaults.standard
+    guard defaults.bool(forKey: Self.prefEnabledKey) else {
+      task.setTaskCompleted(success: true)
+      return
+    }
+    let lastId = defaults.integer(forKey: Self.prefLastIdKey)
+    let baseUrl = defaults.string(forKey: Self.prefApiUrlKey) ?? Self.defaultApiUrl
+    let sep = baseUrl.contains("?") ? "&" : "?"
+    guard let pollUrl = URL(string: "\\(baseUrl)\\(sep)action=poll&since_id=\\(lastId)&limit=3") else {
+      task.setTaskCompleted(success: false)
+      return
+    }
+
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.timeoutIntervalForRequest = 12
+    cfg.timeoutIntervalForResource = 15
+    let session = URLSession(configuration: cfg)
+    let dataTask = session.dataTask(with: pollUrl) { data, _, error in
+      defer { session.finishTasksAndInvalidate() }
+      guard error == nil, let data = data,
+            let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+            (root["success"] as? Bool) == true else {
+        task.setTaskCompleted(success: false)
+        return
+      }
+      let latestId = (root["latest_id"] as? Int) ?? Int((root["latest_id"] as? Double) ?? 0)
+      if latestId > lastId {
+        defaults.set(latestId, forKey: Self.prefLastIdKey)
+      }
+      guard let items = root["items"] as? [[String: Any]], !items.isEmpty else {
+        task.setTaskCompleted(success: true)
+        return
+      }
+      let group = DispatchGroup()
+      for item in items {
+        let nid = (item["id"] as? Int) ?? Int((item["id"] as? Double) ?? 0)
+        let vid = (item["videos_id"] as? Int) ?? Int((item["videos_id"] as? Double) ?? 0)
+        let title = (item["title"] as? String) ?? "Phim mới cập nhật"
+        let body = (item["body"] as? String) ?? ""
+        let img = (item["image_url"] as? String) ?? ""
+        let url = (item["url"] as? String) ?? ""
+        group.enter()
+        self.deliverNotification(
+          id: "dva-movie-\\(nid > 0 ? nid : Int(Date().timeIntervalSince1970))",
+          title: title,
+          body: body,
+          imageUrl: img,
+          kind: "movie",
+          videosId: vid,
+          url: url,
+          timeSensitive: false
+        ) {
+          group.leave()
+        }
+      }
+      group.notify(queue: .global(qos: .utility)) {
+        task.setTaskCompleted(success: true)
+      }
+    }
+    task.expirationHandler = {
+      dataTask.cancel()
+    }
+    dataTask.resume()
+  }
+#endif
+
+  nonisolated func userNotificationCenter(
+    _ center: UNUserNotificationCenter,
+    willPresent notification: UNNotification,
+    withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+  ) {
+    let kind = (notification.request.content.userInfo["kind"] as? String) ?? ""
+    if kind == "download" {
+      completionHandler([])
+    } else {
+      completionHandler([.banner, .list, .sound])
+    }
+  }
+
+  nonisolated func userNotificationCenter(
+    _ center: UNUserNotificationCenter,
+    didReceive response: UNNotificationResponse,
+    withCompletionHandler completionHandler: @escaping () -> Void
+  ) {
+    let info = response.notification.request.content.userInfo
+    let payload: [String: Any] = [
+      "kind": (info["kind"] as? String) ?? "",
+      "videosId": (info["videosId"] as? Int) ?? 0,
+      "title": (info["title"] as? String) ?? "",
+      "url": (info["url"] as? String) ?? ""
+    ]
+    if let data = try? JSONSerialization.data(withJSONObject: payload),
+       let jsonStr = String(data: data, encoding: .utf8) {
+      self.lock.lock()
+      self.pendingTapJson = jsonStr
+      self.lock.unlock()
+    }
+    completionHandler()
+  }
+}
+#endif
+
 public final class ExpoFetchModule: Module {
   private var dvaProxySpec: DvaProxySpec?
   private var dvaActiveRelay: DvaLocalProxyRelay?
@@ -2956,7 +3321,13 @@ public final class ExpoFetchModule: Module {
 
   updated = updated.replace(
     onDestroyTarget,
-    `    OnDestroy {
+    `    OnCreate {
+#if os(iOS) && canImport(UserNotifications) && canImport(UIKit)
+      DvaNotificationCenter.shared.ensureInitialized()
+#endif
+    }
+
+    OnDestroy {
       DvaBackgroundDownloadGuard.shared.setVideoPlaybackActive(false)
       DvaBackgroundDownloadGuard.shared.setActive(false)
       dvaActiveRelay?.stop()
@@ -3079,6 +3450,66 @@ public final class ExpoFetchModule: Module {
       )
 #else
       promise.reject("E_AUTH_UNSUPPORTED", "Thiết bị chưa hỗ trợ phiên xác thực.")
+#endif
+    }
+
+    AsyncFunction("dvaRequestNotificationPermission") { (promise: Promise) in
+#if os(iOS) && canImport(UserNotifications) && canImport(UIKit)
+      DvaNotificationCenter.shared.requestPermission { status in
+        promise.resolve(status)
+      }
+#else
+      promise.resolve("unsupported")
+#endif
+    }
+
+    AsyncFunction("dvaGetNotificationPermission") { (promise: Promise) in
+#if os(iOS) && canImport(UserNotifications) && canImport(UIKit)
+      DvaNotificationCenter.shared.getPermissionStatus { status in
+        promise.resolve(status)
+      }
+#else
+      promise.resolve("unsupported")
+#endif
+    }
+
+    Function("dvaPostLocalNotification") { (payloadJson: String) -> Bool in
+#if os(iOS) && canImport(UserNotifications) && canImport(UIKit)
+      return DvaNotificationCenter.shared.postFromJson(payloadJson)
+#else
+      return false
+#endif
+    }
+
+    Function("dvaConfigureMovieNotifications") { (enabled: Bool, apiUrl: String, lastId: Int) -> Bool in
+#if os(iOS) && canImport(UserNotifications) && canImport(UIKit)
+      return DvaNotificationCenter.shared.configureMovieNotifications(enabled: enabled, apiUrl: apiUrl, lastId: lastId)
+#else
+      return false
+#endif
+    }
+
+    Function("dvaGetMovieNotificationLastId") { () -> Int in
+#if os(iOS) && canImport(UserNotifications) && canImport(UIKit)
+      return DvaNotificationCenter.shared.getMovieNotificationLastId()
+#else
+      return 0
+#endif
+    }
+
+    Function("dvaConsumePendingNotificationTap") { () -> String in
+#if os(iOS) && canImport(UserNotifications) && canImport(UIKit)
+      return DvaNotificationCenter.shared.consumePendingTapJson()
+#else
+      return ""
+#endif
+    }
+
+    Function("dvaOpenAppNotificationSettings") { () -> Bool in
+#if os(iOS) && canImport(UserNotifications) && canImport(UIKit)
+      return DvaNotificationCenter.shared.openAppSettings()
+#else
+      return false
 #endif
     }
 

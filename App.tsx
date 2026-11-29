@@ -77,6 +77,11 @@ import {
   runSilentBackgroundOtaSync,
 } from './src/services/otaService';
 import {
+  consumePendingNotificationTap,
+  pollMovieNotificationsNow,
+  syncMovieNotificationsConfig,
+} from './src/services/notificationService';
+import {
   EpisodeItem,
   MovieItem,
   OfflineDownloadItem,
@@ -279,6 +284,7 @@ function RootAppContent() {
       antiStallEnabled: settings.offlineAntiStallEnabled,
       wifiOnlyDownload: settings.wifiOnlyDownload,
       throttleWhileWatching: settings.offlineThrottleWhileWatching,
+      downloadNotifyEnabled: settings.offlineDownloadNotifyEnabled,
     };
     setOfflineRuntimePolicy(policy);
     enforceOfflineRetentionPolicy(policy).catch(() => {});
@@ -290,7 +296,44 @@ function RootAppContent() {
     settings.offlineAntiStallEnabled,
     settings.wifiOnlyDownload,
     settings.offlineThrottleWhileWatching,
+    settings.offlineDownloadNotifyEnabled,
   ]);
+
+  useEffect(() => {
+    if (!settingsLoaded) return;
+    void syncMovieNotificationsConfig(settings.movieNotificationsEnabled);
+  }, [settingsLoaded, settings.movieNotificationsEnabled]);
+
+  useEffect(() => {
+    if (!user || isLocked) return;
+    const handleNotificationCheck = () => {
+      const tap = consumePendingNotificationTap();
+      if (tap && tap.videosId > 0) {
+        setAccountOpen(false);
+        setPreviewId(null);
+        if (tap.kind === 'download') {
+          setDetailId(null);
+          setOfflineDetailId(tap.videosId);
+        } else {
+          setOfflineDetailId(null);
+          setDetailInstant(false);
+          setDetailId(tap.videosId);
+        }
+      }
+      if (settings.movieNotificationsEnabled && !offlineModeActiveRef.current) {
+        void pollMovieNotificationsNow(false);
+      }
+    };
+    handleNotificationCheck();
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') {
+        handleNotificationCheck();
+      }
+    });
+    return () => {
+      sub.remove();
+    };
+  }, [user, isLocked, settings.movieNotificationsEnabled]);
 
   useEffect(() => {
     if (!serverReady || !user || offlineModeActive) return;

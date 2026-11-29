@@ -14,6 +14,13 @@ interface DvaNativeMediaServerBridge {
   dvaIsBackgroundDownloadActive?: () => boolean;
   dvaGetNetworkInfo?: () => string;
   dvaOpenAuthSession?: (url: string, callbackScheme: string) => Promise<string>;
+  dvaRequestNotificationPermission?: () => Promise<string>;
+  dvaGetNotificationPermission?: () => Promise<string>;
+  dvaPostLocalNotification?: (payloadJson: string) => boolean;
+  dvaConfigureMovieNotifications?: (enabled: boolean, apiUrl: string, lastId: number) => boolean;
+  dvaGetMovieNotificationLastId?: () => number;
+  dvaConsumePendingNotificationTap?: () => string;
+  dvaOpenAppNotificationSettings?: () => boolean;
 }
 
 export interface NativeNetworkInfo {
@@ -193,6 +200,121 @@ export async function openNativeAuthSession(
   }
   const res = await bridge.dvaOpenAuthSession(url, callbackScheme);
   return res ? String(res) : null;
+}
+
+export type NativeNotificationPermission = 'granted' | 'denied' | 'notDetermined' | 'unsupported';
+
+export function isNativeNotificationsSupported(): boolean {
+  const bridge = getNativeMediaBridge();
+  return Boolean(bridge && typeof bridge.dvaPostLocalNotification === 'function');
+}
+
+export async function requestNativeNotificationPermission(): Promise<NativeNotificationPermission> {
+  const bridge = getNativeMediaBridge();
+  if (!bridge || typeof bridge.dvaRequestNotificationPermission !== 'function') {
+    return 'unsupported';
+  }
+  try {
+    const res = await bridge.dvaRequestNotificationPermission();
+    if (res === 'granted' || res === 'denied' || res === 'notDetermined') {
+      return res;
+    }
+    return 'unsupported';
+  } catch {
+    return 'unsupported';
+  }
+}
+
+export async function getNativeNotificationPermission(): Promise<NativeNotificationPermission> {
+  const bridge = getNativeMediaBridge();
+  if (!bridge || typeof bridge.dvaGetNotificationPermission !== 'function') {
+    return 'unsupported';
+  }
+  try {
+    const res = await bridge.dvaGetNotificationPermission();
+    if (res === 'granted' || res === 'denied' || res === 'notDetermined') {
+      return res;
+    }
+    return 'unsupported';
+  } catch {
+    return 'unsupported';
+  }
+}
+
+export function postNativeLocalNotification(payload: {
+  id: string;
+  title: string;
+  body: string;
+  imageUrl?: string;
+  kind?: 'download' | 'movie' | 'test' | 'info';
+  videosId?: number;
+  url?: string;
+  onlyWhenBackground?: boolean;
+  timeSensitive?: boolean;
+}): boolean {
+  const bridge = getNativeMediaBridge();
+  if (!bridge || typeof bridge.dvaPostLocalNotification !== 'function') {
+    return false;
+  }
+  try {
+    return Boolean(bridge.dvaPostLocalNotification(JSON.stringify(payload)));
+  } catch {
+    return false;
+  }
+}
+
+export function configureNativeMovieNotifications(
+  enabled: boolean,
+  apiUrl: string,
+  lastId: number
+): boolean {
+  const bridge = getNativeMediaBridge();
+  if (!bridge || typeof bridge.dvaConfigureMovieNotifications !== 'function') {
+    return false;
+  }
+  try {
+    return Boolean(
+      bridge.dvaConfigureMovieNotifications(Boolean(enabled), String(apiUrl || ''), Math.max(0, Math.trunc(lastId || 0)))
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function getNativeMovieNotificationLastId(): number {
+  const bridge = getNativeMediaBridge();
+  if (!bridge || typeof bridge.dvaGetMovieNotificationLastId !== 'function') {
+    return 0;
+  }
+  try {
+    return Math.max(0, Math.trunc(Number(bridge.dvaGetMovieNotificationLastId()) || 0));
+  } catch {
+    return 0;
+  }
+}
+
+export function consumeNativePendingNotificationTap(): string {
+  const bridge = getNativeMediaBridge();
+  if (!bridge || typeof bridge.dvaConsumePendingNotificationTap !== 'function') {
+    return '';
+  }
+  try {
+    return String(bridge.dvaConsumePendingNotificationTap() || '');
+  } catch {
+    return '';
+  }
+}
+
+export function openNativeAppNotificationSettings(): boolean {
+  const bridge = getNativeMediaBridge();
+  if (!bridge || typeof bridge.dvaOpenAppNotificationSettings !== 'function') {
+    return false;
+  }
+  try {
+    return Boolean(bridge.dvaOpenAppNotificationSettings());
+  } catch {
+    return false;
+  }
 }
 
 export function getCachedOfflineMediaServerPort(): number {

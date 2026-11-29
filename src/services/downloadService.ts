@@ -22,6 +22,10 @@ import {
   saveWatchProgressApi,
 } from './api';
 import { buildLocalOfflineUrl, isNativePipProxySupported, setNativeBackgroundDownloadActive } from './localMediaServer';
+import {
+  ensureDownloadNotificationPermissionOnce,
+  notifyDownloadCompletedInBackground,
+} from './notificationService';
 import { isNetworkError, isOnCellularNetwork, probeConnectivity } from './networkService';
 import { buildSubtitleUrls } from './subtitleService';
 
@@ -98,6 +102,7 @@ export interface OfflineRetentionPolicy {
   antiStallEnabled: boolean;
   wifiOnlyDownload: boolean;
   throttleWhileWatching: boolean;
+  downloadNotifyEnabled: boolean;
 }
 
 const DOWNLOAD_REQUEST_TIMEOUT_MS = 15000;
@@ -113,6 +118,7 @@ let activeOfflinePolicy: OfflineRetentionPolicy = {
   antiStallEnabled: true,
   wifiOnlyDownload: true,
   throttleWhileWatching: true,
+  downloadNotifyEnabled: true,
 };
 
 let onlinePlaybackThrottleState = {
@@ -157,6 +163,10 @@ export function setOfflineRuntimePolicy(policy: Partial<OfflineRetentionPolicy>)
       typeof policy.throttleWhileWatching === 'boolean'
         ? policy.throttleWhileWatching
         : activeOfflinePolicy.throttleWhileWatching,
+    downloadNotifyEnabled:
+      typeof policy.downloadNotifyEnabled === 'boolean'
+        ? policy.downloadNotifyEnabled
+        : activeOfflinePolicy.downloadNotifyEnabled,
   };
 }
 
@@ -2090,6 +2100,15 @@ async function processSingleItem(id: string): Promise<void> {
     void cacheOfflineMovieMeta(finalized.videos_id).catch(() => {});
     void enforceOfflineRetentionPolicy();
     const followUps = pendingFollowUpByParentId.get(id);
+    const followUpCount = followUps ? followUps.length : 0;
+    if (activeOfflinePolicy.downloadNotifyEnabled) {
+      const remainingQueued = cachedItems.filter(
+        (it) =>
+          it.id !== id &&
+          (it.status === 'queued' || it.status === 'preparing' || it.status === 'downloading')
+      ).length;
+      notifyDownloadCompletedInBackground(finalized, remainingQueued + followUpCount);
+    }
     if (followUps && followUps.length > 0) {
       pendingFollowUpByParentId.delete(id);
       await enqueueEpisodeBatch(followUps).catch(() => {});
@@ -2342,6 +2361,9 @@ export async function enqueueOfflineDownload(
   params: OfflineEnqueueParams
 ): Promise<OfflineDownloadItem> {
   setNativeBackgroundDownloadActive(true);
+  if (activeOfflinePolicy.downloadNotifyEnabled) {
+    void ensureDownloadNotificationPermissionOnce();
+  }
   await loadOfflineDownloads();
   await ensureDir(OFFLINE_DIR);
 

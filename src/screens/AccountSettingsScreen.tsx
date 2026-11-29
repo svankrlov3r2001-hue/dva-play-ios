@@ -74,6 +74,13 @@ import {
   applyOtaReloadNow,
   checkAndFetchOtaCombinedAsync,
 } from '../services/otaService';
+import {
+  isNativeNotificationsSupported,
+  openNativeAppNotificationSettings,
+  requestNativeNotificationPermission,
+  sendTestMovieNotification,
+  syncMovieNotificationsConfig,
+} from '../services/notificationService';
 import { OfflineDownloadItem, VersionManifest } from '../types/models';
 
 const QUALITY_OPTIONS: ('auto' | '1080p' | '720p' | '360p')[] = [
@@ -146,7 +153,74 @@ export function AccountSettingsScreen({
   const [passkeyLinked, setPasskeyLinked] = useState(false);
   const [passkeyCount, setPasskeyCount] = useState(0);
   const [passkeyBusy, setPasskeyBusy] = useState(false);
+  const [testingMovieNotif, setTestingMovieNotif] = useState(false);
   const enterAnim = useRef(new Animated.Value(0)).current;
+
+  const ensureNotificationPermission = useCallback(async (): Promise<boolean> => {
+    if (!isNativeNotificationsSupported()) {
+      showAppAlert(
+        'Cần cập nhật ứng dụng',
+        'Tính năng thông báo trên iPhone yêu cầu cài đặt bản ứng dụng iOS mới nhất.'
+      );
+      return false;
+    }
+    const status = await requestNativeNotificationPermission();
+    if (status === 'granted') {
+      return true;
+    }
+    showAppAlert(
+      'Chưa cấp quyền Thông báo',
+      'Bạn đã tắt quyền Thông báo cho ứng dụng Đặng Việt Anh. Vui lòng bật lại trong Cài đặt iPhone để nhận thông báo ngoài màn hình khóa.',
+      [
+        { text: 'Để sau', style: 'cancel' },
+        {
+          text: 'Mở Cài đặt',
+          onPress: () => {
+            openNativeAppNotificationSettings();
+          },
+        },
+      ]
+    );
+    return false;
+  }, []);
+
+  const handleToggleDownloadNotify = async (nextVal: boolean) => {
+    if (nextVal) {
+      const ok = await ensureNotificationPermission();
+      if (!ok) return;
+    }
+    setOfflineRuntimePolicy({ downloadNotifyEnabled: nextVal });
+    await updateSetting('offlineDownloadNotifyEnabled', nextVal);
+  };
+
+  const handleToggleMovieNotif = async (nextVal: boolean) => {
+    if (nextVal) {
+      const ok = await ensureNotificationPermission();
+      if (!ok) return;
+    }
+    await updateSetting('movieNotificationsEnabled', nextVal);
+    await syncMovieNotificationsConfig(nextVal);
+    if (nextVal) {
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    }
+  };
+
+  const handleSendTestMovieNotif = async () => {
+    if (testingMovieNotif) return;
+    Haptics.selectionAsync();
+    setTestingMovieNotif(true);
+    try {
+      const res = await sendTestMovieNotification();
+      if (res.ok) {
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      } else {
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+        showAppAlert('Không thể gửi thông báo', res.error || 'Vui lòng kiểm tra quyền Thông báo.');
+      }
+    } finally {
+      setTestingMovieNotif(false);
+    }
+  };
 
   const refreshPasskeyStatus = useCallback(async () => {
     try {
@@ -1141,6 +1215,65 @@ export function AccountSettingsScreen({
           />
         </GlassSurface>
 
+        {/* Section 2.5: Notifications */}
+        <Text style={styles.sectionHeader}>THÔNG BÁO</Text>
+        <GlassSurface variant="liquid" radius={40} intensity={28} style={styles.insetGroup}>
+          <IosSwitchRow
+            icon="cloud-done"
+            badgeColor="#30D158"
+            label="Thông báo khi tải xong ngoại tuyến"
+            desc="Báo ngay trên màn hình khóa khi tải xong tập phim lúc bạn đang ở ngoài ứng dụng"
+            value={settings.offlineDownloadNotifyEnabled}
+            onChange={(v) => void handleToggleDownloadNotify(v)}
+          />
+
+          <View style={styles.insetDivider} />
+          <View style={styles.groupedColumnRow}>
+            <View style={styles.switchRowInner}>
+              <View style={[styles.iosBadge, { backgroundColor: '#FF2D55' }]}>
+                <Ionicons name="notifications" size={15} color="#FFFFFF" />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.settingLabel}>Thông báo Phim mới &amp; Tập mới</Text>
+                <Text style={styles.settingDesc}>
+                  Nhận thông báo khi hệ thống cập nhật phim chiếu rạp hoặc tập mới (chạm để mở thẳng trang phim)
+                </Text>
+              </View>
+              <Switch
+                value={settings.movieNotificationsEnabled}
+                onValueChange={(v) => {
+                  Haptics.selectionAsync();
+                  void handleToggleMovieNotif(v);
+                }}
+                trackColor={{ false: 'rgba(255,255,255,0.2)', true: COLORS.accent }}
+                thumbColor="#FFFFFF"
+              />
+            </View>
+            {settings.movieNotificationsEnabled ? (
+              <View style={styles.proxyFooterRow}>
+                <BouncyButton
+                  bounciness="gentle"
+                  style={styles.testProxyBtn}
+                  onPress={() => void handleSendTestMovieNotif()}
+                  disabled={testingMovieNotif}
+                >
+                  {testingMovieNotif ? (
+                    <>
+                      <ActivityIndicator size="small" color="#FFFFFF" />
+                      <Text style={styles.testProxyBtnTxt}>Đang gửi thử thông báo...</Text>
+                    </>
+                  ) : (
+                    <>
+                      <Ionicons name="paper-plane-outline" size={15} color="#FFFFFF" />
+                      <Text style={styles.testProxyBtnTxt}>Gửi thử thông báo phim mới</Text>
+                    </>
+                  )}
+                </BouncyButton>
+              </View>
+            ) : null}
+          </View>
+        </GlassSurface>
+
         {/* Section 3: Security, Proxy & TV Cast */}
         <Text style={styles.sectionHeader}>BẢO MẬT &amp; KẾT NỐI</Text>
         <GlassSurface variant="liquid" radius={40} intensity={28} style={styles.insetGroup}>
@@ -1618,6 +1751,17 @@ export function AccountSettingsScreen({
                       versionCode: APP_VERSION_CODE,
                       versionName: APP_VERSION,
                       date: APP_RELEASE_DATE,
+                      title: 'Thông Báo Tải Ngoại Tuyến & Phim Mới, Tập Mới',
+                      changes: [
+                        'Tự động gửi thông báo ngay lên màn hình khóa khi tải xong tập phim ngoại tuyến trong lúc bạn đang ở ngoài ứng dụng hoặc khóa máy',
+                        'Bổ sung mục Thông báo Phim mới & Tập mới kèm nút gửi thử trong Cài đặt để nhận tin khi hệ thống cập nhật phim chiếu rạp và tập phim mới',
+                        'Hỗ trợ chạm trực tiếp vào thông báo kèm ảnh bìa phim để mở nhanh trang Chi tiết phim hoặc tập phim đã tải',
+                      ],
+                    },
+                    {
+                      versionCode: 56,
+                      versionName: '1.0.55',
+                      date: '29/11/2026',
                       title: 'Tinh Chỉnh Cài Đặt Ngoại Tuyến, Passkey & Thông Báo Sắp Công Chiếu',
                       changes: [
                         'Đặt mặc định Tải thêm tập tiếp theo là 2 tập khi người dùng chưa tùy chỉnh trước đó (vẫn giữ nguyên mức đã chọn nếu bạn đã tự thiết lập)',
