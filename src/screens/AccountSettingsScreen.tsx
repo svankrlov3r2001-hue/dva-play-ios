@@ -1644,6 +1644,17 @@ export function AccountSettingsScreen({
                       versionCode: APP_VERSION_CODE,
                       versionName: APP_VERSION,
                       date: APP_RELEASE_DATE,
+                      title: 'Khắc Phục Hiển Thị Phụ Đề Khi Thu Nhỏ Khung Hình',
+                      changes: [
+                        'Khắc phục triệt để lỗi lớp phụ đề bị ẩn khi chuyển sang chế độ Thu nhỏ khung hình (cả khi bấm nút thu nhỏ trong trình phát lẫn khi vuốt ra màn hình chính)',
+                        'Đồng bộ kích hoạt phụ đề rõ nét với nền mờ dễ đọc cho tất cả máy chủ phát trực tuyến và các tập phim Xem ngoại tuyến',
+                        'Loại bỏ xung đột làm mất dữ liệu phụ đề tạm thời khi trình phát cập nhật thời lượng tập phim',
+                      ],
+                    },
+                    {
+                      versionCode: 54,
+                      versionName: '1.0.53',
+                      date: '29/11/2026',
                       title: 'Thuyết Minh Bắt Nhịp Chuẩn, Khung Tải Dịu Mắt & Phụ Đề Ổn Định',
                       changes: [
                         'Nâng cấp tốc độ Giọng thuyết minh tự động điều chỉnh linh hoạt theo độ dài từng câu phụ đề ngay trên máy, đọc nhanh bắt kịp nhịp phim mà vẫn giữ giọng nói tự nhiên, không bị méo tiếng',

@@ -4791,11 +4791,18 @@ export function PlayerModal({
       setNativePipSubtitleCues('');
       return;
     }
-    setNativePipSubtitleCues(pipSubCuesJson || '', activeMediaUrlRef.current || undefined);
+    if (pipSubCuesJson) {
+      setNativePipSubtitleCues(pipSubCuesJson, activeMediaUrlRef.current || undefined);
+    } else if (!settings.subShowVi && !settings.subShowEn) {
+      setNativePipSubtitleCues('', activeMediaUrlRef.current || undefined);
+    }
+  }, [visible, pipSubCuesJson, settings.subShowVi, settings.subShowEn]);
+
+  useEffect(() => {
     return () => {
       setNativePipSubtitleCues('');
     };
-  }, [visible, pipSubCuesJson]);
+  }, []);
 
   if (!visible || !params) {
     return null;

@@ -884,11 +884,16 @@ private func dvaSetServerPipCuesForUrl(url: String, json: String) {
   dvaServerPipCuesLock.unlock()
 }
 
-private func dvaGetServerPipCuesSnapshot() -> [DvaServerPipCue] {
+private func dvaGetServerPipCuesSnapshot(forUrl urlStr: String? = nil) -> [DvaServerPipCue] {
   dvaServerPipCuesLock.lock()
-  let copy = dvaServerPipCues
-  dvaServerPipCuesLock.unlock()
-  return copy
+  defer { dvaServerPipCuesLock.unlock() }
+  if let raw = urlStr?.trimmingCharacters(in: .whitespacesAndNewlines),
+     !raw.isEmpty,
+     let matched = dvaServerPipCuesByUrl[raw],
+     !matched.isEmpty {
+    return matched
+  }
+  return dvaServerPipCues
 }
 
 private func dvaParseVttTimestampSec(_ raw: String) -> Double? {
@@ -998,11 +1003,11 @@ private func dvaBuildVttSegmentBody(
 
 private func dvaBuildCleanVttMediaPlaylist(prefix: String, durationSec: Double) -> String {
   let dur = min(21600.0, max(60.0, durationSec.isFinite && durationSec > 0 ? durationSec : 10800.0))
-  let segLen = 10.0
+  let segLen = 60.0
   let count = max(1, Int(ceil(dur / segLen)))
   var lines = [
     "#EXTM3U",
-    "#EXT-X-TARGETDURATION:10",
+    "#EXT-X-TARGETDURATION:60",
     "#EXT-X-VERSION:3",
     "#EXT-X-MEDIA-SEQUENCE:0",
     "#EXT-X-PLAYLIST-TYPE:VOD"
@@ -1021,12 +1026,12 @@ private func dvaBuildCleanVttMediaPlaylist(prefix: String, durationSec: Double) 
 
 private func dvaBuildVttMediaPlaylist(vttUri: String, durationSec: Double) -> String {
   let dur = min(21600.0, max(60.0, durationSec.isFinite && durationSec > 0 ? durationSec : 10800.0))
-  let segLen = 10.0
+  let segLen = 60.0
   let count = max(1, Int(ceil(dur / segLen)))
   let sep = vttUri.contains("?") ? "&" : "?"
   var lines = [
     "#EXTM3U",
-    "#EXT-X-TARGETDURATION:10",
+    "#EXT-X-TARGETDURATION:60",
     "#EXT-X-VERSION:3",
     "#EXT-X-MEDIA-SEQUENCE:0",
     "#EXT-X-PLAYLIST-TYPE:VOD"
@@ -1144,11 +1149,11 @@ private func dvaServeOfflinePipMaster(clientFd: Int32, itemDirURL: URL, method: 
     emittedLangs.insert(cleanLang)
     let subPlaylistUri = "pip_sub_\\(cleanLang)_\\(durInt)_\\(pts)_\\(isFmp4).m3u8"
     let isDefault = cleanLang == "vi" ? "YES" : "NO"
-    outLines.append("#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\\"dvasubs\\",NAME=\\"\\(meta.label)\\",DEFAULT=\\(isDefault),AUTOSELECT=YES,FORCED=NO,LANGUAGE=\\"\\(cleanLang)\\",CHARACTERISTICS=\\"public.accessibility.transcribes-spoken-dialog, public.accessibility.describes-music-and-sound\\",URI=\\"\\(subPlaylistUri)\\"")
+    outLines.append("#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\\"dvasubs\\",NAME=\\"\\(meta.label)\\",DEFAULT=\\(isDefault),AUTOSELECT=YES,FORCED=NO,LANGUAGE=\\"\\(cleanLang)\\",URI=\\"\\(subPlaylistUri)\\"")
   }
   if emittedLangs.isEmpty {
     let subPlaylistUri = "pip_sub_vi_\\(durInt)_\\(pts)_\\(isFmp4).m3u8"
-    outLines.append("#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\\"dvasubs\\",NAME=\\"Tiếng Việt\\",DEFAULT=YES,AUTOSELECT=YES,FORCED=NO,LANGUAGE=\\"vi\\",CHARACTERISTICS=\\"public.accessibility.transcribes-spoken-dialog, public.accessibility.describes-music-and-sound\\",URI=\\"\\(subPlaylistUri)\\"")
+    outLines.append("#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\\"dvasubs\\",NAME=\\"Tiếng Việt\\",DEFAULT=YES,AUTOSELECT=YES,FORCED=NO,LANGUAGE=\\"vi\\",URI=\\"\\(subPlaylistUri)\\"")
   }
   outLines.append("#EXT-X-STREAM-INF:BANDWIDTH=5000000,SUBTITLES=\\"dvasubs\\"")
   outLines.append("pip_video.m3u8")
@@ -1215,7 +1220,7 @@ private let dvaPipProbeCacheLock = NSLock()
 nonisolated(unsafe) private var dvaPipProbeCache: [String: (ts: TimeInterval, pts: UInt64, isFmp4: Bool)] = [:]
 
 private let dvaHlsPipSessionsLock = NSLock()
-nonisolated(unsafe) private var dvaHlsPipSessions: [String: (videoUrl: String, vnUrl: String, enUrl: String, probeUrl: String, dur: Int, isFmp4: Bool, ts: TimeInterval)] = [:]
+nonisolated(unsafe) private var dvaHlsPipSessions: [String: (masterUrl: String, videoUrl: String, vnUrl: String, enUrl: String, probeUrl: String, dur: Int, isFmp4: Bool, ts: TimeInterval)] = [:]
 
 private func dvaStableSessionId(_ input: String) -> String {
   var h: UInt64 = 14695981039346656037
@@ -1226,16 +1231,16 @@ private func dvaStableSessionId(_ input: String) -> String {
   return String(format: "%016llx", h)
 }
 
-private func dvaSaveHlsPipSession(_ sid: String, videoUrl: String, vnUrl: String, enUrl: String, probeUrl: String, dur: Int, isFmp4: Bool) {
+private func dvaSaveHlsPipSession(_ sid: String, masterUrl: String, videoUrl: String, vnUrl: String, enUrl: String, probeUrl: String, dur: Int, isFmp4: Bool) {
   dvaHlsPipSessionsLock.lock()
   if dvaHlsPipSessions.count >= 32, let oldestKey = dvaHlsPipSessions.min(by: { $0.value.ts < $1.value.ts })?.key {
     dvaHlsPipSessions.removeValue(forKey: oldestKey)
   }
-  dvaHlsPipSessions[sid] = (videoUrl: videoUrl, vnUrl: vnUrl, enUrl: enUrl, probeUrl: probeUrl, dur: dur, isFmp4: isFmp4, ts: Date().timeIntervalSince1970)
+  dvaHlsPipSessions[sid] = (masterUrl: masterUrl, videoUrl: videoUrl, vnUrl: vnUrl, enUrl: enUrl, probeUrl: probeUrl, dur: dur, isFmp4: isFmp4, ts: Date().timeIntervalSince1970)
   dvaHlsPipSessionsLock.unlock()
 }
 
-private func dvaGetHlsPipSession(_ sid: String) -> (videoUrl: String, vnUrl: String, enUrl: String, probeUrl: String, dur: Int, isFmp4: Bool, ts: TimeInterval)? {
+private func dvaGetHlsPipSession(_ sid: String) -> (masterUrl: String, videoUrl: String, vnUrl: String, enUrl: String, probeUrl: String, dur: Int, isFmp4: Bool, ts: TimeInterval)? {
   dvaHlsPipSessionsLock.lock()
   let sess = dvaHlsPipSessions[sid]
   dvaHlsPipSessionsLock.unlock()
@@ -1267,7 +1272,7 @@ private func dvaResolveOnlineVttPackage(vttStr: String, probeUrl: String) -> (pt
     } else {
       var segToProbe = probeUrl
       if segToProbe.lowercased().contains(".m3u8") {
-        let subPl = dvaFetchRemoteSync(urlStr: segToProbe, timeoutSec: 3.5)
+        let subPl = dvaFetchRemoteSync(urlStr: segToProbe, timeoutSec: 5.5)
         if let pData = subPl.data, let pTxt = String(data: pData, encoding: .utf8), pTxt.contains("#EXTM3U") {
           if pTxt.contains("#EXT-X-MAP") {
             detectedFmp4 = true
@@ -1281,7 +1286,7 @@ private func dvaResolveOnlineVttPackage(vttStr: String, probeUrl: String) -> (pt
         }
       }
       if !detectedFmp4 && (segToProbe.lowercased().contains(".ts") || segToProbe.lowercased().contains(".seg") || !segToProbe.lowercased().contains(".m3u8")) {
-        let segRes = dvaFetchRemoteSync(urlStr: segToProbe, rangeBytes: "bytes=0-65535", timeoutSec: 3.5)
+        let segRes = dvaFetchRemoteSync(urlStr: segToProbe, rangeBytes: "bytes=0-65535", timeoutSec: 5.5)
         if let segData = segRes.data, let foundPts = dvaExtractFirstTsPts(segData) {
           pts = foundPts
           probedOk = true
@@ -1301,7 +1306,7 @@ private func dvaResolveOnlineVttPackage(vttStr: String, probeUrl: String) -> (pt
   var vttText = ""
   var fetchedOk = false
   if !vttStr.isEmpty {
-    let vRes = dvaFetchRemoteSync(urlStr: vttStr, timeoutSec: 5.0)
+    let vRes = dvaFetchRemoteSync(urlStr: vttStr, timeoutSec: 6.0)
     if vRes.status >= 200 && vRes.status < 400, let vData = vRes.data, let txt = String(data: vData, encoding: .utf8) {
       if txt.contains("-->") || txt.uppercased().contains("WEBVTT") {
         vttText = txt
@@ -1311,7 +1316,7 @@ private func dvaResolveOnlineVttPackage(vttStr: String, probeUrl: String) -> (pt
   }
   let parsedCues = fetchedOk ? dvaParseVttTextToCues(vttText) : []
   let normalizedVtt = dvaNormalizeHlsVtt(vttText, mpegtsPts: pts)
-  if fetchedOk || !probeUrl.isEmpty {
+  if fetchedOk && (probeUrl.isEmpty || probedOk) || (vttStr.isEmpty && probedOk) {
     dvaPipVttCacheLock.lock()
     if dvaPipVttCache.count >= 20, let oldestKey = dvaPipVttCache.min(by: { $0.value.ts < $1.value.ts })?.key {
       dvaPipVttCache.removeValue(forKey: oldestKey)
@@ -1341,7 +1346,7 @@ private func dvaWarmOnlineVttCacheAsync(vnUrl: String, enUrl: String, probeUrl: 
   }
 }
 
-private func dvaHandleOnlineHlsPip(clientFd: Int32, subPath: String, rawTarget: String, method: String) {
+private func dvaHandleOnlineHlsPip(clientFd: Int32, subPath: String, rawTarget: String, method: String, localPort: UInt16) {
   if subPath == "/hls-pip/ping" {
     dvaSendHttpText(
       clientFd: clientFd,
@@ -1420,8 +1425,8 @@ private func dvaHandleOnlineHlsPip(clientFd: Int32, subPath: String, rawTarget: 
         return
       }
       let lang = String(parts[0]).lowercased()
-      let liveCues = dvaGetServerPipCuesSnapshot()
-      let useLiveOnly = (lang != "en" && !liveCues.isEmpty)
+      let liveCues = dvaGetServerPipCuesSnapshot(forUrl: sess.masterUrl)
+      let useLiveOnly = !liveCues.isEmpty
       let targetVtt = (lang == "en") ? sess.enUrl : sess.vnUrl
       let pkg = dvaResolveOnlineVttPackage(vttStr: useLiveOnly ? "" : targetVtt, probeUrl: sess.probeUrl)
       let activeCues: [DvaServerPipCue] = useLiveOnly ? liveCues : (!pkg.cues.isEmpty ? pkg.cues : liveCues)
@@ -1455,6 +1460,7 @@ private func dvaHandleOnlineHlsPip(clientFd: Int32, subPath: String, rawTarget: 
     let vnUrl = query["vn"] ?? ""
     let enUrl = query["en"] ?? ""
     let sid = dvaStableSessionId("\\(srcStr)|\\(vnUrl)|\\(enUrl)")
+    let fullMasterUrl = "http://127.0.0.1:\\(localPort)\\(rawTarget)"
 
     let fetched = dvaFetchRemoteSync(urlStr: srcStr, timeoutSec: 6.0)
     guard let data = fetched.data,
@@ -1482,12 +1488,12 @@ private func dvaHandleOnlineHlsPip(clientFd: Int32, subPath: String, rawTarget: 
 
       let makeSubHeaderLines = { () -> [String] in
         var arr: [String] = []
-        let hasVi = !vnUrl.isEmpty || !dvaGetServerPipCuesSnapshot().isEmpty
+        let hasVi = !vnUrl.isEmpty || !dvaGetServerPipCuesSnapshot(forUrl: fullMasterUrl).isEmpty
         if hasVi {
-          arr.append("#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\\"dvasubs\\",NAME=\\"Tiếng Việt\\",DEFAULT=YES,AUTOSELECT=YES,FORCED=NO,LANGUAGE=\\"vi\\",CHARACTERISTICS=\\"public.accessibility.transcribes-spoken-dialog, public.accessibility.describes-music-and-sound\\",URI=\\"/hls-pip/s/\\(sid)/sub_vi.m3u8\\"")
+          arr.append("#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\\"dvasubs\\",NAME=\\"Tiếng Việt\\",DEFAULT=YES,AUTOSELECT=YES,FORCED=NO,LANGUAGE=\\"vi\\",URI=\\"/hls-pip/s/\\(sid)/sub_vi.m3u8\\"")
         }
         if !enUrl.isEmpty {
-          arr.append("#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\\"dvasubs\\",NAME=\\"English\\",DEFAULT=\\(hasVi ? "NO" : "YES"),AUTOSELECT=YES,FORCED=NO,LANGUAGE=\\"en\\",CHARACTERISTICS=\\"public.accessibility.transcribes-spoken-dialog, public.accessibility.describes-music-and-sound\\",URI=\\"/hls-pip/s/\\(sid)/sub_en.m3u8\\"")
+          arr.append("#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\\"dvasubs\\",NAME=\\"English\\",DEFAULT=\\(hasVi ? "NO" : "YES"),AUTOSELECT=YES,FORCED=NO,LANGUAGE=\\"en\\",URI=\\"/hls-pip/s/\\(sid)/sub_en.m3u8\\"")
         }
         return arr
       }
@@ -1506,7 +1512,7 @@ private func dvaHandleOnlineHlsPip(clientFd: Int32, subPath: String, rawTarget: 
         }
       }
 
-      dvaSaveHlsPipSession(sid, videoUrl: "", vnUrl: vnUrl, enUrl: enUrl, probeUrl: firstVariantUri ?? "", dur: 10800, isFmp4: false)
+      dvaSaveHlsPipSession(sid, masterUrl: fullMasterUrl, videoUrl: "", vnUrl: vnUrl, enUrl: enUrl, probeUrl: firstVariantUri ?? "", dur: 10800, isFmp4: false)
 
       for line in lines {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
@@ -1561,22 +1567,23 @@ private func dvaHandleOnlineHlsPip(clientFd: Int32, subPath: String, rawTarget: 
 
     // Media playlist: synthesize Master Playlist pointing SUBTITLES and video to query-free session routes
     let inspected = dvaInspectMediaPlaylistDurationAndFirstSeg(normText)
-    let durInt = Int(ceil(inspected.duration))
+    let hasEndList = normText.uppercased().contains("#EXT-X-ENDLIST")
+    let durInt = hasEndList ? Int(ceil(inspected.duration)) : max(Int(ceil(inspected.duration)), 10800)
     let isFmp4 = normText.contains("#EXT-X-MAP")
     let probeSegAbs = inspected.firstSeg.map { dvaResolveRelativeUrl($0, base: baseURL) } ?? ""
     let mediaPlaylistTarget = (baseURL.scheme?.lowercased().hasPrefix("http") == true) ? baseURL.absoluteString : srcStr
 
-    dvaSaveHlsPipSession(sid, videoUrl: mediaPlaylistTarget, vnUrl: vnUrl, enUrl: enUrl, probeUrl: probeSegAbs, dur: durInt, isFmp4: isFmp4)
+    dvaSaveHlsPipSession(sid, masterUrl: fullMasterUrl, videoUrl: mediaPlaylistTarget, vnUrl: vnUrl, enUrl: enUrl, probeUrl: probeSegAbs, dur: durInt, isFmp4: isFmp4)
 
     var outLines = ["#EXTM3U"]
     var hasSub = false
-    let hasVi = !vnUrl.isEmpty || !dvaGetServerPipCuesSnapshot().isEmpty
+    let hasVi = !vnUrl.isEmpty || !dvaGetServerPipCuesSnapshot(forUrl: fullMasterUrl).isEmpty
     if hasVi {
-      outLines.append("#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\\"dvasubs\\",NAME=\\"Tiếng Việt\\",DEFAULT=YES,AUTOSELECT=YES,FORCED=NO,LANGUAGE=\\"vi\\",CHARACTERISTICS=\\"public.accessibility.transcribes-spoken-dialog, public.accessibility.describes-music-and-sound\\",URI=\\"/hls-pip/s/\\(sid)/sub_vi.m3u8\\"")
+      outLines.append("#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\\"dvasubs\\",NAME=\\"Tiếng Việt\\",DEFAULT=YES,AUTOSELECT=YES,FORCED=NO,LANGUAGE=\\"vi\\",URI=\\"/hls-pip/s/\\(sid)/sub_vi.m3u8\\"")
       hasSub = true
     }
     if !enUrl.isEmpty {
-      outLines.append("#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\\"dvasubs\\",NAME=\\"English\\",DEFAULT=\\(hasVi ? "NO" : "YES"),AUTOSELECT=YES,FORCED=NO,LANGUAGE=\\"en\\",CHARACTERISTICS=\\"public.accessibility.transcribes-spoken-dialog, public.accessibility.describes-music-and-sound\\",URI=\\"/hls-pip/s/\\(sid)/sub_en.m3u8\\"")
+      outLines.append("#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\\"dvasubs\\",NAME=\\"English\\",DEFAULT=\\(hasVi ? "NO" : "YES"),AUTOSELECT=YES,FORCED=NO,LANGUAGE=\\"en\\",URI=\\"/hls-pip/s/\\(sid)/sub_en.m3u8\\"")
       hasSub = true
     }
     if !hasSub {
@@ -1732,7 +1739,7 @@ private func dvaParseByteRange(_ rangeHeader: String, fileSize: Int64) -> (start
   return (start, end)
 }
 
-private func dvaHandleMediaClient(clientFd: Int32, rootDirURL: URL) {
+private func dvaHandleMediaClient(clientFd: Int32, rootDirURL: URL, localPort: UInt16) {
   dvaConfigureSocketNoSigPipe(clientFd)
   dvaSetSocketTimeouts(clientFd, seconds: 15)
   defer {
@@ -1800,7 +1807,7 @@ private func dvaHandleMediaClient(clientFd: Int32, rootDirURL: URL) {
 
   let pathOnly = rawTarget.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? rawTarget
   if pathOnly.hasPrefix("/hls-pip/") {
-    dvaHandleOnlineHlsPip(clientFd: clientFd, subPath: pathOnly, rawTarget: rawTarget, method: method)
+    dvaHandleOnlineHlsPip(clientFd: clientFd, subPath: pathOnly, rawTarget: rawTarget, method: method, localPort: localPort)
     return
   }
 
@@ -2169,8 +2176,9 @@ private final class DvaLocalMediaServer: @unchecked Sendable {
           break
         }
         let targetRoot = strongSelf.rootDirURL
+        let boundPort = strongSelf.localPort
         DispatchQueue.global(qos: .userInitiated).async {
-          dvaHandleMediaClient(clientFd: cFd, rootDirURL: targetRoot)
+          dvaHandleMediaClient(clientFd: cFd, rootDirURL: targetRoot, localPort: boundPort)
         }
       }
     }
@@ -3653,19 +3661,23 @@ private func dvaVideoViewStableHash(_ input: String) -> String {
   return String(format: "%016llx", h)
 }
 
-private func dvaPersistPipCuesTemp(_ trimmedJson: String, currentUrlStr: String?) {
+private func dvaPersistPipCuesTemp(_ trimmedJson: String, currentUrlStr: String?, allowClearActive: Bool) {
   let dir = FileManager.default.temporaryDirectory.appendingPathComponent("dva_pip_cues", isDirectory: true)
   try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
   let activeUrl = dir.appendingPathComponent("active.json")
   if trimmedJson.isEmpty {
-    try? FileManager.default.removeItem(at: activeUrl)
+    if allowClearActive {
+      try? FileManager.default.removeItem(at: activeUrl)
+    }
   } else if let data = trimmedJson.data(using: .utf8) {
     try? data.write(to: activeUrl, options: .atomic)
   }
   if let urlStr = currentUrlStr, !urlStr.isEmpty {
     let urlTarget = dir.appendingPathComponent("\\(dvaVideoViewStableHash(urlStr)).json")
     if trimmedJson.isEmpty {
-      try? FileManager.default.removeItem(at: urlTarget)
+      if allowClearActive {
+        try? FileManager.default.removeItem(at: urlTarget)
+      }
     } else if let data = trimmedJson.data(using: .utf8) {
       try? data.write(to: urlTarget, options: .atomic)
     }
@@ -3769,27 +3781,28 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
   var pipSubLang: String = "vi" {
     didSet {
       if oldValue != pipSubLang {
-        if dvaIsInPip || dvaIsPreparingPip {
-          dvaApplyPipSubtitleSelection(enable: true)
-        } else if let item = self.player?.ref.currentItem {
-          dvaPrepareSubtitleAssetsOnReady(for: item)
-        }
+        let shouldShow = dvaIsInPip || dvaIsPreparingPip || playerViewController.isInPictureInPicture
+        dvaApplyPipSubtitleSelection(enable: shouldShow)
       }
     }
   }
   var pipSubCuesJson: String = "" {
     didSet {
+      guard oldValue != pipSubCuesJson else { return }
       dvaPipSubRenderer.load(json: pipSubCuesJson)
       let trimmed = pipSubCuesJson.trimmingCharacters(in: .whitespacesAndNewlines)
       let curItem = self.player?.ref.currentItem
+      guard self.allowPictureInPicture || curItem != nil else { return }
       let vpItem = curItem as? VideoPlayerItem
       let currentUrlStr = vpItem?.urlAsset.url.absoluteString ?? vpItem?.videoSource.uri?.absoluteString
-      dvaPersistPipCuesTemp(trimmed, currentUrlStr: currentUrlStr)
+      let isExplicitOff = self.pipSubLang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "off"
+      dvaPersistPipCuesTemp(trimmed, currentUrlStr: currentUrlStr, allowClearActive: isExplicitOff)
       if let vpItem,
          !vpItem.isHls,
          vpItem.dvaInjectedSubCuesCount == 0,
          dvaPipSubRenderer.hasCues,
-         self.pipSubLang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "off" {
+         !isExplicitOff,
+         self.allowPictureInPicture {
         let itemId = ObjectIdentifier(vpItem)
         if dvaLateCueReloadedItemId != itemId {
           dvaLateCueReloadedItemId = itemId
@@ -3808,7 +3821,7 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     }
     dvaBgTaskId = bgId
     if bgId != .invalid {
-      DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
+      DispatchQueue.main.asyncAfter(deadline: .now() + 25.0) { [weak self] in
         if self?.dvaBgTaskId == bgId {
           self?.dvaEndPipBackgroundGrace()
         }
@@ -3843,9 +3856,12 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     ) { [weak self] _ in
       guard let self else { return }
       self.dvaEndPipBackgroundGrace()
-      if !self.dvaIsInPip {
-        self.dvaIsPreparingPip = false
-        self.dvaApplyPipSubtitleSelection(enable: false)
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+        guard let self else { return }
+        if !self.dvaIsInPip && !self.playerViewController.isInPictureInPicture {
+          self.dvaIsPreparingPip = false
+          self.dvaApplyPipSubtitleSelection(enable: false)
+        }
       }
     }
     dvaLifecycleObservers = [obsResign, obsBecome]
@@ -3892,84 +3908,53 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     dvaItemTracksObs?.invalidate()
     dvaItemTracksObs = nil
     guard let item else { return }
+    let activeNow = dvaIsInPip || dvaIsPreparingPip || playerViewController.isInPictureInPicture
     if item.status == .readyToPlay {
-      dvaPrepareSubtitleAssetsOnReady(for: item)
-    } else if !dvaIsHlsAsset(item.asset) {
-      dvaApplyProgressiveSubtitleTrackState(for: item)
+      dvaWarmLegibleGroupAndSync(for: item, enableInPip: activeNow)
+    } else {
+      dvaSyncItemSubtitleTracks(for: item, activeInPip: activeNow)
     }
     dvaItemStatusObs = item.observe(\\.status, options: [.new]) { [weak self] it, _ in
       if it.status == .readyToPlay {
         DispatchQueue.main.async {
-          self?.dvaPrepareSubtitleAssetsOnReady(for: it)
+          guard let self else { return }
+          let curActive = self.dvaIsInPip || self.dvaIsPreparingPip || self.playerViewController.isInPictureInPicture
+          self.dvaWarmLegibleGroupAndSync(for: it, enableInPip: curActive)
         }
       }
     }
     dvaItemTracksObs = item.observe(\\.tracks, options: [.new]) { [weak self] it, _ in
       DispatchQueue.main.async {
-        if let strongSelf = self, !strongSelf.dvaIsHlsAsset(it.asset) {
-          strongSelf.dvaApplyProgressiveSubtitleTrackState(for: it)
-        }
+        guard let self else { return }
+        let curActive = self.dvaIsInPip || self.dvaIsPreparingPip || self.playerViewController.isInPictureInPicture
+        self.dvaSyncItemSubtitleTracks(for: it, activeInPip: curActive)
       }
     }
   }
 
-  private func dvaPrepareSubtitleAssetsOnReady(for item: AVPlayerItem) {
-    if dvaIsHlsAsset(item.asset) {
-      dvaPrepareHlsLegibleTrackIfNeeded(for: item)
-    } else {
-      dvaApplyProgressiveSubtitleTrackState(for: item)
-    }
-  }
-
-  private func dvaBuildHiddenInlineTextStyleRules() -> [AVTextStyleRule]? {
-    let transparent: [NSNumber] = [NSNumber(value: 0.0), NSNumber(value: 0.0), NSNumber(value: 0.0), NSNumber(value: 0.0)]
-    let attrs: [String: Any] = [
-      kCMTextMarkupAttribute_ForegroundColorARGB as String: transparent,
-      kCMTextMarkupAttribute_BackgroundColorARGB as String: transparent,
-      kCMTextMarkupAttribute_CharacterBackgroundColorARGB as String: transparent,
-      kCMTextMarkupAttribute_CharacterEdgeStyle as String: kCMTextMarkupCharacterEdgeStyle_None as String,
-      kCMTextMarkupAttribute_RelativeFontSize as String: NSNumber(value: 10)
-    ]
-    if let rule = AVTextStyleRule(textMarkupAttributes: attrs) {
-      return [rule]
-    }
-    return nil
-  }
-
-  private func dvaSetInlineSubtitleLayersHidden(_ hidden: Bool, in layer: CALayer) {
-    let clsName = String(describing: type(of: layer)).lowercased()
-    if clsName.contains("subtitle") || clsName.contains("caption") {
-      layer.isHidden = hidden
-      layer.opacity = hidden ? 0.0 : 1.0
-      return
-    }
-    if let sublayers = layer.sublayers {
-      for sub in sublayers {
-        dvaSetInlineSubtitleLayersHidden(hidden, in: sub)
+  private func dvaSyncItemSubtitleTracks(for item: AVPlayerItem, activeInPip: Bool) {
+    let pref = self.pipSubLang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let shouldEnable = activeInPip && pref != "off"
+    for track in item.tracks {
+      if let mType = track.assetTrack?.mediaType,
+         mType == .subtitle || mType == .text || mType == .closedCaption {
+        track.isEnabled = shouldEnable
       }
     }
+    item.textStyleRules = shouldEnable ? dvaBuildPipTextStyleRules() : nil
   }
 
-  private func dvaSetInlineSubtitleViewsHidden(_ hidden: Bool, in view: UIView) {
-    let clsName = String(describing: type(of: view)).lowercased()
-    if clsName.contains("subtitle") || clsName.contains("caption") {
-      view.isHidden = hidden
-      view.alpha = hidden ? 0.0 : 1.0
-      return
+  private func dvaWarmLegibleGroupAndSync(for item: AVPlayerItem, enableInPip: Bool) {
+    if #available(iOS 15.0, *) {
+      Task { @MainActor [weak self, weak item] in
+        guard let self, let item else { return }
+        _ = try? await item.asset.loadMediaSelectionGroup(for: .legible)
+        guard self.player?.ref.currentItem === item else { return }
+        let curActive = self.dvaIsInPip || self.dvaIsPreparingPip || self.playerViewController.isInPictureInPicture
+        self.dvaApplyPipSubtitleSelection(enable: curActive)
+      }
     }
-    for sub in view.subviews {
-      dvaSetInlineSubtitleViewsHidden(hidden, in: sub)
-    }
-  }
-
-  private func dvaSetInlineSubtitleSubviewsHidden(_ hidden: Bool) {
-    guard let vcView = self.playerViewController.viewIfLoaded else { return }
-    dvaSetInlineSubtitleViewsHidden(hidden, in: vcView)
-    dvaSetInlineSubtitleLayersHidden(hidden, in: vcView.layer)
-    if let overlay = self.playerViewController.contentOverlayView {
-      dvaSetInlineSubtitleViewsHidden(hidden, in: overlay)
-      dvaSetInlineSubtitleLayersHidden(hidden, in: overlay.layer)
-    }
+    dvaApplyPipSubtitleSelection(enable: enableInPip)
   }
 
   private func dvaNudgePausedFrameIfNeeded(avPlayer: AVPlayer, item: AVPlayerItem) {
@@ -3977,54 +3962,6 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     let t = item.currentTime()
     guard t.isValid && t.isNumeric else { return }
     avPlayer.seek(to: t, toleranceBefore: .zero, toleranceAfter: .zero)
-  }
-
-  private func dvaApplyProgressiveSubtitleTrackState(for item: AVPlayerItem) {
-    let pref = self.pipSubLang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    let wantsSubs = pref != "off"
-    let showInPip = wantsSubs && (self.dvaIsInPip || self.dvaIsPreparingPip)
-    for track in item.tracks {
-      if let mType = track.assetTrack?.mediaType,
-         mType == .subtitle || mType == .text || mType == .closedCaption {
-        track.isEnabled = wantsSubs
-      }
-    }
-    if wantsSubs {
-      item.textStyleRules = showInPip ? dvaBuildPipTextStyleRules() : dvaBuildHiddenInlineTextStyleRules()
-    } else {
-      item.textStyleRules = nil
-    }
-    dvaSetInlineSubtitleSubviewsHidden(!showInPip)
-  }
-
-  private func dvaPrepareHlsLegibleTrackIfNeeded(for item: AVPlayerItem) {
-    guard let avPlayer = self.player?.ref, dvaIsHlsAsset(item.asset) else { return }
-    let pref = self.pipSubLang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    if pref == "off" {
-      let offCriteria = AVPlayerMediaSelectionCriteria(preferredLanguages: [], preferredMediaCharacteristics: [.legible])
-      avPlayer.setMediaSelectionCriteria(offCriteria, forMediaCharacteristic: .legible)
-      avPlayer.appliesMediaSelectionCriteriaAutomatically = false
-      item.textStyleRules = nil
-      if let syncGroup = item.asset.mediaSelectionGroup(forMediaCharacteristic: .legible) {
-        item.select(nil, in: syncGroup)
-      }
-      dvaSetInlineSubtitleSubviewsHidden(true)
-      return
-    }
-    let showInPip = self.dvaIsInPip || self.dvaIsPreparingPip
-    if let syncGroup = item.asset.mediaSelectionGroup(forMediaCharacteristic: .legible), !syncGroup.options.isEmpty {
-      dvaApplySelectionGroup(syncGroup, to: item, avPlayer: avPlayer, enable: true, showInPip: showInPip)
-      return
-    }
-    if #available(iOS 15.0, *) {
-      Task { @MainActor [weak self, weak item, weak avPlayer] in
-        guard let self, let item, let avPlayer, avPlayer.currentItem === item else { return }
-        if let group = try? await item.asset.loadMediaSelectionGroup(for: .legible), !group.options.isEmpty {
-          let curShow = self.dvaIsInPip || self.dvaIsPreparingPip
-          self.dvaApplySelectionGroup(group, to: item, avPlayer: avPlayer, enable: true, showInPip: curShow)
-        }
-      }
-    }
   }
 
   private func dvaPreparePipForEntry() {
@@ -4049,7 +3986,7 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
       let extTag = (opt.extendedLanguageTag ?? "").lowercased()
       let name = opt.displayName.lowercased()
       if pref == "vi" {
-        if localeId.hasPrefix("vi") || extTag.hasPrefix("vi") || name.contains("tiếng việt") || name.contains("viet") || name == "vn" {
+        if localeId.hasPrefix("vi") || extTag.hasPrefix("vi") || localeId.hasPrefix("vie") || extTag.hasPrefix("vie") || name.contains("tiếng việt") || name.contains("viet") || name == "vn" {
           return opt
         }
       } else if pref == "en" {
@@ -4082,37 +4019,31 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     _ group: AVMediaSelectionGroup,
     to item: AVPlayerItem,
     avPlayer: AVPlayer,
-    enable: Bool,
-    showInPip: Bool? = nil
+    enable: Bool
   ) {
     let pref = self.pipSubLang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    if !enable || pref == "off" {
+    let shouldShow = enable && pref != "off"
+    dvaSyncItemSubtitleTracks(for: item, activeInPip: shouldShow)
+
+    if !shouldShow {
       let offCriteria = AVPlayerMediaSelectionCriteria(preferredLanguages: [], preferredMediaCharacteristics: [.legible])
       avPlayer.setMediaSelectionCriteria(offCriteria, forMediaCharacteristic: .legible)
       avPlayer.appliesMediaSelectionCriteriaAutomatically = false
-      item.select(nil, in: group)
-      item.textStyleRules = nil
-      dvaSetInlineSubtitleSubviewsHidden(true)
+      if item.currentMediaSelection.selectedMediaOption(in: group) != nil {
+        item.select(nil, in: group)
+      }
       return
     }
-    let visible = showInPip ?? (self.dvaIsInPip || self.dvaIsPreparingPip)
-    let langs = pref == "en" ? ["en", "eng", "vi"] : ["vi", "vie", "vn", "en"]
+
+    let langs = pref == "en" ? ["en", "eng", "en-US", "vi", "vie"] : ["vi", "vie", "vi-VN", "vn", "en", "eng"]
     let onCriteria = AVPlayerMediaSelectionCriteria(preferredLanguages: langs, preferredMediaCharacteristics: [.legible])
     avPlayer.setMediaSelectionCriteria(onCriteria, forMediaCharacteristic: .legible)
     avPlayer.appliesMediaSelectionCriteriaAutomatically = true
-    item.textStyleRules = visible ? dvaBuildPipTextStyleRules() : dvaBuildHiddenInlineTextStyleRules()
     if let chosen = dvaPickBestLegibleOption(from: group.options, preferredLang: pref) {
       if item.currentMediaSelection.selectedMediaOption(in: group) != chosen {
         item.select(chosen, in: group)
       }
     }
-    dvaSetInlineSubtitleSubviewsHidden(!visible)
-  }
-
-  private func dvaIsHlsAsset(_ asset: AVAsset) -> Bool {
-    guard let urlAsset = asset as? AVURLAsset else { return false }
-    let s = urlAsset.url.absoluteString.lowercased()
-    return s.contains(".m3u8") || s.contains("/hls-pip/") || s.contains("pip_master.m3u8")
   }
 
   private func dvaApplyPipSubtitleSelection(enable: Bool) {
@@ -4121,42 +4052,31 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
       return
     }
     let pref = self.pipSubLang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    let isHls = dvaIsHlsAsset(item.asset)
-    if !isHls {
-      dvaApplyProgressiveSubtitleTrackState(for: item)
-      if enable && pref != "off" {
-        dvaNudgePausedFrameIfNeeded(avPlayer: avPlayer, item: item)
-      }
-      return
-    }
+    let shouldShow = enable && pref != "off"
+    dvaSyncItemSubtitleTracks(for: item, activeInPip: shouldShow)
 
-    if pref == "off" {
+    if !shouldShow {
+      let offCriteria = AVPlayerMediaSelectionCriteria(preferredLanguages: [], preferredMediaCharacteristics: [.legible])
+      avPlayer.setMediaSelectionCriteria(offCriteria, forMediaCharacteristic: .legible)
+      avPlayer.appliesMediaSelectionCriteriaAutomatically = false
       if let syncGroup = item.asset.mediaSelectionGroup(forMediaCharacteristic: .legible) {
-        dvaApplySelectionGroup(syncGroup, to: item, avPlayer: avPlayer, enable: false)
-      } else {
-        let offCriteria = AVPlayerMediaSelectionCriteria(preferredLanguages: [], preferredMediaCharacteristics: [.legible])
-        avPlayer.setMediaSelectionCriteria(offCriteria, forMediaCharacteristic: .legible)
-        avPlayer.appliesMediaSelectionCriteriaAutomatically = false
-        item.textStyleRules = nil
-        dvaSetInlineSubtitleSubviewsHidden(true)
+        if item.currentMediaSelection.selectedMediaOption(in: syncGroup) != nil {
+          item.select(nil, in: syncGroup)
+        }
       }
       return
     }
 
-    if let syncGroup = item.asset.mediaSelectionGroup(forMediaCharacteristic: .legible), !syncGroup.options.isEmpty {
-      dvaApplySelectionGroup(syncGroup, to: item, avPlayer: avPlayer, enable: true, showInPip: enable)
-      if enable {
-        dvaNudgePausedFrameIfNeeded(avPlayer: avPlayer, item: item)
-      }
-      return
-    }
-
-    let langs = pref == "en" ? ["en", "eng", "vi"] : ["vi", "vie", "vn", "en"]
+    let langs = pref == "en" ? ["en", "eng", "en-US", "vi", "vie"] : ["vi", "vie", "vi-VN", "vn", "en", "eng"]
     let onCriteria = AVPlayerMediaSelectionCriteria(preferredLanguages: langs, preferredMediaCharacteristics: [.legible])
     avPlayer.setMediaSelectionCriteria(onCriteria, forMediaCharacteristic: .legible)
     avPlayer.appliesMediaSelectionCriteriaAutomatically = true
-    item.textStyleRules = enable ? dvaBuildPipTextStyleRules() : dvaBuildHiddenInlineTextStyleRules()
-    dvaSetInlineSubtitleSubviewsHidden(!enable)
+
+    if let syncGroup = item.asset.mediaSelectionGroup(forMediaCharacteristic: .legible), !syncGroup.options.isEmpty {
+      dvaApplySelectionGroup(syncGroup, to: item, avPlayer: avPlayer, enable: true)
+      dvaNudgePausedFrameIfNeeded(avPlayer: avPlayer, item: item)
+      return
+    }
 
     if #available(iOS 15.0, *) {
       Task { @MainActor [weak self] in
@@ -4167,9 +4087,9 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
         }
         let group = try? await currentItem.asset.loadMediaSelectionGroup(for: .legible)
         guard currentAvPlayer.currentItem === currentItem else { return }
-        let curShow = self.dvaIsInPip || self.dvaIsPreparingPip
+        let curShow = self.dvaIsInPip || self.dvaIsPreparingPip || self.playerViewController.isInPictureInPicture
         if let group, !group.options.isEmpty {
-          self.dvaApplySelectionGroup(group, to: currentItem, avPlayer: currentAvPlayer, enable: true, showInPip: curShow)
+          self.dvaApplySelectionGroup(group, to: currentItem, avPlayer: currentAvPlayer, enable: curShow)
           if curShow {
             self.dvaNudgePausedFrameIfNeeded(avPlayer: currentAvPlayer, item: currentItem)
           }
@@ -4275,23 +4195,9 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     contrastOverlayView?.isInPictureInPicture = true
     #endif
     dvaApplyPipSubtitleSelection(enable: true)
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
       guard let self, self.dvaIsInPip else { return }
-      let pref = self.pipSubLang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-      guard pref != "off",
-            let avPlayer = self.player?.ref,
-            let item = avPlayer.currentItem else {
-        return
-      }
-      if self.dvaIsHlsAsset(item.asset),
-         let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: .legible),
-         !group.options.isEmpty {
-        self.dvaApplySelectionGroup(group, to: item, avPlayer: avPlayer, enable: true, showInPip: true)
-        self.dvaNudgePausedFrameIfNeeded(avPlayer: avPlayer, item: item)
-      } else if !self.dvaIsHlsAsset(item.asset) {
-        self.dvaApplyProgressiveSubtitleTrackState(for: item)
-        self.dvaNudgePausedFrameIfNeeded(avPlayer: avPlayer, item: item)
-      }
+      self.dvaApplyPipSubtitleSelection(enable: true)
     }
     #endif
     onPictureInPictureStart()
@@ -4543,6 +4449,10 @@ private func dvaBe16(_ v: UInt16) -> Data {
   return Data(bytes: &x, count: 2)
 }
 
+private func dvaBe16Signed(_ v: Int16) -> Data {
+  return dvaBe16(UInt16(bitPattern: v))
+}
+
 private func dvaBe32(_ v: UInt32) -> Data {
   var x = v.bigEndian
   return Data(bytes: &x, count: 4)
@@ -4579,7 +4489,14 @@ private func dvaTruncateUtf8(_ text: String, maxBytes: Int) -> Data {
   return out
 }
 
-private func dvaBuildTx3gMp4Data(segments: [(durMs: UInt32, text: String)], langCode: String = "vie") -> Data {
+private func dvaBuildTx3gMp4Data(
+  segments: [(durMs: UInt32, text: String)],
+  langCode: String = "vie",
+  videoWidth: Int = 1920,
+  videoHeight: Int = 1080
+) -> Data {
+  let clampedW = max(320, min(7680, videoWidth > 0 ? videoWidth : 1920))
+  let clampedH = max(240, min(4320, videoHeight > 0 ? videoHeight : 1080))
   var totalMs: UInt64 = 0
   var mdatPayload = Data()
   var sampleSizes: [UInt32] = []
@@ -4637,8 +4554,8 @@ private func dvaBuildTx3gMp4Data(segments: [(durMs: UInt32, text: String)], lang
   tkhdBody.append(dvaBe16(0)) // volume
   tkhdBody.append(dvaBe16(0)) // reserved
   for m in identityMatrix { tkhdBody.append(dvaBe32(m)) }
-  tkhdBody.append(dvaBe32(0)) // width
-  tkhdBody.append(dvaBe32(0)) // height
+  tkhdBody.append(dvaBe32(UInt32(clampedW) << 16)) // width (16.16 fixed point)
+  tkhdBody.append(dvaBe32(UInt32(clampedH) << 16)) // height (16.16 fixed point)
   let tkhdBox = dvaMp4Box("tkhd", tkhdBody)
 
   // mdhd
@@ -4679,19 +4596,28 @@ private func dvaBuildTx3gMp4Data(segments: [(durMs: UInt32, text: String)], lang
   ftabBody.append(fontName)
   let ftabBox = dvaMp4Box("ftab", ftabBody)
 
+  let boxTop = Int16(max(0, Int(Double(clampedH) * 0.05)))
+  let boxLeft = Int16(max(0, Int(Double(clampedW) * 0.04)))
+  let boxBottom = Int16(min(32767, Int(Double(clampedH) * 0.94)))
+  let boxRight = Int16(min(32767, Int(Double(clampedW) * 0.96)))
+  let scaledFontPx = UInt8(max(20, min(64, Int(Double(clampedH) * 0.044))))
+
   var tx3gBody = Data()
   tx3gBody.append(Data(count: 6)) // reserved
   tx3gBody.append(dvaBe16(1)) // data_reference_index
   tx3gBody.append(dvaBe32(0)) // displayFlags
   tx3gBody.append(UInt8(1)) // horizontal justification: center
   tx3gBody.append(UInt8(0xFF)) // vertical justification: bottom (-1)
-  tx3gBody.append(contentsOf: [0, 0, 0, 0]) // transparent background RGBA
-  tx3gBody.append(Data(count: 8)) // default text box
+  tx3gBody.append(contentsOf: [0x00, 0x00, 0x00, 0xA8]) // translucent dark background RGBA
+  tx3gBody.append(dvaBe16Signed(boxTop))
+  tx3gBody.append(dvaBe16Signed(boxLeft))
+  tx3gBody.append(dvaBe16Signed(boxBottom))
+  tx3gBody.append(dvaBe16Signed(boxRight))
   tx3gBody.append(dvaBe16(0)) // startChar
   tx3gBody.append(dvaBe16(0)) // endChar
   tx3gBody.append(dvaBe16(1)) // fontID
   tx3gBody.append(UInt8(0)) // face
-  tx3gBody.append(UInt8(18)) // fontSize
+  tx3gBody.append(scaledFontPx) // fontSize
   tx3gBody.append(contentsOf: [0xFF, 0xFF, 0xFF, 0xFF]) // text RGBA white
   tx3gBody.append(ftabBox)
   let tx3gBox = dvaMp4Box("tx3g", tx3gBody)
@@ -4809,27 +4735,25 @@ private func dvaMuxSubtitlesIfNeeded(
     }
   }
 
-  let mp4Data = dvaBuildTx3gMp4Data(segments: segments, langCode: "vie")
   let tempUrl = tx3gDir.appendingPathComponent("sub_\\(UUID().uuidString).mp4")
-  do {
-    try mp4Data.write(to: tempUrl, options: .atomic)
-  } catch {
-    return (baseAsset, nil, 0)
-  }
-
   do {
     let comp = AVMutableComposition()
     let vTracks = try await baseAsset.loadTracks(withMediaType: .video)
     guard let srcVideo = vTracks.first,
           let compVideo = comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else {
-      try? FileManager.default.removeItem(at: tempUrl)
       return (baseAsset, nil, 0)
     }
     let fallbackDur = CMTime(seconds: max(1.0, durationSec), preferredTimescale: 600)
     let vRange = (try? await srcVideo.load(.timeRange)) ?? CMTimeRange(start: .zero, duration: fallbackDur)
     let vTransform = (try? await srcVideo.load(.preferredTransform)) ?? .identity
+    let vNaturalSize = (try? await srcVideo.load(.naturalSize)) ?? CGSize(width: 1920, height: 1080)
+    let transformedSize = vNaturalSize.applying(vTransform)
+    let effVideoW = Int(abs(transformedSize.width) > 16 ? abs(transformedSize.width).rounded() : 1920)
+    let effVideoH = Int(abs(transformedSize.height) > 16 ? abs(transformedSize.height).rounded() : 1080)
+
     try compVideo.insertTimeRange(vRange, of: srcVideo, at: .zero)
     compVideo.preferredTransform = vTransform
+    comp.naturalSize = CGSize(width: effVideoW, height: effVideoH)
 
     let aTracks = (try? await baseAsset.loadTracks(withMediaType: .audio)) ?? []
     for srcAudio in aTracks {
@@ -4843,6 +4767,14 @@ private func dvaMuxSubtitlesIfNeeded(
       }
     }
 
+    let mp4Data = dvaBuildTx3gMp4Data(
+      segments: segments,
+      langCode: "vie",
+      videoWidth: effVideoW,
+      videoHeight: effVideoH
+    )
+    try mp4Data.write(to: tempUrl, options: .atomic)
+
     let subAsset = AVURLAsset(url: tempUrl)
     let sTracks = try await subAsset.loadTracks(withMediaType: .subtitle)
     guard let srcSub = sTracks.first,
@@ -4851,8 +4783,13 @@ private func dvaMuxSubtitlesIfNeeded(
       return (baseAsset, nil, 0)
     }
     compSub.languageCode = "vie"
+    compSub.extendedLanguageTag = "vi"
+    compSub.isEnabled = true
     let sRange = try await srcSub.load(.timeRange)
     try compSub.insertTimeRange(sRange, of: srcSub, at: .zero)
+
+    _ = try? await comp.load(.duration, .tracks, .availableMediaCharacteristicsWithMediaSelectionOptions)
+    _ = try? await comp.loadMediaSelectionGroup(for: .legible)
 
     return (comp, tempUrl, cues.count)
   } catch {
