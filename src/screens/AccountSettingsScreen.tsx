@@ -1751,6 +1751,16 @@ export function AccountSettingsScreen({
                       versionCode: APP_VERSION_CODE,
                       versionName: APP_VERSION,
                       date: APP_RELEASE_DATE,
+                      title: 'Khắc Phục Lỗi Thoát Ứng Dụng Khi Khởi Động',
+                      changes: [
+                        'Khắc phục triệt để sự cố thoát ứng dụng ngay khi mở ở bản trước do thời điểm đăng ký tác vụ nền thông báo trên iOS',
+                        'Đảm bảo tính năng Thông báo tải xong ngoại tuyến và Thông báo Phim mới & Tập mới khởi động ổn định ngay từ lúc mở ứng dụng',
+                      ],
+                    },
+                    {
+                      versionCode: 57,
+                      versionName: '1.0.56',
+                      date: '29/11/2026',
                       title: 'Thông Báo Tải Ngoại Tuyến & Phim Mới, Tập Mới',
                       changes: [
                         'Tự động gửi thông báo ngay lên màn hình khóa khi tải xong tập phim ngoại tuyến trong lúc bạn đang ở ngoài ứng dụng hoặc khóa máy',

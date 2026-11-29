@@ -2953,7 +2953,7 @@ private final class DvaWebAuthSessionManager: NSObject, ASWebAuthenticationPrese
 #endif
 
 #if os(iOS) && canImport(UserNotifications) && canImport(UIKit)
-private final class DvaNotificationCenter: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
+internal final class DvaNotificationCenter: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
   static let shared = DvaNotificationCenter()
   static let bgRefreshId = "com.dangvietanh.dvaplay.notif-refresh"
   private static let prefEnabledKey = "dva_movie_notif_enabled"
@@ -2966,23 +2966,12 @@ private final class DvaNotificationCenter: NSObject, UNUserNotificationCenterDel
   private var bgRegistered = false
   private var pendingTapJson: String = ""
 
-  func ensureInitialized() {
+  func registerLaunchHandlers() {
+    ensureInitialized()
     lock.lock()
-    let already = initialized
-    initialized = true
     let needBgReg = !bgRegistered
     bgRegistered = true
     lock.unlock()
-
-    if !already {
-      UNUserNotificationCenter.current().delegate = self
-      NotificationCenter.default.addObserver(
-        self,
-        selector: #selector(handleDidEnterBackground),
-        name: UIApplication.didEnterBackgroundNotification,
-        object: nil
-      )
-    }
 
 #if canImport(BackgroundTasks)
     if needBgReg {
@@ -2997,12 +2986,35 @@ private final class DvaNotificationCenter: NSObject, UNUserNotificationCenterDel
 #endif
   }
 
+  func ensureInitialized() {
+    lock.lock()
+    let already = initialized
+    initialized = true
+    lock.unlock()
+
+    if !already {
+      UNUserNotificationCenter.current().delegate = self
+      NotificationCenter.default.addObserver(
+        self,
+        selector: #selector(handleDidEnterBackground),
+        name: UIApplication.didEnterBackgroundNotification,
+        object: nil
+      )
+    }
+  }
+
   @objc private func handleDidEnterBackground() {
     scheduleBackgroundRefreshIfEnabled()
   }
 
   func scheduleBackgroundRefreshIfEnabled() {
 #if canImport(BackgroundTasks)
+    lock.lock()
+    let isReg = bgRegistered
+    lock.unlock()
+    if !isReg {
+      return
+    }
     let enabled = UserDefaults.standard.bool(forKey: Self.prefEnabledKey)
     if !enabled {
       BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.bgRefreshId)
@@ -5404,7 +5416,55 @@ function patchNodeModules(projectRoot) {
     }
   }
 
-  return { fetchModuleChanged, webViewChanged, videoModuleChanged, videoViewChanged, videoPlayerItemChanged, videoPlayerChanged, orientationCtrlChanged };
+  const appDelegatePath = path.join(
+    projectRoot,
+    'node_modules',
+    'expo',
+    'ios',
+    'Expo',
+    'ExpoAppDelegate.swift'
+  );
+  let appDelegateChanged = false;
+  if (fs.existsSync(appDelegatePath)) {
+    const raw = fs.readFileSync(appDelegatePath, 'utf8');
+    const patched = applyExpoAppDelegatePatch(raw);
+    if (patched !== raw.replace(/\r\n/g, '\n')) {
+      fs.writeFileSync(appDelegatePath, patched, 'utf8');
+      appDelegateChanged = true;
+    }
+  }
+
+  return { fetchModuleChanged, webViewChanged, videoModuleChanged, videoViewChanged, videoPlayerItemChanged, videoPlayerChanged, orientationCtrlChanged, appDelegateChanged };
+}
+
+function applyExpoAppDelegatePatch(source) {
+  let content = source.replace(/\r\n/g, '\n');
+  if (content.includes('DvaNotificationCenter.shared.registerLaunchHandlers()')) {
+    return content;
+  }
+
+  const anchor = `  open func application(
+    _ application: UIApplication,
+    didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+  ) -> Bool {
+    return ExpoAppDelegateSubscriberManager.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }`;
+
+  if (!content.includes(anchor)) {
+    throw new Error('Could not find didFinishLaunchingWithOptions anchor in ExpoAppDelegate.swift');
+  }
+
+  const replacement = `  open func application(
+    _ application: UIApplication,
+    didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+  ) -> Bool {
+#if os(iOS) && canImport(UserNotifications) && canImport(UIKit)
+    DvaNotificationCenter.shared.registerLaunchHandlers()
+#endif
+    return ExpoAppDelegateSubscriberManager.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }`;
+
+  return content.replace(anchor, replacement);
 }
 
 function applyExpoVideoPlayerPatch(source) {
@@ -5475,5 +5535,6 @@ withIosNativeProxy.applyExpoVideoViewPatch = applyExpoVideoViewPatch;
 withIosNativeProxy.applyExpoVideoPlayerItemPatch = applyExpoVideoPlayerItemPatch;
 withIosNativeProxy.applyExpoVideoPlayerPatch = applyExpoVideoPlayerPatch;
 withIosNativeProxy.applyExpoOrientationControllerPatch = applyExpoOrientationControllerPatch;
+withIosNativeProxy.applyExpoAppDelegatePatch = applyExpoAppDelegatePatch;
 withIosNativeProxy.patchNodeModules = patchNodeModules;
 module.exports = withIosNativeProxy;
