@@ -420,6 +420,7 @@ export interface AppSettings {
   videoFillMode: 'contain' | 'cover';
   autoDownloadCurrentOnWatch: boolean;
   autoDownloadNextCount: number;
+  autoDownloadNextCustomized?: boolean;
   preferOfflineWhenOnline: boolean;
   offlineDownloadFormat: 'auto' | 'hls' | 'mp4';
   offlineDownloadConcurrency: number;

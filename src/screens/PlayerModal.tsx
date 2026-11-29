@@ -4018,7 +4018,7 @@ export function PlayerModal({
     const wantCurrent = settings.autoDownloadCurrentOnWatch;
     const rawNextCount = Math.max(
       0,
-      Math.min(MAX_AUTO_DOWNLOAD_NEXT_COUNT, settings.autoDownloadNextCount || 0)
+      Math.min(MAX_AUTO_DOWNLOAD_NEXT_COUNT, settings.autoDownloadNextCount ?? 2)
     );
     if (!wantCurrent && rawNextCount === 0) {
       if (lastAutoFollowUpParentIdRef.current) {

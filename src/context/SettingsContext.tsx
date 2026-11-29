@@ -56,7 +56,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   highContrastMode: false,
   videoFillMode: 'contain',
   autoDownloadCurrentOnWatch: false,
-  autoDownloadNextCount: 0,
+  autoDownloadNextCount: 2,
+  autoDownloadNextCustomized: false,
   preferOfflineWhenOnline: true,
   offlineDownloadFormat: 'auto',
   offlineDownloadConcurrency: 3,
@@ -107,11 +108,15 @@ function syncDerivedContrastFields(
   if ('subShowVi' in patch || 'subShowEn' in patch) {
     next.subtitleEnabled = Boolean(next.subShowVi || next.subShowEn);
   }
+  if ('autoDownloadNextCount' in patch && !('autoDownloadNextCustomized' in patch)) {
+    next.autoDownloadNextCustomized = true;
+  }
+  const rawNextCount = Number(next.autoDownloadNextCount);
   next.autoDownloadNextCount = Math.max(
     0,
     Math.min(
       MAX_AUTO_DOWNLOAD_NEXT_COUNT,
-      Math.round(Number(next.autoDownloadNextCount) || 0)
+      Number.isFinite(rawNextCount) ? Math.round(rawNextCount) : 2
     )
   );
   return next;
@@ -132,7 +137,17 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
             const raw = await FileSystem.readAsStringAsync(SETTINGS_FILE);
             const parsed = JSON.parse(raw);
             if (active && parsed && typeof parsed === 'object') {
-              const merged = syncDerivedContrastFields(DEFAULT_SETTINGS, parsed);
+              const parsedCustomized = parsed.autoDownloadNextCustomized === true;
+              const rawSavedNext = Number(parsed.autoDownloadNextCount);
+              const hasExplicitPositive = Number.isFinite(rawSavedNext) && rawSavedNext > 0;
+              const normalizedParsed = { ...parsed };
+              if (!parsedCustomized && !hasExplicitPositive) {
+                normalizedParsed.autoDownloadNextCount = 2;
+                normalizedParsed.autoDownloadNextCustomized = false;
+              } else {
+                normalizedParsed.autoDownloadNextCustomized = true;
+              }
+              const merged = syncDerivedContrastFields(DEFAULT_SETTINGS, normalizedParsed);
               merged.subFontSizeStep = Math.max(
                 1,
                 Math.min(20, Math.round(Number(merged.subFontSizeStep) || 18))

@@ -555,7 +555,7 @@ export function AccountSettingsScreen({
 
   const safeAutoNextCount = Math.max(
     0,
-    Math.min(MAX_AUTO_DOWNLOAD_NEXT_COUNT, settings.autoDownloadNextCount || 0)
+    Math.min(MAX_AUTO_DOWNLOAD_NEXT_COUNT, settings.autoDownloadNextCount ?? 2)
   );
   const totalBytes = offlineItems.reduce((acc, i) => acc + (i.size_bytes || 0), 0);
   const storageLimitGb = Math.max(10, Math.min(100, settings.offlineStorageLimitGb || 20));
@@ -1583,32 +1583,6 @@ export function AccountSettingsScreen({
             bounciness="gentle"
             activeOpacity={0.78}
             style={styles.navRow}
-            disabled={passkeyBusy}
-            onPress={handlePasskeyPress}
-          >
-            <View style={[styles.iosBadge, { backgroundColor: '#38BDF8' }]}>
-              <Ionicons name="finger-print" size={16} color="#FFFFFF" />
-            </View>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.settingLabel}>Liên kết Passkey / Face ID (Apple ID)</Text>
-              <Text style={styles.settingDesc}>
-                {passkeyLinked
-                  ? `Đã liên kết (${passkeyCount} khóa truy cập) • Dùng đăng nhập nhanh không cần mật khẩu`
-                  : 'Chưa liên kết • Chạm để liên kết với iCloud Keychain trên Apple ID'}
-              </Text>
-            </View>
-            {passkeyBusy ? (
-              <ActivityIndicator size="small" color="#38BDF8" />
-            ) : (
-              <Feather name="chevron-right" size={17} color="rgba(255,255,255,0.38)" />
-            )}
-          </BouncyButton>
-
-          <View style={styles.insetDivider} />
-          <BouncyButton
-            bounciness="gentle"
-            activeOpacity={0.78}
-            style={styles.navRow}
             onPress={async () => {
               Haptics.selectionAsync();
               const next = !changelogOpen;
@@ -1644,6 +1618,17 @@ export function AccountSettingsScreen({
                       versionCode: APP_VERSION_CODE,
                       versionName: APP_VERSION,
                       date: APP_RELEASE_DATE,
+                      title: 'Tinh Chỉnh Cài Đặt Ngoại Tuyến, Passkey & Thông Báo Sắp Công Chiếu',
+                      changes: [
+                        'Đặt mặc định Tải thêm tập tiếp theo là 2 tập khi người dùng chưa tùy chỉnh trước đó (vẫn giữ nguyên mức đã chọn nếu bạn đã tự thiết lập)',
+                        'Đổi biểu tượng hộp thoại thông báo Sắp công chiếu sang biểu tượng đồng hồ cát trực quan và phù hợp hơn',
+                        'Loại bỏ dòng Liên kết Passkey / Face ID bị trùng lặp trong mục Ứng dụng & Cập nhật ở màn hình Cài đặt',
+                      ],
+                    },
+                    {
+                      versionCode: 55,
+                      versionName: '1.0.54',
+                      date: '29/11/2026',
                       title: 'Khắc Phục Hiển Thị Phụ Đề Khi Thu Nhỏ Khung Hình',
                       changes: [
                         'Khắc phục triệt để lỗi lớp phụ đề bị ẩn khi chuyển sang chế độ Thu nhỏ khung hình (cả khi bấm nút thu nhỏ trong trình phát lẫn khi vuốt ra màn hình chính)',

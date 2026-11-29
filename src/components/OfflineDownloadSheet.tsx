@@ -127,7 +127,7 @@ export function OfflineDownloadSheet({
     currentStreamCode || orderedEpisodes[0]?.stream_code || '';
   const safeNextCount = Math.max(
     0,
-    Math.min(MAX_AUTO_DOWNLOAD_NEXT_COUNT, settings.autoDownloadNextCount || 0)
+    Math.min(MAX_AUTO_DOWNLOAD_NEXT_COUNT, settings.autoDownloadNextCount ?? 2)
   );
 
   const buildEnqueueReq = (ep?: EpisodeItem): OfflineEnqueueParams => {

@@ -181,7 +181,7 @@ export const TRANSLATE_LANGUAGES: { code: string; name: string }[] = [
   { code: 'zu', name: 'Tiếng Zulu' },
 ];
 
-export const DIRECT_SUBTITLE_BASE_URL = 'https://dangvietanh.com/getlink/uploads/subtitles';
+export const SUBTITLE_DASHBOARD_BASE_URL = 'https://sub.dangvietanh.com/dashboard';
 
 function encodeSubtitleSegments(path: string): string {
   return path
@@ -212,13 +212,6 @@ export function encodeSubtitlePathUrl(rawUrl: string): string {
     const suffix = ampIdx >= 0 ? afterSsl.slice(ampIdx) : '';
     return `${beforeSsl}${encodeSubtitleSegments(rawPath)}${suffix}`;
   }
-  const directMarker = '/getlink/uploads/subtitles/';
-  const directIdx = clean.indexOf(directMarker);
-  if (directIdx >= 0) {
-    const originAndPrefix = clean.slice(0, directIdx + directMarker.length);
-    const relPath = clean.slice(directIdx + directMarker.length);
-    return `${originAndPrefix}${encodeSubtitleSegments(relPath)}`;
-  }
   try {
     return encodeURI(clean);
   } catch {
@@ -235,14 +228,11 @@ export function buildSubtitleUrls(serverFileKey?: string): { vnUrl: string; enUr
   const theloai =
     cleanKey.includes('.Tập.') || /[.\s]T[ậâa]p/i.test(cleanKey) ? 'Phim.Bộ' : 'Phim.Lẻ';
   const baseCode = cleanKey.split(/[.\s]T[ậâa]p/i)[0] || cleanKey.replace(/\.Tập\..*$/, '');
-  const fileName = `${cleanKey}.vtt`;
+  const encodedVnPath = encodeSubtitleSegments(`${theloai}/${baseCode}/Subtitle/VN/${cleanKey}.vtt`);
+  const encodedEnPath = encodeSubtitleSegments(`${theloai}/${baseCode}/Subtitle/EN/${cleanKey}.vtt`);
   return {
-    vnUrl: `${DIRECT_SUBTITLE_BASE_URL}/${[theloai, baseCode, 'Subtitle', 'VN', fileName]
-      .map(encodeURIComponent)
-      .join('/')}`,
-    enUrl: `${DIRECT_SUBTITLE_BASE_URL}/${[theloai, baseCode, 'Subtitle', 'EN', fileName]
-      .map(encodeURIComponent)
-      .join('/')}`,
+    vnUrl: `${SUBTITLE_DASHBOARD_BASE_URL}?ssl=${encodedVnPath}&dtpd=0&vtpd=80&vtpdtt=0`,
+    enUrl: `${SUBTITLE_DASHBOARD_BASE_URL}?ssl=${encodedEnPath}&dtpd=0&vtpd=80&vtpdtt=0`,
   };
 }
 
@@ -484,28 +474,11 @@ export async function loadDualSubtitles(opts: {
   const resolvedVn = resolvedSubtitles.find((s) => s.lang === 'vi')?.url || '';
   const resolvedEn = resolvedSubtitles.find((s) => s.lang === 'en')?.url || '';
 
+  // Priority 2 (auto from server_file_key) -> Priority 3 (DB fallback from stream_resolve.php)
   const vnUrl = constructed.vnUrl || resolvedVn || resolvedSubtitles[0]?.url || '';
   const enUrl = constructed.enUrl || resolvedEn || '';
 
-  // TEMP TEST MODE: Read remote HTTPS direct `.vtt` files first (bypassing Priority 1 offline cache)
-  // to verify direct subtitle loading & PiP subtitles without dashboard.php.
-  // Restore Priority 1 (offline) -> 2 (direct/constructed) -> 3 (resolved) after verification.
-  if (vnUrl || enUrl) {
-    const [vnRaw, enRaw] = await Promise.all([
-      fetchTextSafe(vnUrl, bustCache),
-      fetchTextSafe(enUrl, bustCache),
-    ]);
-    if (vnRaw || enRaw) {
-      return {
-        vnCues: parseVttCues(vnRaw),
-        enCues: parseVttCues(enRaw),
-        vnUrl,
-        enUrl,
-      };
-    }
-  }
-
-  // Fallback to local offline VTT files when remote direct files are unreachable
+  // Priority 1 — Offline: Read locally saved .vtt files directly when available
   if (offlineItem?.subtitles && offlineItem.subtitles.length > 0) {
     const localVn = offlineItem.subtitles.find((s) => s.lang === 'vi') || offlineItem.subtitles[0];
     const localEn = offlineItem.subtitles.find((s) => s.lang === 'en');
@@ -523,9 +496,13 @@ export async function loadDualSubtitles(opts: {
     }
   }
 
+  const [vnRaw, enRaw] = await Promise.all([
+    fetchTextSafe(vnUrl, bustCache),
+    fetchTextSafe(enUrl, bustCache),
+  ]);
   return {
-    vnCues: [],
-    enCues: [],
+    vnCues: parseVttCues(vnRaw),
+    enCues: parseVttCues(enRaw),
     vnUrl,
     enUrl,
   };

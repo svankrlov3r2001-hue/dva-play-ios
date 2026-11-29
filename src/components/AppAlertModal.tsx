@@ -23,6 +23,9 @@ export interface AppAlertOptions {
   cancelable?: boolean;
   tone?: 'info' | 'success' | 'warning' | 'error';
   skipHaptic?: boolean;
+  icon?: keyof typeof Ionicons.glyphMap;
+  iconColor?: string;
+  iconBg?: string;
 }
 
 interface AlertPayload {
@@ -33,6 +36,9 @@ interface AlertPayload {
   cancelable: boolean;
   tone: 'info' | 'success' | 'warning' | 'error';
   skipHaptic?: boolean;
+  icon?: keyof typeof Ionicons.glyphMap;
+  iconColor?: string;
+  iconBg?: string;
 }
 
 interface AlertSnapshot {
@@ -143,6 +149,9 @@ export function showAppAlert(
     cancelable: options?.cancelable !== undefined ? options.cancelable : normalizedButtons.length <= 1,
     tone,
     skipHaptic: options?.skipHaptic,
+    icon: options?.icon,
+    iconColor: options?.iconColor,
+    iconBg: options?.iconBg,
   };
 
   if (!activeAlert) {
@@ -178,7 +187,7 @@ export function showUnavailableMovieAlert(
       'Sắp công chiếu',
       `Bộ phim ${quotedTitle} sẽ được công chiếu trong thời gian sớm nhất. Vui lòng quay lại sau để thưởng thức!`,
       [{ text: 'Đã hiểu', style: 'default' }],
-      { tone: 'info' }
+      { tone: 'info', icon: 'hourglass' }
     );
     return true;
   }
@@ -223,7 +232,7 @@ function AppAlertOverlayCard({
 
   const cardWidth = Math.min(390, Math.max(280, winWidth - 40));
 
-  const badgeConfig =
+  const defaultBadgeConfig =
     current.tone === 'success'
       ? { icon: 'checkmark-circle' as const, color: '#30D158', bg: 'rgba(48, 209, 88, 0.2)' }
       : current.tone === 'error'
@@ -231,6 +240,12 @@ function AppAlertOverlayCard({
         : current.tone === 'warning'
           ? { icon: 'warning' as const, color: '#FFD60A', bg: 'rgba(255, 214, 10, 0.2)' }
           : { icon: 'sparkles' as const, color: '#FFFFFF', bg: 'rgba(229, 9, 20, 0.72)' };
+
+  const badgeConfig = {
+    icon: current.icon ?? defaultBadgeConfig.icon,
+    color: current.iconColor ?? defaultBadgeConfig.color,
+    bg: current.iconBg ?? defaultBadgeConfig.bg,
+  };
 
   const handlePressButton = (btn: AppAlertButton) => {
     Haptics.selectionAsync();
