@@ -73,6 +73,7 @@ import {
 import {
   applyOtaReloadNow,
   checkAndFetchOtaCombinedAsync,
+  getDirectInstallFallbackUrl,
 } from '../services/otaService';
 import {
   isNativeNotificationsSupported,
@@ -134,6 +135,7 @@ export function AccountSettingsScreen({
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [manifest, setManifest] = useState<VersionManifest | null>(null);
   const [directUpdateOpen, setDirectUpdateOpen] = useState(false);
+  const [directPageUrl, setDirectPageUrl] = useState<string | null>(null);
   const [changelogOpen, setChangelogOpen] = useState(false);
   const [proxyCfg, setProxyCfg] = useState<ProxyRuntimeConfig>(() => getProxyConfig());
   const [proxyPresets, setProxyPresets] = useState<ProxyPreset[]>([
@@ -656,6 +658,7 @@ export function AccountSettingsScreen({
       if (res.manifest) {
         setManifest(res.manifest);
       }
+      setDirectPageUrl(res.directPageUrl || null);
 
       if (res.canDirectInstall && res.ipaAvailable && res.directInstallReady && res.manifest) {
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
@@ -674,6 +677,7 @@ export function AccountSettingsScreen({
           ]
         );
       } else if (res.ipaAvailable && res.manifest) {
+        const fallbackUrl = getDirectInstallFallbackUrl(res.manifest, res.directPageUrl);
         showAppAlert(
           `Có phiên bản mới v${res.manifest.versionName}`,
           res.manifest.changelog || 'Phiên bản ứng dụng mới đã sẵn sàng trên trang Tải Ứng Dụng.',
@@ -681,7 +685,7 @@ export function AccountSettingsScreen({
             { text: 'Để sau', style: 'cancel' },
             {
               text: 'Mở trang Tải Ứng Dụng',
-              onPress: () => Linking.openURL(res.manifest?.portalUrl || PORTAL_URL),
+              onPress: () => Linking.openURL(fallbackUrl || PORTAL_URL),
             },
           ]
         );
@@ -1908,6 +1912,7 @@ export function AccountSettingsScreen({
       <AppUpdateModal
         visible={directUpdateOpen}
         manifest={manifest}
+        directPageUrl={directPageUrl}
         onDismiss={() => setDirectUpdateOpen(false)}
       />
     </Animated.View>

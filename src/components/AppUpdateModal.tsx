@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Image,
+  Linking,
   Modal,
   Pressable,
   StyleSheet,
@@ -15,19 +16,36 @@ import { AppAlertInlineHost } from './AppAlertModal';
 import { BouncyButton } from './BouncyButton';
 import { GlassSurface, WaterDropPopupView } from './GlassSurface';
 import { APP_VERSION, COLORS } from '../constants/config';
-import { triggerDirectP12InstallNow } from '../services/otaService';
+import {
+  getDirectInstallFallbackUrl,
+  triggerDirectP12InstallNow,
+} from '../services/otaService';
 import { VersionManifest } from '../types/models';
 
 export interface AppUpdateModalProps {
   visible: boolean;
   manifest: VersionManifest | null;
+  directPageUrl?: string | null;
   onDismiss: () => void;
 }
 
-export function AppUpdateModal({ visible, manifest, onDismiss }: AppUpdateModalProps) {
+export function AppUpdateModal({
+  visible,
+  manifest,
+  directPageUrl,
+  onDismiss,
+}: AppUpdateModalProps) {
   const { width: winWidth } = useWindowDimensions();
   const [installing, setInstalling] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [showSafariFallback, setShowSafariFallback] = useState(false);
+
+  useEffect(() => {
+    if (!visible) {
+      setStatusMsg(null);
+      setShowSafariFallback(false);
+    }
+  }, [visible, manifest?.versionName]);
 
   if (!visible || !manifest) {
     return null;
@@ -35,6 +53,19 @@ export function AppUpdateModal({ visible, manifest, onDismiss }: AppUpdateModalP
 
   const cardWidth = Math.min(400, Math.max(300, winWidth - 36));
   const latestChanges = manifest.history?.[0]?.changes || [];
+  const fallbackSafariUrl = getDirectInstallFallbackUrl(manifest, directPageUrl);
+
+  const handleOpenSafariFallback = async () => {
+    Haptics.selectionAsync();
+    try {
+      await Linking.openURL(fallbackSafariUrl);
+    } catch {
+      setStatusMsg({
+        ok: false,
+        text: 'Không thể mở Safari lúc này. Vui lòng thử lại sau.',
+      });
+    }
+  };
 
   const handleInstallPress = async () => {
     if (installing) return;
@@ -50,9 +81,12 @@ export function AppUpdateModal({ visible, manifest, onDismiss }: AppUpdateModalP
       });
     } catch (err: any) {
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+      setShowSafariFallback(true);
       setStatusMsg({
         ok: false,
-        text: err?.message || 'Không thể khởi chạy trình cập nhật lúc này. Vui lòng thử lại sau.',
+        text:
+          err?.message ||
+          'Không thể khởi chạy trình cập nhật trực tiếp lúc này. Bạn có thể mở trang cài đặt bằng Safari bên dưới.',
       });
     } finally {
       setInstalling(false);
@@ -167,6 +201,26 @@ export function AppUpdateModal({ visible, manifest, onDismiss }: AppUpdateModalP
                 </Text>
               </BouncyButton>
             </View>
+
+            {showSafariFallback ? (
+              <BouncyButton
+                activeOpacity={0.82}
+                style={styles.safariFallbackBtn}
+                onPress={handleOpenSafariFallback}
+              >
+                <Ionicons name="compass-outline" size={17} color="#E2E8F0" />
+                <Text style={styles.safariFallbackBtnTxt}>Mở trang cài đặt bằng Safari</Text>
+              </BouncyButton>
+            ) : statusMsg?.ok ? (
+              <Pressable
+                style={styles.safariHintLink}
+                onPress={handleOpenSafariFallback}
+              >
+                <Text style={styles.safariHintTxt}>
+                  Không thấy hộp thoại cài đặt? Mở bằng Safari
+                </Text>
+              </Pressable>
+            ) : null}
           </View>
         </GlassSurface>
         </WaterDropPopupView>
@@ -318,5 +372,35 @@ const styles = StyleSheet.create({
     color: '#FFF',
     fontSize: 14,
     fontWeight: '700',
+  },
+  safariFallbackBtn: {
+    width: '100%',
+    height: 44,
+    borderRadius: 22,
+    marginTop: 10,
+    backgroundColor: 'rgba(255, 255, 255, 0.14)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.16)',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+  },
+  safariFallbackBtnTxt: {
+    color: '#F8FAFC',
+    fontSize: 13.5,
+    fontWeight: '700',
+  },
+  safariHintLink: {
+    marginTop: 12,
+    paddingVertical: 4,
+    paddingHorizontal: 8,
+  },
+  safariHintTxt: {
+    color: COLORS.muted,
+    fontSize: 12,
+    fontWeight: '600',
+    textDecorationLine: 'underline',
+    textAlign: 'center',
   },
 });

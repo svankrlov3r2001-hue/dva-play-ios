@@ -34,7 +34,6 @@ import {
 import { AuthProvider, useAuth } from './src/context/AuthContext';
 import { SettingsProvider, useSettings } from './src/context/SettingsContext';
 import { AccountSettingsScreen } from './src/screens/AccountSettingsScreen';
-import { CastModal } from './src/screens/CastModal';
 import { ExploreScreen } from './src/screens/ExploreScreen';
 import { HomeScreen } from './src/screens/HomeScreen';
 import { LibraryScreen } from './src/screens/LibraryScreen';
@@ -42,8 +41,9 @@ import { LoginScreen } from './src/screens/LoginScreen';
 import { MovieDetailScreen } from './src/screens/MovieDetailScreen';
 import { OfflineMovieDetailScreen } from './src/screens/OfflineMovieDetailScreen';
 import { PlayerLaunchParams, PlayerModal } from './src/screens/PlayerModal';
-import { QuickLoginQrModal } from './src/screens/QuickLoginQrModal';
 import { SearchScreen } from './src/screens/SearchScreen';
+import { ShortsModal } from './src/screens/ShortsModal';
+import { UnifiedQrCastModal, UnifiedQrTab } from './src/screens/UnifiedQrCastModal';
 import {
   ActivePlaybackSession,
   clearActivePlaybackSession,
@@ -170,8 +170,9 @@ function RootAppContent() {
   const closingFallbackRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const closingStableRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const closingRafRef = useRef<number | null>(null);
-  const [castVisible, setCastVisible] = useState(false);
-  const [quickLoginQrVisible, setQuickLoginQrVisible] = useState(false);
+  const [unifiedQrCastVisible, setUnifiedQrCastVisible] = useState(false);
+  const [unifiedQrCastTab, setUnifiedQrCastTab] = useState<UnifiedQrTab>('login');
+  const [shortsVisible, setShortsVisible] = useState(false);
   const [updateManifest, setUpdateManifest] = useState<VersionManifest | null>(null);
   const [updateModalVisible, setUpdateModalVisible] = useState(false);
   const startupUpdateCheckedRef = useRef(false);
@@ -470,7 +471,8 @@ function RootAppContent() {
         setPreviewMovie(null);
         setDetailId(null);
         setOfflineDetailId(null);
-        setCastVisible(false);
+        setUnifiedQrCastVisible(false);
+        setShortsVisible(false);
         setActiveTab('home');
       }
     } else if (prevAuthTransitionRef.current !== null && authTransition === null) {
@@ -1056,8 +1058,8 @@ function RootAppContent() {
                     !detailId &&
                     !previewId &&
                     !accountOpen &&
-                    !castVisible &&
-                    !quickLoginQrVisible &&
+                    !unifiedQrCastVisible &&
+                    !shortsVisible &&
                     !isLocked &&
                     !splashVisible
                   }
@@ -1065,11 +1067,12 @@ function RootAppContent() {
                   onOpenPreview={handleOpenPreview}
                   onOpenDetail={(id) => setDetailId(id)}
                   onPlayDirect={handlePlayDirect}
-                  onOpenCast={() => {
+                  onOpenUnifiedQrCast={() => {
                     setCastMovie(null);
-                    setCastVisible(true);
+                    setUnifiedQrCastTab('login');
+                    setUnifiedQrCastVisible(true);
                   }}
-                  onOpenQuickLoginQr={() => setQuickLoginQrVisible(true)}
+                  onOpenShorts={() => setShortsVisible(true)}
                   onOpenAccount={() => setAccountOpen(true)}
                   onNavigateExplore={() => setActiveTab('explore')}
                 />
@@ -1122,7 +1125,8 @@ function RootAppContent() {
               onPlay={(p) => launchPlayerWithCurtain(p)}
               onOpenCastWithMovie={(m) => {
                 setCastMovie(m);
-                setCastVisible(true);
+                setUnifiedQrCastTab('cast');
+                setUnifiedQrCastVisible(true);
               }}
               onSelectRelated={(newId) => {
                 setDetailInstant(false);
@@ -1157,22 +1161,38 @@ function RootAppContent() {
               onClose={() => setAccountOpen(false)}
               onOpenCast={() => {
                 setCastMovie(null);
-                setCastVisible(true);
+                setUnifiedQrCastTab('cast');
+                setUnifiedQrCastVisible(true);
               }}
             />
 
-            <CastModal
-              visible={castVisible}
+            <UnifiedQrCastModal
+              visible={unifiedQrCastVisible}
+              initialTab={unifiedQrCastTab}
               movieToCast={castMovie}
-              onClose={() => setCastVisible(false)}
-            />
-
-            <QuickLoginQrModal
-              visible={quickLoginQrVisible}
-              onClose={() => setQuickLoginQrVisible(false)}
+              onClose={() => setUnifiedQrCastVisible(false)}
             />
           </Animated.View>
         </SafeAreaInsetsContext.Provider>
+
+        <ShortsModal
+          visible={shortsVisible}
+          onClose={() => setShortsVisible(false)}
+          onOpenFullMovie={({ videosId, streamCode, title, resumeSeconds }) => {
+            setShortsVisible(false);
+            if (streamCode) {
+              launchPlayerWithCurtain({
+                videosId,
+                streamCode,
+                title,
+                initialResumeSec: resumeSeconds && resumeSeconds > 0 ? resumeSeconds : undefined,
+              });
+            } else if (videosId > 0) {
+              setDetailInstant(false);
+              setDetailId(videosId);
+            }
+          }}
+        />
 
         <PlayerModal
           visible={playerPhase === 'active' && playerParams !== null}

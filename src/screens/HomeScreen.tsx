@@ -101,8 +101,8 @@ interface HomeScreenProps {
   onOpenPreview: (item: MovieItem) => void;
   onOpenDetail: (videosId: number) => void;
   onPlayDirect: (item: MovieItem) => void;
-  onOpenCast: () => void;
-  onOpenQuickLoginQr: () => void;
+  onOpenUnifiedQrCast: () => void;
+  onOpenShorts: () => void;
   onOpenAccount: () => void;
   onNavigateExplore?: () => void;
   isFocused?: boolean;
@@ -113,8 +113,8 @@ export function HomeScreen({
   onOpenPreview,
   onOpenDetail,
   onPlayDirect,
-  onOpenCast,
-  onOpenQuickLoginQr,
+  onOpenUnifiedQrCast,
+  onOpenShorts,
   onOpenAccount,
   onNavigateExplore,
   isFocused = true,
@@ -394,22 +394,23 @@ export function HomeScreen({
             <View style={styles.headerActions}>
               <BouncyButton
                 style={styles.iconCircle}
-                accessibilityLabel="Quét QR đăng nhập nhanh"
+                accessibilityLabel="Quét QR & Chiếu lên TV"
                 onPress={() => {
                   Haptics.selectionAsync();
-                  onOpenQuickLoginQr();
+                  onOpenUnifiedQrCast();
                 }}
               >
-                <Ionicons name="qr-code-outline" size={18} color="#FFF" />
+                <Ionicons name="scan-outline" size={18} color="#FFF" />
               </BouncyButton>
               <BouncyButton
-                style={styles.iconCircle}
+                style={[styles.iconCircle, styles.shortsIconCircle]}
+                accessibilityLabel="Shorts - Video ngắn"
                 onPress={() => {
                   Haptics.selectionAsync();
-                  onOpenCast();
+                  onOpenShorts();
                 }}
               >
-                <Ionicons name="tv-outline" size={18} color="#FFF" />
+                <Ionicons name="play-circle-outline" size={19} color="#FF4D79" />
               </BouncyButton>
               <BouncyButton style={styles.iconCircle} onPress={openNotifications}>
                 <Ionicons name="notifications-outline" size={18} color="#FFF" />
@@ -821,6 +822,11 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(255,255,255,0.08)',
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  shortsIconCircle: {
+    backgroundColor: 'rgba(229, 9, 20, 0.16)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 77, 121, 0.32)',
   },
   avatarCircleBtn: {
     width: 34,

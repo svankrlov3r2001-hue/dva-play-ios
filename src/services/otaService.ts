@@ -6,6 +6,7 @@ import {
   APP_VERSION,
   APP_VERSION_CODE,
   EXPO_UPDATES_URL,
+  PORTAL_URL,
 } from '../constants/config';
 import {
   checkOtaUpdateApi,
@@ -14,6 +15,20 @@ import {
 } from './api';
 import { AppSigningInfo, getAppSigningInfo } from './localMediaServer';
 import { VersionManifest } from '../types/models';
+
+type DirectInstallStatusPayload = {
+  success?: boolean;
+  signed_ipa_ready?: boolean;
+  user_signed_ready?: boolean;
+  user_id?: number;
+  direct_page_url?: string;
+  versionName?: string;
+  versionCode?: number;
+  signed_bundle_id?: string;
+  file_size?: number;
+};
+
+let cachedDirectPageUrl: string | null = null;
 
 export interface OtaRuntimeState {
   isEnabled: boolean;
@@ -34,6 +49,7 @@ export interface CombinedUpdateCheckResult {
   ipaAvailable: boolean;
   canDirectInstall: boolean;
   directInstallReady: boolean;
+  directPageUrl?: string | null;
   signingInfo: AppSigningInfo;
   manifest: VersionManifest | null;
 }
@@ -99,13 +115,27 @@ export async function runSilentBackgroundOtaSync(): Promise<boolean> {
   }
 }
 
+export function getDirectInstallFallbackUrl(
+  manifest?: VersionManifest | null,
+  explicitDirectPageUrl?: string | null
+): string {
+  const candidate = (explicitDirectPageUrl || cachedDirectPageUrl || '').trim();
+  if (candidate && /^https?:\/\//i.test(candidate)) {
+    return candidate;
+  }
+  if (manifest?.portalUrl && /^https?:\/\//i.test(manifest.portalUrl)) {
+    return manifest.portalUrl;
+  }
+  return PORTAL_URL;
+}
+
 /**
  * Explicit OTA + .ipa + P12 direct overwrite install check.
  */
 export async function checkAndFetchOtaCombinedAsync(): Promise<CombinedUpdateCheckResult> {
   const state = getOtaRuntimeState();
   const signingInfo = getAppSigningInfo();
-  const canDirectInstall = Boolean(signingInfo.canDirectInstall && signingInfo.isP12Signed);
+  let canDirectInstall = Boolean(signingInfo.canDirectInstall || signingInfo.isP12Signed);
 
   let otaUpdated = false;
   let otaUpdateId: string | null = state.updateId;
@@ -135,10 +165,24 @@ export async function checkAndFetchOtaCombinedAsync(): Promise<CombinedUpdateChe
   } catch {}
 
   let directInstallReady = false;
-  if (canDirectInstall && ipaAvailable) {
+  let directPageUrl: string | null = cachedDirectPageUrl;
+  if (ipaAvailable) {
     try {
-      const status = await fetchDirectInstallStatusApi();
-      directInstallReady = Boolean(status?.signed_ipa_ready);
+      const status = (await fetchDirectInstallStatusApi()) as DirectInstallStatusPayload;
+      if (status?.direct_page_url && /^https?:\/\//i.test(status.direct_page_url)) {
+        cachedDirectPageUrl = status.direct_page_url;
+        directPageUrl = status.direct_page_url;
+      }
+      const userSignedReady = Boolean(status?.user_signed_ready);
+      const serverIpaReady = Boolean(status?.signed_ipa_ready || userSignedReady);
+      const deviceCertEligible =
+        Boolean(signingInfo.canDirectInstall || signingInfo.isP12Signed) ||
+        (userSignedReady && signingInfo.ttlDays > 30);
+
+      if (deviceCertEligible && serverIpaReady) {
+        canDirectInstall = true;
+        directInstallReady = true;
+      }
     } catch {
       directInstallReady = false;
     }
@@ -152,6 +196,7 @@ export async function checkAndFetchOtaCombinedAsync(): Promise<CombinedUpdateChe
     ipaAvailable,
     canDirectInstall,
     directInstallReady,
+    directPageUrl,
     signingInfo,
     manifest,
   };
@@ -168,5 +213,11 @@ export async function triggerDirectP12InstallNow(): Promise<void> {
   if (!res?.success || !res?.itms_url || !res.itms_url.startsWith('itms-services://')) {
     throw new Error('Không thể khởi tạo liên kết cập nhật trực tiếp.');
   }
-  await Linking.openURL(res.itms_url);
+  try {
+    await Linking.openURL(res.itms_url);
+  } catch {
+    throw new Error(
+      'iPhone chưa mở được hộp thoại cài đặt trực tiếp. Vui lòng chọn Mở bằng Safari bên dưới để cài đặt.'
+    );
+  }
 }

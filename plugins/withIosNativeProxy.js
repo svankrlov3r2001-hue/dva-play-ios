@@ -2531,14 +2531,11 @@ private func dvaRunProxyProbe(
 
 private func dvaBuildSigningInfoJson() -> String {
   let infoDict = Bundle.main.infoDictionary ?? [:]
-  let infoSignedFlag = ((infoDict["DvaSignedBuild"] as? Bool) == true) ||
-    ((infoDict["DvaSignedBuild"] as? NSNumber)?.boolValue == true)
   let infoTeamId = (infoDict["DvaSignedTeamId"] as? String) ?? ""
   let bundleId = Bundle.main.bundleIdentifier ?? ""
   let profile = dvaReadEmbeddedMobileProvision()
 
   var hasEmbeddedProfile = false
-  var isAdHocOrDist = false
   var teamId = infoTeamId
   var teamName = ""
   var expiresAt = ""
@@ -2547,9 +2544,6 @@ private func dvaBuildSigningInfoJson() -> String {
 
   if let profile {
     hasEmbeddedProfile = true
-    let ent = (profile["Entitlements"] as? [String: Any]) ?? [:]
-    let getTaskAllow = ((ent["get-task-allow"] as? Bool) ?? ((ent["get-task-allow"] as? NSNumber)?.boolValue)) ?? false
-    isAdHocOrDist = !getTaskAllow
     ttl = (profile["TimeToLive"] as? Int) ?? ((profile["TimeToLive"] as? NSNumber)?.intValue ?? 0)
     if let teamArr = profile["TeamIdentifier"] as? [String], let firstTeam = teamArr.first, !firstTeam.isEmpty {
       teamId = firstTeam
@@ -2558,13 +2552,16 @@ private func dvaBuildSigningInfoJson() -> String {
     if let expDate = profile["ExpirationDate"] as? Date {
       expiresAt = ISO8601DateFormatter().string(from: expDate)
       notExpired = expDate > Date()
+      if ttl <= 0 {
+        let baseDate = (profile["CreationDate"] as? Date) ?? Date()
+        ttl = max(0, Int(expDate.timeIntervalSince(baseDate) / 86400.0))
+      }
     } else {
       notExpired = ttl > 30
     }
   }
 
-  let teamMatches = infoTeamId.isEmpty || (!teamId.isEmpty && infoTeamId == teamId)
-  let isP12Signed = infoSignedFlag && hasEmbeddedProfile && isAdHocOrDist && ttl > 30 && notExpired && teamMatches
+  let isP12Signed = hasEmbeddedProfile && ttl > 30 && notExpired
 
   let payload: [String: Any] = [
     "isP12Signed": isP12Signed,
