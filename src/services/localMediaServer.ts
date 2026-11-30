@@ -6,6 +6,7 @@ interface DvaNativeMediaServerBridge {
   dvaGetOfflineMediaServerPort(): Promise<number>;
   dvaStopOfflineMediaServer(): Promise<boolean>;
   dvaHasPipSubtitleProxy?: () => boolean;
+  dvaHasMp4CodecProxy?: () => boolean;
   dvaSetPipSubtitleCues?: (cuesJson: string) => boolean;
   dvaSetPipSubtitleCuesForUrl?: (url: string, cuesJson: string) => boolean;
   dvaGetSigningInfo?: () => string;
@@ -74,6 +75,28 @@ export function isNativePipProxySupported(): boolean {
   } catch {
     return false;
   }
+}
+
+export function isNativeMp4CodecProxySupported(): boolean {
+  const bridge = getNativeMediaBridge();
+  if (!bridge || typeof bridge.dvaHasMp4CodecProxy !== 'function') {
+    return false;
+  }
+  try {
+    return Boolean(bridge.dvaHasMp4CodecProxy());
+  } catch {
+    return false;
+  }
+}
+
+export function buildLocalMp4ProxyUrl(remoteUrl: string, port?: number): string | null {
+  const cleanUrl = String(remoteUrl || '').trim();
+  const activePort = port && port > 0 ? port : cachedPort;
+  if (!cleanUrl || !activePort || activePort <= 0) return null;
+  if (!/^https?:\/\//i.test(cleanUrl) || cleanUrl.startsWith('http://127.0.0.1:')) {
+    return cleanUrl;
+  }
+  return `http://127.0.0.1:${activePort}/mp4-proxy?src=${encodeURIComponent(cleanUrl)}`;
 }
 
 export function setNativePipSubtitleCues(

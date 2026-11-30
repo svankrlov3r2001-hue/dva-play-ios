@@ -4,7 +4,9 @@ import {
   StreamResolvedData,
 } from '../types/models';
 import {
+  buildLocalMp4ProxyUrl,
   buildLocalOfflineUrl,
+  isNativeMp4CodecProxySupported,
   isNativePipProxySupported,
 } from './localMediaServer';
 
@@ -341,6 +343,9 @@ export function buildOfflineServerUrl(
   const httpUrl = pipRel && localServerPort > 0 ? buildLocalOfflineUrl(pipRel, localServerPort) : '';
   if (isHls) {
     return { url: httpUrl || offlineItem.local_uri || '', format: 'hls' };
+  }
+  if (httpUrl && isNativeMp4CodecProxySupported()) {
+    return { url: httpUrl, format: 'mp4' };
   }
   return { url: offlineItem.local_uri || httpUrl || '', format: 'mp4' };
 }
@@ -735,6 +740,18 @@ export function wrapUrlForIosNativePlayer(opts: {
 
   // Offline HLS already points directly to local loopback pip_master.m3u8
   if (serverId === '99' || format !== 'hls') {
+    if (
+      format !== 'hls' &&
+      serverId !== '99' &&
+      localServerPort > 0 &&
+      isNativeMp4CodecProxySupported() &&
+      !rawUrl.startsWith('http://127.0.0.1:')
+    ) {
+      const proxiedMp4 = buildLocalMp4ProxyUrl(rawUrl, localServerPort);
+      if (proxiedMp4) {
+        return { uri: proxiedMp4, contentType: 'progressive' };
+      }
+    }
     return { uri: rawUrl, contentType: format === 'hls' ? 'hls' : 'progressive' };
   }
 

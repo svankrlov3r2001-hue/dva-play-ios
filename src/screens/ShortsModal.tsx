@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Animated,
   AppState,
@@ -30,7 +30,12 @@ import { WaterDropPopupView } from '../components/GlassSurface';
 import { SkeletonBox, useShimmerProgress } from '../components/SkeletonLoaders';
 import { COLORS } from '../constants/config';
 import { toggleWishlistApi } from '../services/api';
-import { setNativeVideoPlaybackActive } from '../services/localMediaServer';
+import {
+  buildLocalMp4ProxyUrl,
+  getCachedOfflineMediaServerPort,
+  isNativeMp4CodecProxySupported,
+  setNativeVideoPlaybackActive,
+} from '../services/localMediaServer';
 import {
   clearShortsCache,
   fetchShortsBatch,
@@ -260,6 +265,7 @@ interface ShortItemCardProps {
   itemWidth: number;
   itemHeight: number;
   isLandscape: boolean;
+  landscapeFillMode: 'contain' | 'cover';
   isMuted: boolean;
   subLang: SubtitleLangMode;
   aiGimbalEnabled: boolean;
@@ -270,6 +276,7 @@ interface ShortItemCardProps {
   onSelectSubLang: (lang: SubtitleLangMode) => void;
   onToggleAiGimbal: () => void;
   onToggleLandscape: () => void;
+  onToggleLandscapeFillMode: () => void;
   onManualPanLockChange: (locked: boolean) => void;
   onAutoAdvance: (fromIndex: number) => void;
   onClose: () => void;
@@ -286,6 +293,7 @@ const ShortItemCard = React.memo(function ShortItemCard({
   itemWidth,
   itemHeight,
   isLandscape,
+  landscapeFillMode,
   isMuted,
   subLang,
   aiGimbalEnabled,
@@ -296,6 +304,7 @@ const ShortItemCard = React.memo(function ShortItemCard({
   onSelectSubLang,
   onToggleAiGimbal,
   onToggleLandscape,
+  onToggleLandscapeFillMode,
   onManualPanLockChange,
   onAutoAdvance,
   onClose,
@@ -972,6 +981,7 @@ const ShortItemCard = React.memo(function ShortItemCard({
                 isActive={isActive}
                 isMuted={isMuted}
                 isLandscape={isLandscape}
+                landscapeFillMode={landscapeFillMode}
                 faceTrackingEnabled={faceTrackActive}
                 subtitleSpeaking={Boolean(activeSubtitle)}
                 onFaceTrack={handleAiFaceTrack}
@@ -1019,7 +1029,7 @@ const ShortItemCard = React.memo(function ShortItemCard({
       </View>
 
       {/* Buffering Skeleton Play Indicator (matching iOS PlayerModal) */}
-      {isActive && isBuffering && !userPaused ? (
+      {isActive && isBuffering && !userPaused && (!isLandscape || !landscapeHudVisible) ? (
         <View pointerEvents="none" style={styles.centerOverlay}>
           <ShortsBufferingSkeletonButton />
         </View>
@@ -1435,8 +1445,8 @@ const ShortItemCard = React.memo(function ShortItemCard({
                 styles.landscapeSubtitleWrap,
                 {
                   bottom: landscapeHudVisible
-                    ? Math.max(insets.bottom + 98, 106)
-                    : Math.max(insets.bottom + 24, 30),
+                    ? 92
+                    : Math.max(insets.bottom + 14, 22),
                 },
               ]}
             >
@@ -1464,9 +1474,9 @@ const ShortItemCard = React.memo(function ShortItemCard({
                 style={[
                   styles.landscapeTopBar,
                   {
-                    paddingTop: Math.max(insets.top + 8, 14),
-                    paddingLeft: Math.max(insets.left + 16, 22),
-                    paddingRight: Math.max(insets.right + 16, 22),
+                    paddingTop: Math.max(insets.top + 2, 10),
+                    paddingLeft: 18,
+                    paddingRight: 18,
                   },
                 ]}
               >
@@ -1518,7 +1528,7 @@ const ShortItemCard = React.memo(function ShortItemCard({
                 </View>
               </View>
 
-              {/* Landscape Center Playback Controls */}
+              {/* Landscape Center Playback Controls (centered identically to iOS PlayerModal) */}
               <View pointerEvents="box-none" style={styles.landscapeCenterRow}>
                 <BouncyButton onPress={() => handleRelativeSeek(-10)} accessibilityLabel="Tua lùi 10 giây">
                   <ShortsGlass radius={40} style={styles.landscapeSeekBtn} contentStyle={styles.centeredFill}>
@@ -1534,14 +1544,18 @@ const ShortItemCard = React.memo(function ShortItemCard({
                   }}
                   accessibilityLabel={isPlaying ? 'Tạm dừng' : 'Phát'}
                 >
-                  <ShortsGlass radius={40} style={styles.landscapePlayBtn} contentStyle={styles.centeredFill}>
-                    <Ionicons
-                      name={isPlaying && !userPaused ? 'pause' : 'play'}
-                      size={32}
-                      color="#FFFFFF"
-                      style={isPlaying && !userPaused ? undefined : { marginLeft: 3 }}
-                    />
-                  </ShortsGlass>
+                  {isBuffering && !userPaused && !isPlaying ? (
+                    <ShortsBufferingSkeletonButton />
+                  ) : (
+                    <ShortsGlass radius={40} style={styles.landscapePlayBtn} contentStyle={styles.centeredFill}>
+                      <Ionicons
+                        name={isPlaying && !userPaused ? 'pause' : 'play'}
+                        size={38}
+                        color="#FFFFFF"
+                        style={isPlaying && !userPaused ? undefined : { marginLeft: 3 }}
+                      />
+                    </ShortsGlass>
+                  )}
                 </BouncyButton>
 
                 <BouncyButton onPress={() => handleRelativeSeek(10)} accessibilityLabel="Tua tới 10 giây">
@@ -1557,9 +1571,9 @@ const ShortItemCard = React.memo(function ShortItemCard({
                 style={[
                   styles.landscapeBottomBar,
                   {
-                    paddingBottom: Math.max(insets.bottom + 12, 16),
-                    paddingLeft: Math.max(insets.left + 20, 24),
-                    paddingRight: Math.max(insets.right + 20, 24),
+                    paddingBottom: Math.max(insets.bottom > 0 ? insets.bottom - 2 : 10, 12),
+                    paddingLeft: 18,
+                    paddingRight: 18,
                   },
                 ]}
               >
@@ -1628,6 +1642,26 @@ const ShortItemCard = React.memo(function ShortItemCard({
                       </ShortsGlass>
                     </BouncyButton>
 
+                    <BouncyButton
+                      onPress={() => {
+                        onToggleLandscapeFillMode();
+                        scheduleLandscapeHudHide();
+                      }}
+                      accessibilityLabel="Chuyển chế độ tràn viền màn hình"
+                    >
+                      <ShortsGlass
+                        radius={40}
+                        style={styles.landscapeIconPillBtn}
+                        contentStyle={styles.centeredFill}
+                      >
+                        <Ionicons
+                          name={landscapeFillMode === 'cover' ? 'contract-outline' : 'scan-outline'}
+                          size={17}
+                          color={landscapeFillMode === 'cover' ? '#FF3B4E' : '#FFFFFF'}
+                        />
+                      </ShortsGlass>
+                    </BouncyButton>
+
                     <BouncyButton onPress={onToggleLandscape}>
                       <ShortsGlass
                         radius={40}
@@ -1659,7 +1693,7 @@ const ShortItemCard = React.memo(function ShortItemCard({
             style={[
               styles.subPopupAnchor,
               isLandscape
-                ? { right: Math.max(insets.right + 28, 32), bottom: Math.max(insets.bottom + 72, 78) }
+                ? { right: 18, bottom: 68 }
                 : { right: 80, bottom: Math.max(insets.bottom + 170, 180) },
             ]}
           >
@@ -1732,6 +1766,7 @@ interface ShortItemPlayerSurfaceProps {
   isActive: boolean;
   isMuted: boolean;
   isLandscape: boolean;
+  landscapeFillMode: 'contain' | 'cover';
   faceTrackingEnabled: boolean;
   subtitleSpeaking: boolean;
   onFaceTrack: (normalizedX: number, mode?: string, aspect?: number) => void;
@@ -1764,6 +1799,7 @@ function ShortItemPlayerSurface({
   isActive,
   isMuted,
   isLandscape,
+  landscapeFillMode,
   faceTrackingEnabled,
   subtitleSpeaking,
   onFaceTrack,
@@ -1789,17 +1825,21 @@ function ShortItemPlayerSurface({
   const isMutedRef = useRef<boolean>(isMuted);
   isMutedRef.current = isMuted;
 
-  const source = useMemo(
-    () => ({
-      uri: item.videoUrl,
+  const source = useMemo(() => {
+    const localPort = getCachedOfflineMediaServerPort();
+    const proxied =
+      localPort > 0 && isNativeMp4CodecProxySupported()
+        ? buildLocalMp4ProxyUrl(item.videoUrl, localPort)
+        : null;
+    return {
+      uri: proxied || item.videoUrl,
       contentType: 'progressive' as const,
       metadata: {
         title: item.title,
         artist: 'Đặng Việt Anh',
       },
-    }),
-    [item.videoUrl, item.title]
-  );
+    };
+  }, [item.videoUrl, item.title]);
 
   const player = useVideoPlayer(source, (p) => {
     p.timeUpdateEventInterval = 0.2;
@@ -2094,7 +2134,7 @@ function ShortItemPlayerSurface({
     <NativeVideoView
       player={player}
       style={StyleSheet.absoluteFill}
-      contentFit={isLandscape ? 'contain' : 'cover'}
+      contentFit={isLandscape ? landscapeFillMode : 'cover'}
       nativeControls={false}
       allowsPictureInPicture={false}
     />
@@ -2115,6 +2155,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
   const [loadError, setLoadError] = useState<string>('');
   const [activeIndex, setActiveIndex] = useState<number>(0);
   const [isLandscape, setIsLandscape] = useState<boolean>(false);
+  const [landscapeFillMode, setLandscapeFillMode] = useState<'contain' | 'cover'>('contain');
   const [isMuted, setIsMuted] = useState<boolean>(false);
   const [subLang, setSubLang] = useState<SubtitleLangMode>('vn');
   const [aiGimbalEnabled, setAiGimbalEnabled] = useState<boolean>(true);
@@ -2126,7 +2167,10 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
   const activeIndexRef = useRef<number>(0);
   activeIndexRef.current = activeIndex;
   const isRotatingRef = useRef<boolean>(false);
+  const lockedRotationIndexRef = useRef<number | null>(null);
+  const prevScreenHeightRef = useRef<number>(screenHeight);
   const rotateUnlockTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const rotateSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fetchingMoreRef = useRef<boolean>(false);
   const seenKeysRef = useRef<Set<string>>(new Set());
   const usedWindowsRef = useRef<Map<string, Array<{ start: number; end: number }>>>(new Map());
@@ -2144,6 +2188,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
     return () => {
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
       if (rotateUnlockTimerRef.current) clearTimeout(rotateUnlockTimerRef.current);
+      if (rotateSettleTimerRef.current) clearTimeout(rotateSettleTimerRef.current);
     };
   }, []);
 
@@ -2210,31 +2255,70 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
     }
   }, [activeIndex, items, loadBatch]);
 
-  // Keep FlatList locked to activeIndex instantaneously when orientation / screenHeight changes
+  const lockRotationAtCurrentIndex = useCallback((durationMs = 1200) => {
+    if (lockedRotationIndexRef.current === null) {
+      lockedRotationIndexRef.current = activeIndexRef.current;
+    }
+    isRotatingRef.current = true;
+    if (rotateUnlockTimerRef.current) clearTimeout(rotateUnlockTimerRef.current);
+    rotateUnlockTimerRef.current = setTimeout(() => {
+      isRotatingRef.current = false;
+      lockedRotationIndexRef.current = null;
+    }, durationMs);
+  }, []);
+
+  const snapListToLockedIndex = useCallback(
+    (heightOverride?: number) => {
+      const targetIdx =
+        lockedRotationIndexRef.current !== null
+          ? lockedRotationIndexRef.current
+          : activeIndexRef.current;
+      if (!items.length || !flatListRef.current) return;
+      const pageH = heightOverride && heightOverride > 0 ? heightOverride : screenHeight;
+      if (pageH <= 0) return;
+      const idx = Math.max(0, Math.min(items.length - 1, targetIdx));
+      const targetOffset = idx * pageH;
+      try {
+        flatListRef.current.scrollToOffset({ offset: targetOffset, animated: false });
+      } catch {}
+    },
+    [items.length, screenHeight]
+  );
+
+  // Detect screenHeight orientation transitions before paint and keep FlatList pinned to activeIndex
+  useLayoutEffect(() => {
+    if (Math.abs(screenHeight - prevScreenHeightRef.current) > 2) {
+      prevScreenHeightRef.current = screenHeight;
+      lockRotationAtCurrentIndex(1200);
+      snapListToLockedIndex(screenHeight);
+    }
+  }, [screenHeight, lockRotationAtCurrentIndex, snapListToLockedIndex]);
+
   useEffect(() => {
     if (!items.length || !flatListRef.current || screenHeight <= 0) return;
-    const idx = Math.max(0, Math.min(items.length - 1, activeIndexRef.current));
-    const targetOffset = idx * screenHeight;
-    try {
-      flatListRef.current.scrollToOffset({ offset: targetOffset, animated: false });
-    } catch {}
+    if (lockedRotationIndexRef.current === null && !isRotatingRef.current) return;
+    snapListToLockedIndex(screenHeight);
     const rafId = requestAnimationFrame(() => {
-      try {
-        flatListRef.current?.scrollToOffset({ offset: targetOffset, animated: false });
-      } catch {}
+      snapListToLockedIndex(screenHeight);
     });
-    return () => cancelAnimationFrame(rafId);
-  }, [screenHeight, screenWidth, items.length]);
+    if (rotateSettleTimerRef.current) clearTimeout(rotateSettleTimerRef.current);
+    rotateSettleTimerRef.current = setTimeout(() => {
+      snapListToLockedIndex(screenHeight);
+    }, 140);
+    return () => {
+      cancelAnimationFrame(rafId);
+      if (rotateSettleTimerRef.current) {
+        clearTimeout(rotateSettleTimerRef.current);
+        rotateSettleTimerRef.current = null;
+      }
+    };
+  }, [screenHeight, screenWidth, isLandscape, items.length, snapListToLockedIndex]);
 
   const handleToggleLandscape = useCallback(() => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     setIsManualPanLocked(false);
     // Lock activeIndex changes while orientation dimensions transition so AVPlayer never remounts
-    isRotatingRef.current = true;
-    if (rotateUnlockTimerRef.current) clearTimeout(rotateUnlockTimerRef.current);
-    rotateUnlockTimerRef.current = setTimeout(() => {
-      isRotatingRef.current = false;
-    }, 650);
+    lockRotationAtCurrentIndex(1200);
 
     setIsLandscape((prev) => {
       const next = !prev;
@@ -2247,7 +2331,16 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
       }
       return next;
     });
-  }, []);
+  }, [lockRotationAtCurrentIndex]);
+
+  const handleToggleLandscapeFillMode = useCallback(() => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    setLandscapeFillMode((prev) => {
+      const next = prev === 'contain' ? 'cover' : 'contain';
+      showToast(next === 'cover' ? 'Tràn viền màn hình' : 'Tỷ lệ màn hình gốc');
+      return next;
+    });
+  }, [showToast]);
 
   const handleToggleMute = useCallback(() => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
@@ -2329,7 +2422,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
 
   const onViewableItemsChanged = useRef(
     ({ viewableItems }: { viewableItems: Array<{ index?: number | null }> }) => {
-      if (isRotatingRef.current) return;
+      if (isRotatingRef.current || lockedRotationIndexRef.current !== null) return;
       if (!viewableItems || !viewableItems.length) return;
       const primary = viewableItems[0];
       if (typeof primary.index === 'number' && primary.index >= 0) {
@@ -2340,7 +2433,13 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
 
   const handleMomentumScrollEnd = useCallback(
     (e: { nativeEvent: { contentOffset: { y: number } } }) => {
-      if (isRotatingRef.current || screenHeight <= 0) return;
+      if (
+        isRotatingRef.current ||
+        lockedRotationIndexRef.current !== null ||
+        screenHeight <= 0
+      ) {
+        return;
+      }
       const idx = Math.round(e.nativeEvent.contentOffset.y / screenHeight);
       if (idx >= 0 && idx < items.length) {
         setActiveIndex(idx);
@@ -2348,6 +2447,31 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
     },
     [screenHeight, items.length]
   );
+
+  const handleFlatListScrollBeginDrag = useCallback(() => {
+    isRotatingRef.current = false;
+    lockedRotationIndexRef.current = null;
+    if (rotateUnlockTimerRef.current) {
+      clearTimeout(rotateUnlockTimerRef.current);
+      rotateUnlockTimerRef.current = null;
+    }
+  }, []);
+
+  const handleFlatListLayout = useCallback(
+    (e: LayoutChangeEvent) => {
+      const h = e.nativeEvent.layout.height;
+      if ((isRotatingRef.current || lockedRotationIndexRef.current !== null) && h > 0) {
+        snapListToLockedIndex(h);
+      }
+    },
+    [snapListToLockedIndex]
+  );
+
+  const handleFlatListContentSizeChange = useCallback(() => {
+    if (isRotatingRef.current || lockedRotationIndexRef.current !== null) {
+      snapListToLockedIndex(screenHeight);
+    }
+  }, [snapListToLockedIndex, screenHeight]);
 
   const getItemLayout = useCallback(
     (_data: ArrayLike<ShortClipItem> | null | undefined, index: number) => ({
@@ -2369,6 +2493,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
         itemWidth={screenWidth}
         itemHeight={screenHeight}
         isLandscape={isLandscape}
+        landscapeFillMode={landscapeFillMode}
         isMuted={isMuted}
         subLang={subLang}
         aiGimbalEnabled={aiGimbalEnabled}
@@ -2379,6 +2504,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
         onSelectSubLang={handleSelectSubLang}
         onToggleAiGimbal={handleToggleAiGimbal}
         onToggleLandscape={handleToggleLandscape}
+        onToggleLandscapeFillMode={handleToggleLandscapeFillMode}
         onManualPanLockChange={handleManualPanLockChange}
         onAutoAdvance={handleAutoAdvance}
         onClose={handleCloseClean}
@@ -2392,6 +2518,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
       screenWidth,
       screenHeight,
       isLandscape,
+      landscapeFillMode,
       isMuted,
       subLang,
       aiGimbalEnabled,
@@ -2400,6 +2527,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
       handleSelectSubLang,
       handleToggleAiGimbal,
       handleToggleLandscape,
+      handleToggleLandscapeFillMode,
       handleManualPanLockChange,
       handleAutoAdvance,
       handleCloseClean,
@@ -2440,8 +2568,6 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
           keyExtractor={(item) => item.id}
           renderItem={renderItem}
           pagingEnabled
-          snapToInterval={screenHeight}
-          snapToAlignment="start"
           decelerationRate="fast"
           showsVerticalScrollIndicator={false}
           scrollEnabled={!isManualPanLocked}
@@ -2450,11 +2576,14 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
           maxToRenderPerBatch={3}
           removeClippedSubviews={false}
           getItemLayout={getItemLayout}
+          onLayout={handleFlatListLayout}
+          onContentSizeChange={handleFlatListContentSizeChange}
+          onScrollBeginDrag={handleFlatListScrollBeginDrag}
           onMomentumScrollEnd={handleMomentumScrollEnd}
           onViewableItemsChanged={onViewableItemsChanged}
           viewabilityConfig={viewabilityConfig}
           onScrollToIndexFailed={() => {}}
-          extraData={`${activeIndex}-${isLandscape}-${isMuted}-${subLang}-${aiGimbalEnabled}-${showPanHint}-${isManualPanLocked}`}
+          extraData={`${activeIndex}-${isLandscape}-${landscapeFillMode}-${isMuted}-${subLang}-${aiGimbalEnabled}-${showPanHint}-${isManualPanLocked}`}
         />
       )}
 
@@ -3128,18 +3257,19 @@ const styles = StyleSheet.create({
   },
   landscapeCenterRow: {
     position: 'absolute',
-    top: 0,
-    right: 0,
-    bottom: 0,
     left: 0,
+    right: 0,
+    top: '50%',
+    transform: [{ translateY: -39 }],
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 34,
+    gap: 44,
+    zIndex: 16,
   },
   landscapeSeekBtn: {
-    width: 54,
-    height: 54,
+    width: 56,
+    height: 56,
   },
   landscapeSeekTxt: {
     color: '#FFFFFF',
@@ -3148,8 +3278,8 @@ const styles = StyleSheet.create({
     marginTop: 1,
   },
   landscapePlayBtn: {
-    width: 70,
-    height: 70,
+    width: 78,
+    height: 78,
   },
   landscapeBottomBar: {
     position: 'absolute',
@@ -3228,6 +3358,10 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   landscapePillBtn: {
+    height: 34,
+  },
+  landscapeIconPillBtn: {
+    width: 34,
     height: 34,
   },
   landscapePillContent: {

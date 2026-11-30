@@ -1717,6 +1717,251 @@ private func dvaHandleOnlineHlsPip(clientFd: Int32, subPath: String, rawTarget: 
   dvaSendHttpText(clientFd: clientFd, statusLine: "404 Not Found", body: "Not Found")
 }
 
+private func dvaPatchMp4Hev1ToHvc1Bytes(_ bytes: inout [UInt8]) {
+  let count = bytes.count
+  guard count >= 94 else { return }
+  var i = 4
+  while i + 90 <= count {
+    if bytes[i] == 0x68 && bytes[i + 1] == 0x65 && bytes[i + 2] == 0x76 && bytes[i + 3] == 0x31 {
+      let zerosOk =
+        bytes[i + 4] == 0 && bytes[i + 5] == 0 && bytes[i + 6] == 0 &&
+        bytes[i + 7] == 0 && bytes[i + 8] == 0 && bytes[i + 9] == 0
+      let dataRefOk = bytes[i + 10] != 0 || bytes[i + 11] != 0
+      if zerosOk && dataRefOk {
+        let entrySize =
+          (Int(bytes[i - 4]) << 24) |
+          (Int(bytes[i - 3]) << 16) |
+          (Int(bytes[i - 2]) << 8) |
+          Int(bytes[i - 1])
+        if entrySize >= 94 && entrySize <= 16384 {
+          let entryEnd = min(count, i - 4 + entrySize)
+          var childOff = i + 82
+          var hasHvcC = false
+          while childOff + 8 <= entryEnd {
+            if bytes[childOff + 4] == 0x68 &&
+               bytes[childOff + 5] == 0x76 &&
+               bytes[childOff + 6] == 0x63 &&
+               bytes[childOff + 7] == 0x43 {
+              hasHvcC = true
+              break
+            }
+            let boxSize =
+              (Int(bytes[childOff]) << 24) |
+              (Int(bytes[childOff + 1]) << 16) |
+              (Int(bytes[childOff + 2]) << 8) |
+              Int(bytes[childOff + 3])
+            if boxSize < 8 {
+              break
+            }
+            childOff += boxSize
+          }
+          if hasHvcC {
+            bytes[i + 1] = 0x76
+            bytes[i + 2] = 0x63
+          }
+        }
+      }
+      i += 4
+    } else {
+      i += 1
+    }
+  }
+}
+
+private final class DvaMp4ProxyStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+  let clientFd: Int32
+  let isHead: Bool
+  let sem = DispatchSemaphore(value: 0)
+  private let lock = NSLock()
+  private var headersSent = false
+  private var aborted = false
+  private var signaled = false
+  private var carry: [UInt8] = []
+
+  init(clientFd: Int32, isHead: Bool) {
+    self.clientFd = clientFd
+    self.isHead = isHead
+  }
+
+  private func finishOnce() {
+    lock.lock()
+    let shouldSig = !signaled
+    signaled = true
+    lock.unlock()
+    if shouldSig {
+      sem.signal()
+    }
+  }
+
+  func urlSession(
+    _ session: URLSession,
+    dataTask: URLSessionDataTask,
+    didReceive response: URLResponse,
+    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+  ) {
+    guard let httpResp = response as? HTTPURLResponse else {
+      completionHandler(.cancel)
+      finishOnce()
+      return
+    }
+    let code = httpResp.statusCode
+    let statusReason: String
+    switch code {
+    case 200: statusReason = "200 OK"
+    case 206: statusReason = "206 Partial Content"
+    case 304: statusReason = "304 Not Modified"
+    case 403: statusReason = "403 Forbidden"
+    case 404: statusReason = "404 Not Found"
+    case 416: statusReason = "416 Range Not Satisfiable"
+    default: statusReason = "\\(code) OK"
+    }
+
+    var lines: [String] = [
+      "HTTP/1.1 \\(statusReason)",
+      "Access-Control-Allow-Origin: *",
+      "Access-Control-Allow-Methods: GET, HEAD, OPTIONS",
+      "Access-Control-Allow-Headers: Range, Origin, Content-Type, Accept",
+      "Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges",
+      "Accept-Ranges: bytes",
+      "Connection: close"
+    ]
+    let passKeys = ["content-type", "content-length", "content-range", "cache-control", "etag", "last-modified"]
+    var sawType = false
+    for (kAny, vAny) in httpResp.allHeaderFields {
+      let keyStr = String(describing: kAny)
+      let keyLower = keyStr.lowercased()
+      if keyLower == "content-type" {
+        sawType = true
+      }
+      if passKeys.contains(keyLower) {
+        lines.append("\\(keyStr): \\(vAny)")
+      }
+    }
+    if !sawType {
+      lines.append("Content-Type: video/mp4")
+    }
+
+    let hdrBytes = Array((lines.joined(separator: "\\r\\n") + "\\r\\n\\r\\n").utf8)
+    let ok = dvaWriteAll(clientFd, hdrBytes)
+    lock.lock()
+    headersSent = true
+    if !ok {
+      aborted = true
+    }
+    lock.unlock()
+
+    if !ok || isHead || code >= 400 {
+      completionHandler(.cancel)
+      finishOnce()
+      return
+    }
+    completionHandler(.allow)
+  }
+
+  func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+    if data.isEmpty { return }
+    var toWrite: [UInt8]? = nil
+    lock.lock()
+    if aborted {
+      lock.unlock()
+      dataTask.cancel()
+      finishOnce()
+      return
+    }
+    carry.append(contentsOf: data)
+    dvaPatchMp4Hev1ToHvc1Bytes(&carry)
+    let keepTail = 512
+    if carry.count > keepTail {
+      let emitCount = carry.count - keepTail
+      toWrite = Array(carry[0..<emitCount])
+      carry = Array(carry[emitCount..<carry.count])
+    }
+    lock.unlock()
+
+    if let slice = toWrite, !slice.isEmpty {
+      if !dvaWriteAll(clientFd, slice) {
+        lock.lock()
+        aborted = true
+        lock.unlock()
+        dataTask.cancel()
+        finishOnce()
+      }
+    }
+  }
+
+  func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    var rem: [UInt8] = []
+    var needErrResp = false
+    lock.lock()
+    if !headersSent && !aborted {
+      needErrResp = true
+    } else if !aborted && !carry.isEmpty {
+      dvaPatchMp4Hev1ToHvc1Bytes(&carry)
+      rem = carry
+      carry.removeAll(keepingCapacity: false)
+    }
+    lock.unlock()
+
+    if needErrResp {
+      dvaSendHttpText(clientFd: clientFd, statusLine: "502 Bad Gateway", body: "Upstream MP4 unavailable")
+    } else if !rem.isEmpty {
+      _ = dvaWriteAll(clientFd, rem)
+    }
+    finishOnce()
+  }
+}
+
+private func dvaHandleOnlineMp4Proxy(clientFd: Int32, rawTarget: String, method: String, headerLines: [String]) {
+  let query = dvaParseQueryParams(rawTarget)
+  guard let srcStr = query["src"], let srcURL = dvaMakeSafeURL(srcStr) else {
+    dvaSendHttpText(clientFd: clientFd, statusLine: "400 Bad Request", body: "Missing src")
+    return
+  }
+
+  var rangeHeaderValue: String? = nil
+  for line in headerLines.dropFirst() {
+    if let colonIdx = line.firstIndex(of: ":") {
+      let key = line[..<colonIdx].trimmingCharacters(in: .whitespaces).lowercased()
+      if key == "range" {
+        rangeHeaderValue = line[line.index(after: colonIdx)...].trimmingCharacters(in: .whitespaces)
+        break
+      }
+    }
+  }
+
+  let config = URLSessionConfiguration.ephemeral
+  config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+  config.urlCache = nil
+  config.timeoutIntervalForRequest = 30
+  config.timeoutIntervalForResource = 3600
+#if canImport(Network)
+  if #available(iOS 17.0, macOS 14.0, tvOS 17.0, *) {
+    if let spec = dvaGetSharedProxySpec(), let proxyConfig = dvaMakeProxyConfiguration(spec) {
+      config.proxyConfigurations = [proxyConfig]
+    }
+  }
+#endif
+
+  var req = URLRequest(url: srcURL)
+  req.httpMethod = method
+  req.timeoutInterval = 30
+  req.setValue("https://dangvietanh.com/", forHTTPHeaderField: "Referer")
+  req.setValue("https://dangvietanh.com", forHTTPHeaderField: "Origin")
+  req.setValue("*/*", forHTTPHeaderField: "Accept")
+  req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+  if let rangeHeaderValue, !rangeHeaderValue.isEmpty {
+    req.setValue(rangeHeaderValue, forHTTPHeaderField: "Range")
+  }
+
+  dvaSetSocketTimeouts(clientFd, seconds: 120)
+  let delegate = DvaMp4ProxyStreamDelegate(clientFd: clientFd, isHead: method == "HEAD")
+  let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+  let task = session.dataTask(with: req)
+  task.resume()
+  _ = delegate.sem.wait(timeout: .now() + 3600)
+  session.invalidateAndCancel()
+}
+
 private func dvaParseByteRange(_ rangeHeader: String, fileSize: Int64) -> (start: Int64, end: Int64)? {
   guard fileSize > 0 else { return nil }
   let trimmed = rangeHeader.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1812,6 +2057,10 @@ private func dvaHandleMediaClient(clientFd: Int32, rootDirURL: URL, localPort: U
   }
 
   let pathOnly = rawTarget.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? rawTarget
+  if pathOnly == "/mp4-proxy" {
+    dvaHandleOnlineMp4Proxy(clientFd: clientFd, rawTarget: rawTarget, method: method, headerLines: headerLines)
+    return
+  }
   if pathOnly.hasPrefix("/hls-pip/") {
     dvaHandleOnlineHlsPip(clientFd: clientFd, subPath: pathOnly, rawTarget: rawTarget, method: method, localPort: localPort)
     return
@@ -2076,17 +2325,54 @@ private func dvaHandleMediaClient(clientFd: Int32, rootDirURL: URL, localPort: U
   do {
     try fh.seek(toOffset: UInt64(startOffset))
     dvaSetSocketTimeouts(clientFd, seconds: 120)
+    let isMp4File = candidateURL.pathExtension.lowercased() == "mp4"
     var remaining = contentLength
-    while remaining > 0 {
-      let chunkSize = Int(min(Int64(65536), remaining))
-      guard let data = try fh.read(upToCount: chunkSize), !data.isEmpty else {
-        break
+    if isMp4File {
+      var validEmittedCarry: [UInt8] = []
+      while remaining > 0 {
+        let chunkSize = Int(min(Int64(65536), remaining))
+        guard let data = try fh.read(upToCount: chunkSize), !data.isEmpty else {
+          break
+        }
+        remaining -= Int64(data.count)
+        validEmittedCarry.append(contentsOf: data)
+        if remaining == 0 {
+          if let lookahead = try? fh.read(upToCount: 512), !lookahead.isEmpty {
+            var withLookahead = validEmittedCarry
+            withLookahead.append(contentsOf: lookahead)
+            dvaPatchMp4Hev1ToHvc1Bytes(&withLookahead)
+            validEmittedCarry = Array(withLookahead.prefix(validEmittedCarry.count))
+          } else {
+            dvaPatchMp4Hev1ToHvc1Bytes(&validEmittedCarry)
+          }
+          if !validEmittedCarry.isEmpty {
+            _ = dvaWriteAll(clientFd, validEmittedCarry)
+          }
+          validEmittedCarry.removeAll(keepingCapacity: false)
+        } else {
+          dvaPatchMp4Hev1ToHvc1Bytes(&validEmittedCarry)
+          if validEmittedCarry.count > 512 {
+            let emitCount = validEmittedCarry.count - 512
+            let slice = Array(validEmittedCarry[0..<emitCount])
+            validEmittedCarry = Array(validEmittedCarry[emitCount..<validEmittedCarry.count])
+            if !dvaWriteAll(clientFd, slice) {
+              break
+            }
+          }
+        }
       }
-      let sentOk = dvaWriteAll(clientFd, Array(data))
-      if !sentOk {
-        break
+    } else {
+      while remaining > 0 {
+        let chunkSize = Int(min(Int64(65536), remaining))
+        guard let data = try fh.read(upToCount: chunkSize), !data.isEmpty else {
+          break
+        }
+        let sentOk = dvaWriteAll(clientFd, Array(data))
+        if !sentOk {
+          break
+        }
+        remaining -= Int64(data.count)
       }
-      remaining -= Int64(data.count)
     }
   } catch {}
 }
@@ -3410,6 +3696,10 @@ public final class ExpoFetchModule: Module {
     }.runOnQueue(fetchRequestQueue)
 
     Function("dvaHasPipSubtitleProxy") { () -> Bool in
+      return true
+    }
+
+    Function("dvaHasMp4CodecProxy") { () -> Bool in
       return true
     }
 
