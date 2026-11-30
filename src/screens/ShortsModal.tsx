@@ -356,6 +356,7 @@ const ShortItemCard = React.memo(function ShortItemCard({
   const isManualPannedRef = useRef<boolean>(false);
   isManualPannedRef.current = isManualPanned;
   const [aiFaceLocked, setAiFaceLocked] = useState<boolean>(false);
+  const [aiTrackMode, setAiTrackMode] = useState<string>('');
 
   const videoWidthRef = useRef<number>(videoWidth);
   videoWidthRef.current = videoWidth;
@@ -398,6 +399,7 @@ const ShortItemCard = React.memo(function ShortItemCard({
         }
       }
       setAiFaceLocked(false);
+      setAiTrackMode('');
       panX.stopAnimation();
       panX.setValue(0);
       panValRef.current = 0;
@@ -513,9 +515,9 @@ const ShortItemCard = React.memo(function ShortItemCard({
     [panX, triggerCenterFeedback, onManualPanLockChange]
   );
 
-  // Handle native Apple Vision AI face/person tracking updates (smooth gimbal pan)
+  // Handle native Apple Vision AI face/speaker/person tracking updates (smooth gimbal pan)
   const handleAiFaceTrack = useCallback(
-    (normalizedFaceX: number) => {
+    (normalizedFaceX: number, mode?: string) => {
       if (!isActiveRef.current || isLandscapeRef.current || isManualPannedRef.current) return;
       const limit = maxPanXRef.current;
       const fullW = videoWidthRef.current;
@@ -524,9 +526,12 @@ const ShortItemCard = React.memo(function ShortItemCard({
       const desiredPan = (0.5 - normalizedFaceX) * fullW;
       const clamped = Math.max(-limit, Math.min(limit, desiredPan));
       setAiFaceLocked(true);
+      if (mode) {
+        setAiTrackMode(mode);
+      }
       Animated.timing(panX, {
         toValue: clamped,
-        duration: 340,
+        duration: mode === 'speaker' ? 300 : 340,
         easing: Easing.out(Easing.cubic),
         useNativeDriver: true,
       }).start();
@@ -538,6 +543,7 @@ const ShortItemCard = React.memo(function ShortItemCard({
   useEffect(() => {
     if (!aiGimbalEnabled && !isManualPanned && !isLandscape) {
       setAiFaceLocked(false);
+      setAiTrackMode('');
       Animated.spring(panX, {
         toValue: 0,
         stiffness: 180,
@@ -919,6 +925,7 @@ const ShortItemCard = React.memo(function ShortItemCard({
                 isMuted={isMuted}
                 isLandscape={isLandscape}
                 faceTrackingEnabled={faceTrackActive}
+                subtitleSpeaking={Boolean(activeSubtitle)}
                 onFaceTrack={handleAiFaceTrack}
                 windowStartRef={windowStartRef}
                 windowEndRef={windowEndRef}
@@ -1029,7 +1036,9 @@ const ShortItemCard = React.memo(function ShortItemCard({
               {aiGimbalEnabled && !isManualPanned && aiFaceLocked ? (
                 <View style={styles.aiLiveTag}>
                   <Ionicons name="sparkles" size={10} color="#34D399" />
-                  <Text style={styles.aiLiveTagText}>AI</Text>
+                  <Text style={styles.aiLiveTagText}>
+                    {aiTrackMode === 'speaker' ? 'AI • Nói' : 'AI'}
+                  </Text>
                 </View>
               ) : null}
             </ShortsGlass>
@@ -1629,7 +1638,8 @@ interface ShortItemPlayerSurfaceProps {
   isMuted: boolean;
   isLandscape: boolean;
   faceTrackingEnabled: boolean;
-  onFaceTrack: (normalizedX: number) => void;
+  subtitleSpeaking: boolean;
+  onFaceTrack: (normalizedX: number, mode?: string) => void;
   windowStartRef: React.MutableRefObject<number>;
   windowEndRef: React.MutableRefObject<number>;
   windowValidatedRef: React.MutableRefObject<boolean>;
@@ -1660,6 +1670,7 @@ function ShortItemPlayerSurface({
   isMuted,
   isLandscape,
   faceTrackingEnabled,
+  subtitleSpeaking,
   onFaceTrack,
   windowStartRef,
   windowEndRef,
@@ -1919,9 +1930,11 @@ function ShortItemPlayerSurface({
 
   const handleNativeFaceTrack = useCallback(
     (ev: any) => {
-      const x = Number(ev?.nativeEvent?.x ?? ev?.x);
+      const payload = ev?.nativeEvent ?? ev;
+      const x = Number(payload?.x);
+      const mode = typeof payload?.mode === 'string' ? payload.mode : undefined;
       if (Number.isFinite(x)) {
-        onFaceTrack(x);
+        onFaceTrack(x, mode);
       }
     },
     [onFaceTrack]
@@ -1935,6 +1948,7 @@ function ShortItemPlayerSurface({
       nativeControls={false}
       allowsPictureInPicture={false}
       dvaFaceTrackingEnabled={faceTrackingEnabled}
+      dvaSubtitleSpeaking={subtitleSpeaking}
       onDvaFaceTrack={handleNativeFaceTrack}
     />
   );

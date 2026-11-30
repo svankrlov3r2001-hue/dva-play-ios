@@ -3764,6 +3764,12 @@ function applyExpoVideoModulePatch(sourceText) {
         #if !os(tvOS)
         view.dvaFaceTrackingEnabled = enabled ?? false
         #endif
+      }
+
+      Prop("dvaSubtitleSpeaking") { (view, speaking: Bool?) in
+        #if !os(tvOS)
+        view.dvaSubtitleSpeaking = speaking ?? false
+        #endif
       }`
   );
 }
@@ -3857,6 +3863,14 @@ import Vision
 private final class DvaFaceGimbalTracker: NSObject {
   private let visionQueue = DispatchQueue(label: "com.dangvietanh.dvaplay.facegimbal", qos: .userInitiated)
   private var sampleTimer: Timer?
+  private struct DvaLipTrack {
+    var midX: Double
+    var midY: Double
+    var lastMar: Double
+    var energy: Double
+    var lastSeen: CFTimeInterval
+  }
+
   private var videoOutput: AVPlayerItemVideoOutput?
   private weak var observedPlayer: AVPlayer?
   private weak var attachedItem: AVPlayerItem?
@@ -3866,8 +3880,10 @@ private final class DvaFaceGimbalTracker: NSObject {
   private var hasFaceLock: Bool = false
   private var lastEmittedX: Double = 0.5
   private var lastEmitTime: CFTimeInterval = 0
+  private var lipTracks: [DvaLipTrack] = []
 
   var onFaceTrack: (([String: Any]) -> Void)?
+  var isSubtitleActive: Bool = false
 
   var isEnabled: Bool = false {
     didSet {
@@ -3875,6 +3891,39 @@ private final class DvaFaceGimbalTracker: NSObject {
         updateState()
       }
     }
+  }
+
+  private func resetLipTracks() {
+    visionQueue.async { [weak self] in
+      self?.lipTracks.removeAll()
+    }
+  }
+
+  private static func computeMouthAspectRatio(for face: VNFaceObservation) -> Double? {
+    let pts: [CGPoint]
+    if let inner = face.landmarks?.innerLips?.normalizedPoints, inner.count >= 4 {
+      pts = inner
+    } else if let outer = face.landmarks?.outerLips?.normalizedPoints, outer.count >= 4 {
+      pts = outer
+    } else {
+      return nil
+    }
+    var minX = Double.greatestFiniteMagnitude
+    var maxX = -Double.greatestFiniteMagnitude
+    var minY = Double.greatestFiniteMagnitude
+    var maxY = -Double.greatestFiniteMagnitude
+    for p in pts {
+      let px = Double(p.x)
+      let py = Double(p.y)
+      if px < minX { minX = px }
+      if px > maxX { maxX = px }
+      if py < minY { minY = py }
+      if py > maxY { maxY = py }
+    }
+    let w = maxX - minX
+    let h = maxY - minY
+    guard w > 0.01 else { return nil }
+    return h / w
   }
 
   func setAVPlayer(_ player: AVPlayer?) {
@@ -3888,6 +3937,7 @@ private final class DvaFaceGimbalTracker: NSObject {
     observedPlayer = player
     hasFaceLock = false
     smoothedX = 0.5
+    resetLipTracks()
     guard let player else {
       updateState()
       return
@@ -3909,6 +3959,7 @@ private final class DvaFaceGimbalTracker: NSObject {
     attachedItem = item
     hasFaceLock = false
     smoothedX = 0.5
+    resetLipTracks()
     updateState()
   }
 
@@ -3935,7 +3986,7 @@ private final class DvaFaceGimbalTracker: NSObject {
     if shouldRun {
       ensureOutputAttached()
       if sampleTimer == nil {
-        let timer = Timer(timeInterval: 0.22, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.18, repeats: true) { [weak self] _ in
           self?.tickSample()
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -3970,6 +4021,7 @@ private final class DvaFaceGimbalTracker: NSObject {
     isAnalyzing = true
     let prevX = smoothedX
     let hadLock = hasFaceLock
+    let subActive = isSubtitleActive
     nonisolated(unsafe) let bufferRef = pixelBuffer
 
     visionQueue.async { [weak self] in
@@ -3979,29 +4031,102 @@ private final class DvaFaceGimbalTracker: NSObject {
       var targetCount: Int = 0
       var trackingMode: String = "none"
 
-      // Tier 1: Direct face detection (highest priority)
+      // Tier 1: Direct face detection + active-speaker lip-motion analysis when multiple faces exist
       do {
         let faceReq = VNDetectFaceRectanglesRequest()
         try handler.perform([faceReq])
         if let faces = faceReq.results, !faces.isEmpty {
           targetCount = faces.count
+          var analyzedFaces: [VNFaceObservation] = faces
+          let isMultiFace = faces.count >= 2
+
+          if isMultiFace {
+            do {
+              let landmarkReq = VNDetectFaceLandmarksRequest()
+              landmarkReq.inputFaceObservations = faces
+              try handler.perform([landmarkReq])
+              if let withLandmarks = landmarkReq.results, !withLandmarks.isEmpty {
+                analyzedFaces = withLandmarks
+              }
+            } catch {
+              // Keep base face rectangles if landmark extraction fails
+            }
+          }
+
+          let nowTs = CACurrentMediaTime()
+          if let tracker = self {
+            tracker.lipTracks.removeAll { (nowTs - $0.lastSeen) > 1.8 }
+          }
+
           var bestScore: Double = -1
-          for face in faces {
+          var bestWasSpeaking: Bool = false
+          for face in analyzedFaces {
             let box = face.boundingBox
             let area = Double(box.width * box.height)
             guard area >= 0.0018 else { continue }
             let conf = Double(face.confidence)
             let midX = Double(box.midX)
+            let midY = Double(box.midY)
+
+            var lipEnergy: Double = 0
+            if isMultiFace, let tracker = self,
+               let mar = DvaFaceGimbalTracker.computeMouthAspectRatio(for: face) {
+              var matchedIdx: Int? = nil
+              var bestDist = 0.16
+              for idx in 0..<tracker.lipTracks.count {
+                let dx = tracker.lipTracks[idx].midX - midX
+                let dy = tracker.lipTracks[idx].midY - midY
+                let d = hypot(dx, dy)
+                if d < bestDist {
+                  bestDist = d
+                  matchedIdx = idx
+                }
+              }
+              if let idx = matchedIdx {
+                let delta = abs(mar - tracker.lipTracks[idx].lastMar)
+                let openness = max(0.0, mar - 0.14) * 0.32
+                let nextEnergy = tracker.lipTracks[idx].energy * 0.55 + (delta + openness) * 0.45
+                tracker.lipTracks[idx].midX = midX
+                tracker.lipTracks[idx].midY = midY
+                tracker.lipTracks[idx].lastMar = mar
+                tracker.lipTracks[idx].energy = nextEnergy
+                tracker.lipTracks[idx].lastSeen = nowTs
+                lipEnergy = nextEnergy
+              } else {
+                let initEnergy = max(0.0, mar - 0.16) * 0.25
+                tracker.lipTracks.append(DvaLipTrack(
+                  midX: midX,
+                  midY: midY,
+                  lastMar: mar,
+                  energy: initEnergy,
+                  lastSeen: nowTs
+                ))
+                lipEnergy = initEnergy
+              }
+            }
+
             var score = area * (0.7 + 0.3 * conf)
-            if hadLock && abs(midX - prevX) < 0.2 {
-              score *= 1.24
+            var isSpeakingNow = false
+            if isMultiFace && lipEnergy > 0.02 {
+              let speakerBoost = subActive
+                ? (1.0 + min(5.0, lipEnergy * 32.0))
+                : (1.0 + min(2.4, lipEnergy * 16.0))
+              score *= speakerBoost
+              isSpeakingNow = lipEnergy > 0.028
+            }
+            if hadLock && abs(midX - prevX) < 0.18 {
+              score *= 1.22
             }
             if score > bestScore {
               bestScore = score
               bestX = midX
               bestConfidence = conf
-              trackingMode = "face"
+              bestWasSpeaking = isSpeakingNow
+              trackingMode = isSpeakingNow ? "speaker" : "face"
             }
+          }
+          if bestX != nil && bestWasSpeaking {
+            trackingMode = "speaker"
           }
         }
       } catch {
@@ -4847,6 +4972,14 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
       #if canImport(Vision)
       dvaFaceGimbalTracker.setAVPlayer(self.player?.ref)
       dvaFaceGimbalTracker.isEnabled = dvaFaceTrackingEnabled
+      #endif
+    }
+  }
+
+  var dvaSubtitleSpeaking: Bool = false {
+    didSet {
+      #if canImport(Vision)
+      dvaFaceGimbalTracker.isSubtitleActive = dvaSubtitleSpeaking
       #endif
     }
   }
