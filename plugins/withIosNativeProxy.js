@@ -3750,31 +3750,21 @@ function applyExpoVideoModulePatch(sourceText) {
         #endif
       }
 
-      Function("setDvaSubtitleSpeaking") { (_: VideoPlayer, speaking: Bool) in
+      Function("setDvaSubtitleSpeaking") { (player: VideoPlayer, speaking: Bool) in
         #if !os(tvOS) && canImport(Vision)
+        _ = player
         DvaFaceGimbalTracker.shared.setSubtitleSpeaking(speaking)
         #endif
       }
 
-      Function("getDvaFaceTrackState") { (_: VideoPlayer) -> [String: Any] in
+      Function("getDvaFaceTrackState") { (player: VideoPlayer) -> [String: Any] in
         #if !os(tvOS) && canImport(Vision)
+        _ = player
         return DvaFaceGimbalTracker.shared.snapshotState()
         #else
-        return ["x": 0.5, "mode": "none", "count": 0, "seq": 0, "ts": 0.0, "stage": "unsupported"]
+        return ["x": 0.5, "mode": "none", "count": 0, "seq": 0, "ts": 0.0, "stage": "unsupported", "aspect": 0.0]
         #endif
       }`
-  );
-
-  updated = updated.replace(
-    eventsTarget,
-    `      Events(
-        "onPictureInPictureStart",
-        "onPictureInPictureStop",
-        "onFullscreenEnter",
-        "onFullscreenExit",
-        "onFirstFrameRender",
-        "onDvaFaceTrack"
-      )`
   );
 
   return updated.replace(
@@ -3797,18 +3787,6 @@ function applyExpoVideoModulePatch(sourceText) {
       Prop("pipSubCuesJson") { (view, json: String?) in
         #if !os(tvOS)
         view.pipSubCuesJson = json ?? ""
-        #endif
-      }
-
-      Prop("dvaFaceTrackingEnabled") { (view, enabled: Bool?) in
-        #if !os(tvOS)
-        view.dvaFaceTrackingEnabled = enabled ?? false
-        #endif
-      }
-
-      Prop("dvaSubtitleSpeaking") { (view, speaking: Bool?) in
-        #if !os(tvOS)
-        view.dvaSubtitleSpeaking = speaking ?? false
         #endif
       }`
   );
@@ -3900,8 +3878,15 @@ import Vision
   updated = updated.replace(
     'public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {',
     `#if !os(tvOS) && canImport(Vision)
-internal final class DvaFaceGimbalTracker: NSObject {
-  nonisolated(unsafe) static let shared = DvaFaceGimbalTracker()
+private final class DvaSendableBox<T>: @unchecked Sendable {
+  let value: T
+  init(_ value: T) {
+    self.value = value
+  }
+}
+
+internal final class DvaFaceGimbalTracker: NSObject, @unchecked Sendable {
+  static let shared = DvaFaceGimbalTracker()
 
   private let visionQueue = DispatchQueue(label: "com.dangvietanh.dvaplay.facegimbal", qos: .userInitiated)
   private let stateLock = NSLock()
@@ -3934,8 +3919,8 @@ internal final class DvaFaceGimbalTracker: NSObject {
   private var snapSeq: Int = 0
   private var snapTs: Double = 0
   private var snapStage: String = "idle"
+  private var snapAspect: Double = 0.0
 
-  var onFaceTrack: (([String: Any]) -> Void)?
   var isSubtitleActive: Bool = false
 
   var isEnabled: Bool = false {
@@ -3980,13 +3965,14 @@ internal final class DvaFaceGimbalTracker: NSObject {
       "count": snapCount,
       "seq": snapSeq,
       "ts": snapTs,
-      "stage": snapStage
+      "stage": snapStage,
+      "aspect": snapAspect
     ]
     stateLock.unlock()
     return dict
   }
 
-  private func publishTrack(x: Double, confidence: Double, count: Int, mode: String) {
+  private func publishTrack(x: Double, count: Int, mode: String, aspect: Double) {
     let ts = Date().timeIntervalSince1970
     stateLock.lock()
     snapX = x
@@ -3995,13 +3981,10 @@ internal final class DvaFaceGimbalTracker: NSObject {
     snapSeq += 1
     snapTs = ts
     snapStage = "locked"
+    if aspect > 0.2 {
+      snapAspect = aspect
+    }
     stateLock.unlock()
-    self.onFaceTrack?([
-      "x": x,
-      "confidence": confidence,
-      "count": count,
-      "mode": mode
-    ])
   }
 
   private func resetLipTracks() {
@@ -4182,15 +4165,26 @@ internal final class DvaFaceGimbalTracker: NSObject {
     stateLock.lock()
     let subActive = isSubtitleActive
     stateLock.unlock()
-    nonisolated(unsafe) let bufferRef = pixelBuffer
-    nonisolated(unsafe) let genRef = fallbackGen
+    let bufferBox = pixelBuffer.map { DvaSendableBox($0) }
+    let genBox = fallbackGen.map { DvaSendableBox($0) }
 
     visionQueue.async { [weak self] in
       let handler: VNImageRequestHandler
-      if let buf = bufferRef {
+      var frameAspect: Double = 0.0
+      if let buf = bufferBox?.value {
+        let w = Double(CVPixelBufferGetWidth(buf))
+        let h = Double(CVPixelBufferGetHeight(buf))
+        if w > 0, h > 0 {
+          frameAspect = w / h
+        }
         handler = VNImageRequestHandler(cvPixelBuffer: buf, orientation: .up, options: [:])
-      } else if let gen = genRef,
+      } else if let gen = genBox?.value,
                 let cgImg = try? gen.copyCGImage(at: fallbackTime, actualTime: nil) {
+        let w = Double(cgImg.width)
+        let h = Double(cgImg.height)
+        if w > 0, h > 0 {
+          frameAspect = w / h
+        }
         handler = VNImageRequestHandler(cgImage: cgImg, orientation: .up, options: [:])
       } else {
         DispatchQueue.main.async { [weak self] in
@@ -4365,6 +4359,7 @@ internal final class DvaFaceGimbalTracker: NSObject {
         }
       }
 
+      let capturedAspect = frameAspect
       DispatchQueue.main.async { [weak self] in
         guard let self else { return }
         self.isAnalyzing = false
@@ -4382,9 +4377,9 @@ internal final class DvaFaceGimbalTracker: NSObject {
           self.lastEmitTime = now
           self.publishTrack(
             x: self.smoothedX,
-            confidence: bestConfidence,
             count: targetCount,
-            mode: trackingMode
+            mode: trackingMode,
+            aspect: capturedAspect
           )
         }
       }
@@ -4777,16 +4772,20 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     `${playerPropTarget}
 
   #if !os(tvOS) && canImport(MetalKit)
-  private lazy var contrastOverlayView: DvaVideoContrastOverlayView? = {
-    let overlay = DvaVideoContrastOverlayView()
-    overlay?.ownerPlayerViewController = self.playerViewController
-    return overlay
-  }()
+  private var _contrastOverlayView: DvaVideoContrastOverlayView? = nil
 
   var contrastEnhance: Bool = false {
     didSet {
-      contrastOverlayView?.setAVPlayer(self.player?.ref)
-      contrastOverlayView?.isEnabled = contrastEnhance
+      if contrastEnhance, _contrastOverlayView == nil {
+        if let overlay = DvaVideoContrastOverlayView() {
+          overlay.ownerPlayerViewController = self.playerViewController
+          overlay.frame = self.bounds
+          self.addSubview(overlay)
+          _contrastOverlayView = overlay
+        }
+      }
+      _contrastOverlayView?.setAVPlayer(self.player?.ref)
+      _contrastOverlayView?.isEnabled = contrastEnhance
     }
   }
   #elseif !os(tvOS)
@@ -5124,37 +5123,6 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
       }
     }
   }
-  #endif
-
-  let onDvaFaceTrack = EventDispatcher()
-
-  #if !os(tvOS) && canImport(Vision)
-  private lazy var dvaFaceGimbalTracker: DvaFaceGimbalTracker = {
-    let tracker = DvaFaceGimbalTracker()
-    tracker.onFaceTrack = { [weak self] payload in
-      self?.onDvaFaceTrack(payload)
-    }
-    return tracker
-  }()
-  #endif
-
-  #if !os(tvOS)
-  var dvaFaceTrackingEnabled: Bool = false {
-    didSet {
-      #if canImport(Vision)
-      dvaFaceGimbalTracker.setAVPlayer(self.player?.ref)
-      dvaFaceGimbalTracker.isEnabled = dvaFaceTrackingEnabled
-      #endif
-    }
-  }
-
-  var dvaSubtitleSpeaking: Bool = false {
-    didSet {
-      #if canImport(Vision)
-      dvaFaceGimbalTracker.isSubtitleActive = dvaSubtitleSpeaking
-      #endif
-    }
-  }
   #endif`
   );
 
@@ -5170,12 +5138,7 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
       dvaAttachPipObservers(to: player?.ref)
       #endif
       #if !os(tvOS) && canImport(MetalKit)
-      contrastOverlayView?.setAVPlayer(player?.ref)
-      #endif
-      #if !os(tvOS) && canImport(Vision)
-      if dvaFaceTrackingEnabled {
-        dvaFaceGimbalTracker.setAVPlayer(player?.ref)
-      }
+      _contrastOverlayView?.setAVPlayer(player?.ref)
       #endif
     }
   }`
@@ -5183,10 +5146,15 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
 
   updated = updated.replace(
     boundsTarget,
-    `${boundsTarget}
+    `  public override var bounds: CGRect {
+    didSet {
+      playerViewControllerWrapper.view.frame = bounds
+      playerViewControllerWrapper.layoutControllerView()
       #if !os(tvOS) && canImport(MetalKit)
-      contrastOverlayView?.frame = bounds
-      #endif`
+      _contrastOverlayView?.frame = bounds
+      #endif
+    }
+  }`
   );
 
   updated = updated.replace(
@@ -5194,12 +5162,6 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     `${initAddSubviewTarget}
     #if !os(tvOS)
     dvaInstallPipLifecycleObserversIfNeeded()
-    #endif
-    #if !os(tvOS) && canImport(MetalKit)
-    if let overlay = contrastOverlayView {
-      overlay.frame = bounds
-      addSubview(overlay)
-    }
     #endif`
   );
 
@@ -5213,12 +5175,8 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     dvaDetachPipObservers()
     #endif
     #if !os(tvOS) && canImport(MetalKit)
-    contrastOverlayView?.cleanup()
-    #endif
-    #if !os(tvOS) && canImport(Vision)
-    if dvaFaceTrackingEnabled {
-      dvaFaceGimbalTracker.cleanup()
-    }
+    let overlay = _contrastOverlayView
+    overlay?.cleanup()
     #endif
   }`
   );
@@ -5240,7 +5198,7 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     dvaIsPreparingPip = true
     dvaIsInPip = true
     #if canImport(MetalKit)
-    contrastOverlayView?.isInPictureInPicture = true
+    _contrastOverlayView?.isInPictureInPicture = true
     #endif
     dvaApplyPipSubtitleSelection(enable: true)
   }
@@ -5249,7 +5207,7 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     dvaIsInPip = false
     dvaIsPreparingPip = false
     #if canImport(MetalKit)
-    contrastOverlayView?.isInPictureInPicture = false
+    _contrastOverlayView?.isInPictureInPicture = false
     #endif
     dvaApplyPipSubtitleSelection(enable: false)
   }
@@ -5260,7 +5218,7 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     dvaIsInPip = true
     dvaIsPreparingPip = false
     #if canImport(MetalKit)
-    contrastOverlayView?.isInPictureInPicture = true
+    _contrastOverlayView?.isInPictureInPicture = true
     #endif
     dvaApplyPipSubtitleSelection(enable: true)
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
@@ -5276,7 +5234,7 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     dvaIsInPip = false
     dvaIsPreparingPip = false
     #if canImport(MetalKit)
-    contrastOverlayView?.isInPictureInPicture = false
+    _contrastOverlayView?.isInPictureInPicture = false
     #endif
     dvaApplyPipSubtitleSelection(enable: false)
     if let avPlayer = self.player?.ref, let item = avPlayer.currentItem {
@@ -6085,7 +6043,14 @@ function patchNodeModules(projectRoot) {
     }
   }
 
-  return { fetchModuleChanged, webViewChanged, videoModuleChanged, videoViewChanged, videoPlayerItemChanged, videoPlayerChanged, orientationCtrlChanged, appDelegateChanged };
+  let expoVideoPrebuildsRemoved = false;
+  const expoVideoPrebuildsDir = path.join(projectRoot, 'node_modules', 'expo-video', 'prebuilds');
+  if (fs.existsSync(expoVideoPrebuildsDir)) {
+    fs.rmSync(expoVideoPrebuildsDir, { recursive: true, force: true });
+    expoVideoPrebuildsRemoved = true;
+  }
+
+  return { fetchModuleChanged, webViewChanged, videoModuleChanged, videoViewChanged, videoPlayerItemChanged, videoPlayerChanged, orientationCtrlChanged, appDelegateChanged, expoVideoPrebuildsRemoved };
 }
 
 function applyExpoAppDelegatePatch(source) {

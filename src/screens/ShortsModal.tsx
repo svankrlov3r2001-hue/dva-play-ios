@@ -362,6 +362,8 @@ const ShortItemCard = React.memo(function ShortItemCard({
 
   const itemWidthRef = useRef<number>(itemWidth);
   itemWidthRef.current = itemWidth;
+  const itemHeightRef = useRef<number>(itemHeight);
+  itemHeightRef.current = itemHeight;
   const videoWidthRef = useRef<number>(videoWidth);
   videoWidthRef.current = videoWidth;
   const maxPanXRef = useRef<number>(maxPanX);
@@ -526,15 +528,17 @@ const ShortItemCard = React.memo(function ShortItemCard({
 
   // Handle native Apple Vision AI face/speaker/person tracking updates (smart 2-speed gimbal pan)
   const handleAiFaceTrack = useCallback(
-    (normalizedFaceX: number, mode?: string) => {
+    (normalizedFaceX: number, mode?: string, aspect?: number) => {
       if (!isActiveRef.current || isLandscapeRef.current || isManualPannedRef.current) return;
       const limit = maxPanXRef.current;
-      const fullW = videoWidthRef.current;
+      const itemH = Math.max(1, itemHeightRef.current);
+      const aspectW = aspect && aspect > 0.2 ? itemH * aspect : 0;
+      const fullW = Math.max(videoWidthRef.current, aspectW);
       const screenW = Math.max(1, itemWidthRef.current);
       if (limit <= 4 || fullW <= 0) return;
 
-      // normalizedFaceX: 0 = left edge, 0.5 = center, 1 = right edge of 16:9 frame
-      // desiredPan shifts the zoomed 16:9 canvas so normalizedFaceX lands dead-center on the portrait screen
+      // normalizedFaceX: 0 = left edge, 0.5 = center, 1 = right edge of original decoded frame
+      // desiredPan shifts the zoomed canvas so normalizedFaceX lands dead-center on the portrait screen
       const desiredPan = (0.5 - normalizedFaceX) * fullW;
       const clamped = Math.max(-limit, Math.min(limit, desiredPan));
       const deltaPx = clamped - panValRef.current;
@@ -543,6 +547,10 @@ const ShortItemCard = React.memo(function ShortItemCard({
       setAiFaceLocked(true);
       if (mode) {
         setAiTrackMode(mode);
+      }
+
+      if (absDelta <= 6) {
+        return;
       }
 
       if (absDelta > 16) {
@@ -1726,7 +1734,7 @@ interface ShortItemPlayerSurfaceProps {
   isLandscape: boolean;
   faceTrackingEnabled: boolean;
   subtitleSpeaking: boolean;
-  onFaceTrack: (normalizedX: number, mode?: string) => void;
+  onFaceTrack: (normalizedX: number, mode?: string, aspect?: number) => void;
   windowStartRef: React.MutableRefObject<number>;
   windowEndRef: React.MutableRefObject<number>;
   windowValidatedRef: React.MutableRefObject<boolean>;
@@ -2057,6 +2065,7 @@ function ShortItemPlayerSurface({
         const stage = typeof st.stage === 'string' ? st.stage : '';
         const x = Number(st.x);
         const mode = typeof st.mode === 'string' ? st.mode : undefined;
+        const aspect = Number(st.aspect);
         if (
           stage === 'locked' &&
           seq > 0 &&
@@ -2064,7 +2073,7 @@ function ShortItemPlayerSurface({
           Number.isFinite(x)
         ) {
           lastFaceSeqRef.current = seq;
-          onFaceTrack(x, mode);
+          onFaceTrack(x, mode, Number.isFinite(aspect) && aspect > 0.2 ? aspect : undefined);
         }
       } catch {}
     }, 170);

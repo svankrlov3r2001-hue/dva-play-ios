@@ -1,8 +1,18 @@
 {
   "name": "dva-play-ios",
-  "version": "1.0.64",
+  "version": "1.0.65",
   "private": true,
   "main": "node_modules/expo/AppEntry.js",
+  "expo": {
+    "autolinking": {
+      "ios": {
+        "buildFromSource": [
+          "expo-video",
+          "ExpoVideo"
+        ]
+      }
+    }
+  },
   "scripts": {
     "start": "expo start",
     "start:lan": "expo start --lan",
