@@ -3737,16 +3737,22 @@ function applyExpoVideoModulePatch(sourceText) {
     replayTarget,
     `${replayTarget}
 
-      Function("setDvaFaceTracking") { (player: VideoPlayer, enabled: Bool, subtitleSpeaking: Bool) in
+      Function("setDvaFaceTracking") { (player: VideoPlayer, enabled: Bool) in
         #if !os(tvOS) && canImport(Vision)
         let avPlayer = player.ref
-        DispatchQueue.main.async {
-          DvaFaceGimbalTracker.shared.configure(
-            player: avPlayer,
-            enabled: enabled,
-            subtitleSpeaking: subtitleSpeaking
-          )
+        if Thread.isMainThread {
+          DvaFaceGimbalTracker.shared.configure(player: avPlayer, enabled: enabled)
+        } else {
+          DispatchQueue.main.async {
+            DvaFaceGimbalTracker.shared.configure(player: avPlayer, enabled: enabled)
+          }
         }
+        #endif
+      }
+
+      Function("setDvaSubtitleSpeaking") { (_: VideoPlayer, speaking: Bool) in
+        #if !os(tvOS) && canImport(Vision)
+        DvaFaceGimbalTracker.shared.setSubtitleSpeaking(speaking)
         #endif
       }
 
@@ -3754,7 +3760,7 @@ function applyExpoVideoModulePatch(sourceText) {
         #if !os(tvOS) && canImport(Vision)
         return DvaFaceGimbalTracker.shared.snapshotState()
         #else
-        return ["x": 0.5, "mode": "none", "count": 0, "seq": 0, "ts": 0.0]
+        return ["x": 0.5, "mode": "none", "count": 0, "seq": 0, "ts": 0.0, "stage": "unsupported"]
         #endif
       }`
   );
@@ -3909,6 +3915,8 @@ internal final class DvaFaceGimbalTracker: NSObject {
   }
 
   private var videoOutput: AVPlayerItemVideoOutput?
+  private var imageGenerator: AVAssetImageGenerator?
+  private var lastGeneratorSampleTime: CFTimeInterval = 0
   private weak var observedPlayer: AVPlayer?
   private weak var attachedItem: AVPlayerItem?
   private var currentItemObserver: NSKeyValueObservation?
@@ -3925,6 +3933,7 @@ internal final class DvaFaceGimbalTracker: NSObject {
   private var snapCount: Int = 0
   private var snapSeq: Int = 0
   private var snapTs: Double = 0
+  private var snapStage: String = "idle"
 
   var onFaceTrack: (([String: Any]) -> Void)?
   var isSubtitleActive: Bool = false
@@ -3937,14 +3946,28 @@ internal final class DvaFaceGimbalTracker: NSObject {
     }
   }
 
-  func configure(player: AVPlayer?, enabled: Bool, subtitleSpeaking: Bool) {
-    self.isSubtitleActive = subtitleSpeaking
+  func setSubtitleSpeaking(_ speaking: Bool) {
+    stateLock.lock()
+    self.isSubtitleActive = speaking
+    stateLock.unlock()
+  }
+
+  func configure(player: AVPlayer?, enabled: Bool) {
     if enabled {
       setAVPlayer(player)
+      stateLock.lock()
+      if snapStage == "idle" {
+        snapStage = "scanning"
+      }
+      stateLock.unlock()
       self.isEnabled = true
+      self.tickSample()
     } else {
       if player == nil || observedPlayer === player {
         self.isEnabled = false
+        stateLock.lock()
+        snapStage = "idle"
+        stateLock.unlock()
       }
     }
   }
@@ -3956,7 +3979,8 @@ internal final class DvaFaceGimbalTracker: NSObject {
       "mode": snapMode,
       "count": snapCount,
       "seq": snapSeq,
-      "ts": snapTs
+      "ts": snapTs,
+      "stage": snapStage
     ]
     stateLock.unlock()
     return dict
@@ -3970,6 +3994,7 @@ internal final class DvaFaceGimbalTracker: NSObject {
     snapCount = count
     snapSeq += 1
     snapTs = ts
+    snapStage = "locked"
     stateLock.unlock()
     self.onFaceTrack?([
       "x": x,
@@ -4042,15 +4067,26 @@ internal final class DvaFaceGimbalTracker: NSObject {
       return
     }
     detachOutput()
+    imageGenerator?.cancelAllCGImageGeneration()
+    imageGenerator = nil
     attachedItem = item
     hasFaceLock = false
     smoothedX = 0.5
+    stateLock.lock()
+    snapStage = item != nil ? "scanning" : "idle"
+    stateLock.unlock()
     resetLipTracks()
     updateState()
   }
 
-  private func ensureOutputAttached() {
-    guard videoOutput == nil, let item = attachedItem else { return }
+  private func ensureOutputAttached() -> AVPlayerItemVideoOutput? {
+    guard let item = attachedItem else { return nil }
+    if let pre = (item as? VideoPlayerItem)?.dvaPreattachedVideoOutput {
+      return pre
+    }
+    if let existing = videoOutput {
+      return existing
+    }
     let attrs: [String: Any] = [
       kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
       kCVPixelBufferMetalCompatibilityKey as String: true
@@ -4059,6 +4095,21 @@ internal final class DvaFaceGimbalTracker: NSObject {
     output.suppressesPlayerRendering = false
     item.add(output)
     videoOutput = output
+    return output
+  }
+
+  private func ensureImageGenerator(for item: AVPlayerItem) -> AVAssetImageGenerator {
+    if let existing = imageGenerator {
+      return existing
+    }
+    let gen = AVAssetImageGenerator(asset: item.asset)
+    gen.appliesPreferredTrackTransform = true
+    gen.maximumSize = CGSize(width: 480, height: 270)
+    let tol = CMTime(seconds: 0.65, preferredTimescale: 600)
+    gen.requestedTimeToleranceBefore = tol
+    gen.requestedTimeToleranceAfter = tol
+    imageGenerator = gen
+    return gen
   }
 
   private func detachOutput() {
@@ -4070,7 +4121,7 @@ internal final class DvaFaceGimbalTracker: NSObject {
 
   private func updateState() {
     if isEnabled {
-      ensureOutputAttached()
+      _ = ensureOutputAttached()
       if sampleTimer == nil {
         let timer = Timer(timeInterval: 0.18, repeats: true) { [weak self] _ in
           self?.tickSample()
@@ -4081,6 +4132,8 @@ internal final class DvaFaceGimbalTracker: NSObject {
     } else {
       sampleTimer?.invalidate()
       sampleTimer = nil
+      imageGenerator?.cancelAllCGImageGeneration()
+      imageGenerator = nil
       detachOutput()
     }
   }
@@ -4091,31 +4144,60 @@ internal final class DvaFaceGimbalTracker: NSObject {
     if attachedItem !== player.currentItem {
       attachToItem(player.currentItem)
     }
+    guard let item = attachedItem else { return }
     guard player.rate > 0.01 || !hasFaceLock else { return }
-    ensureOutputAttached()
-    guard let output = videoOutput else { return }
 
-    let hostTime = output.itemTime(forHostTime: CACurrentMediaTime())
     var pixelBuffer: CVPixelBuffer? = nil
-    if hostTime.isValid {
-      pixelBuffer = output.copyPixelBuffer(forItemTime: hostTime, itemTimeOut: nil)
-    }
-    if pixelBuffer == nil {
-      let currentT = player.currentTime()
-      if currentT.isValid && currentT.isNumeric {
-        pixelBuffer = output.copyPixelBuffer(forItemTime: currentT, itemTimeOut: nil)
+    if let output = ensureOutputAttached() {
+      let hostTime = output.itemTime(forHostTime: CACurrentMediaTime())
+      if hostTime.isValid {
+        pixelBuffer = output.copyPixelBuffer(forItemTime: hostTime, itemTimeOut: nil)
+      }
+      if pixelBuffer == nil {
+        let currentT = item.currentTime()
+        if currentT.isValid && currentT.isNumeric {
+          pixelBuffer = output.copyPixelBuffer(forItemTime: currentT, itemTimeOut: nil)
+        }
       }
     }
-    guard let pixelBuffer else { return }
+
+    let nowMedia = CACurrentMediaTime()
+    var fallbackGen: AVAssetImageGenerator? = nil
+    let fallbackTime = item.currentTime()
+    if pixelBuffer == nil {
+      // Throttle AVAssetImageGenerator fallback to ~2.8 Hz so it stays feather-light
+      guard (nowMedia - lastGeneratorSampleTime) >= 0.34,
+            fallbackTime.isValid,
+            fallbackTime.isNumeric,
+            fallbackTime.seconds >= 0 else {
+        return
+      }
+      lastGeneratorSampleTime = nowMedia
+      fallbackGen = ensureImageGenerator(for: item)
+    }
 
     isAnalyzing = true
     let prevX = smoothedX
     let hadLock = hasFaceLock
+    stateLock.lock()
     let subActive = isSubtitleActive
+    stateLock.unlock()
     nonisolated(unsafe) let bufferRef = pixelBuffer
+    nonisolated(unsafe) let genRef = fallbackGen
 
     visionQueue.async { [weak self] in
-      let handler = VNImageRequestHandler(cvPixelBuffer: bufferRef, orientation: .up, options: [:])
+      let handler: VNImageRequestHandler
+      if let buf = bufferRef {
+        handler = VNImageRequestHandler(cvPixelBuffer: buf, orientation: .up, options: [:])
+      } else if let gen = genRef,
+                let cgImg = try? gen.copyCGImage(at: fallbackTime, actualTime: nil) {
+        handler = VNImageRequestHandler(cgImage: cgImg, orientation: .up, options: [:])
+      } else {
+        DispatchQueue.main.async { [weak self] in
+          self?.isAnalyzing = false
+        }
+        return
+      }
       var bestX: Double? = nil
       var bestConfidence: Double = 0
       var targetCount: Int = 0
@@ -5790,7 +5872,32 @@ private func dvaMuxSubtitlesIfNeeded(
     classPropTarget,
     `${classPropTarget}
   var dvaInjectedSubCuesCount: Int = 0
-  private var dvaTempSubAssetUrl: URL? = nil`
+  private var dvaTempSubAssetUrl: URL? = nil
+  #if !os(tvOS)
+  let dvaPreattachedVideoOutput: AVPlayerItemVideoOutput = {
+    let attrs: [String: Any] = [
+      kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+      kCVPixelBufferMetalCompatibilityKey as String: true
+    ]
+    let out = AVPlayerItemVideoOutput(pixelBufferAttributes: attrs)
+    out.suppressesPlayerRendering = false
+    return out
+  }()
+  #endif`
+  );
+
+  const syncInitTarget = `    super.init(asset: urlAsset, automaticallyLoadedAssetKeys: nil)
+    self.createTracksLoadingTask()`;
+  if (!updated.includes(syncInitTarget)) {
+    throw new Error('Could not find sync super.init anchor in VideoPlayerItem.swift');
+  }
+  updated = updated.replace(
+    syncInitTarget,
+    `    super.init(asset: urlAsset, automaticallyLoadedAssetKeys: nil)
+    #if !os(tvOS)
+    self.add(self.dvaPreattachedVideoOutput)
+    #endif
+    self.createTracksLoadingTask()`
   );
 
   updated = updated.replace(
@@ -5816,6 +5923,7 @@ private func dvaMuxSubtitlesIfNeeded(
     }
     try Task.checkCancellation()
     super.init(asset: effectiveAsset, automaticallyLoadedAssetKeys: nil)
+    self.add(self.dvaPreattachedVideoOutput)
     #else
     try Task.checkCancellation()
     super.init(asset: urlAsset, automaticallyLoadedAssetKeys: nil)

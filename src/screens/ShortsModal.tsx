@@ -357,7 +357,11 @@ const ShortItemCard = React.memo(function ShortItemCard({
   isManualPannedRef.current = isManualPanned;
   const [aiFaceLocked, setAiFaceLocked] = useState<boolean>(false);
   const [aiTrackMode, setAiTrackMode] = useState<string>('');
+  const [aiMoveDir, setAiMoveDir] = useState<'idle' | 'left' | 'right'>('idle');
+  const aiMoveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  const itemWidthRef = useRef<number>(itemWidth);
+  itemWidthRef.current = itemWidth;
   const videoWidthRef = useRef<number>(videoWidth);
   videoWidthRef.current = videoWidth;
   const maxPanXRef = useRef<number>(maxPanX);
@@ -400,6 +404,11 @@ const ShortItemCard = React.memo(function ShortItemCard({
       }
       setAiFaceLocked(false);
       setAiTrackMode('');
+      setAiMoveDir('idle');
+      if (aiMoveTimerRef.current) {
+        clearTimeout(aiMoveTimerRef.current);
+        aiMoveTimerRef.current = null;
+      }
       panX.stopAnimation();
       panX.setValue(0);
       panValRef.current = 0;
@@ -515,24 +524,46 @@ const ShortItemCard = React.memo(function ShortItemCard({
     [panX, triggerCenterFeedback, onManualPanLockChange]
   );
 
-  // Handle native Apple Vision AI face/speaker/person tracking updates (smooth gimbal pan)
+  // Handle native Apple Vision AI face/speaker/person tracking updates (smart 2-speed gimbal pan)
   const handleAiFaceTrack = useCallback(
     (normalizedFaceX: number, mode?: string) => {
       if (!isActiveRef.current || isLandscapeRef.current || isManualPannedRef.current) return;
       const limit = maxPanXRef.current;
       const fullW = videoWidthRef.current;
+      const screenW = Math.max(1, itemWidthRef.current);
       if (limit <= 4 || fullW <= 0) return;
+
       // normalizedFaceX: 0 = left edge, 0.5 = center, 1 = right edge of 16:9 frame
+      // desiredPan shifts the zoomed 16:9 canvas so normalizedFaceX lands dead-center on the portrait screen
       const desiredPan = (0.5 - normalizedFaceX) * fullW;
       const clamped = Math.max(-limit, Math.min(limit, desiredPan));
+      const deltaPx = clamped - panValRef.current;
+      const absDelta = Math.abs(deltaPx);
+
       setAiFaceLocked(true);
       if (mode) {
         setAiTrackMode(mode);
       }
+
+      if (absDelta > 16) {
+        // deltaPx > 0 shifts video right -> camera view pans LEFT toward left-side character
+        // deltaPx < 0 shifts video left  -> camera view pans RIGHT toward right-side character
+        setAiMoveDir(deltaPx > 0 ? 'left' : 'right');
+        if (aiMoveTimerRef.current) {
+          clearTimeout(aiMoveTimerRef.current);
+        }
+        aiMoveTimerRef.current = setTimeout(() => {
+          setAiMoveDir('idle');
+          aiMoveTimerRef.current = null;
+        }, 900);
+      }
+
+      // Smart 2-speed gimbal: 240ms decisive snap on wide scene cuts, 420ms smooth glide on subtle motion
+      const isSceneCut = absDelta > screenW * 0.42;
       Animated.timing(panX, {
         toValue: clamped,
-        duration: mode === 'speaker' ? 300 : 340,
-        easing: Easing.out(Easing.cubic),
+        duration: isSceneCut ? 240 : 420,
+        easing: isSceneCut ? Easing.out(Easing.cubic) : Easing.out(Easing.quad),
         useNativeDriver: true,
       }).start();
     },
@@ -544,6 +575,11 @@ const ShortItemCard = React.memo(function ShortItemCard({
     if (!aiGimbalEnabled && !isManualPanned && !isLandscape) {
       setAiFaceLocked(false);
       setAiTrackMode('');
+      setAiMoveDir('idle');
+      if (aiMoveTimerRef.current) {
+        clearTimeout(aiMoveTimerRef.current);
+        aiMoveTimerRef.current = null;
+      }
       Animated.spring(panX, {
         toValue: 0,
         stiffness: 180,
@@ -708,12 +744,16 @@ const ShortItemCard = React.memo(function ShortItemCard({
     };
   }, [isLandscape, scheduleLandscapeHudHide]);
 
-  // Cleanup tap timer on unmount
+  // Cleanup tap & AI timers on unmount
   useEffect(() => {
     return () => {
       if (singleTapTimerRef.current) {
         clearTimeout(singleTapTimerRef.current);
         singleTapTimerRef.current = null;
+      }
+      if (aiMoveTimerRef.current) {
+        clearTimeout(aiMoveTimerRef.current);
+        aiMoveTimerRef.current = null;
       }
     };
   }, []);
@@ -1050,7 +1090,7 @@ const ShortItemCard = React.memo(function ShortItemCard({
             </ShortsGlass>
           </View>
 
-          {/* Manual Off-Center Pan Lock Notice Banner (locks vertical swipe until recentered) */}
+          {/* Manual Off-Center Pan Lock Notice OR Live AI Gimbal Movement Pill */}
           {isActive && isManualPanned ? (
             <View style={[styles.panHintWrap, { top: Math.max(insets.top + 62, 70) }]}>
               <Animated.View style={{ transform: [{ scale: lockBannerScale }] }}>
@@ -1072,15 +1112,62 @@ const ShortItemCard = React.memo(function ShortItemCard({
                 </BouncyButton>
               </Animated.View>
             </View>
+          ) : isActive && aiGimbalEnabled ? (
+            <View
+              pointerEvents="none"
+              style={[
+                styles.panHintWrap,
+                {
+                  top: Math.max(insets.top + 62, 70),
+                  opacity: aiMoveDir !== 'idle' ? 1 : aiFaceLocked ? 0.78 : 0.88,
+                },
+              ]}
+            >
+              <ShortsGlass
+                radius={40}
+                style={[
+                  styles.panHintPill,
+                  aiMoveDir !== 'idle' && styles.aiMovingPillHighlight,
+                ]}
+                contentStyle={styles.panHintContent}
+              >
+                <Ionicons
+                  name={
+                    aiMoveDir === 'left'
+                      ? 'arrow-back-circle'
+                      : aiMoveDir === 'right'
+                      ? 'arrow-forward-circle'
+                      : 'sparkles'
+                  }
+                  size={15}
+                  color={aiMoveDir !== 'idle' ? '#34D399' : '#A7F3D0'}
+                />
+                <Text
+                  style={[
+                    styles.panHintText,
+                    aiMoveDir !== 'idle' && styles.aiMovingPillText,
+                  ]}
+                  numberOfLines={1}
+                >
+                  {aiMoveDir === 'left'
+                    ? 'AI ← Đang lia sang trái'
+                    : aiMoveDir === 'right'
+                    ? 'AI → Đang lia sang phải'
+                    : aiFaceLocked
+                    ? aiTrackMode === 'speaker'
+                      ? 'AI • Đang bám người nói'
+                      : aiTrackMode === 'human' || aiTrackMode === 'subject'
+                      ? 'AI • Đã căn giữa nhân vật'
+                      : 'AI • Đã căn giữa mặt'
+                    : 'AI • Đang dò khuôn mặt...'}
+                </Text>
+              </ShortsGlass>
+            </View>
           ) : isActive && showPanHint ? (
             <View pointerEvents="none" style={[styles.panHintWrap, { top: Math.max(insets.top + 62, 70) }]}>
               <ShortsGlass radius={40} style={styles.panHintPill} contentStyle={styles.panHintContent}>
                 <Ionicons name="swap-horizontal-outline" size={14} color="#E2E8F0" />
-                <Text style={styles.panHintText}>
-                  {aiGimbalEnabled
-                    ? 'AI Gimbal đang bám mặt • Kéo ngang để tự lia'
-                    : 'Kéo ngang để lia góc nhìn'}
-                </Text>
+                <Text style={styles.panHintText}>Kéo ngang để lia góc nhìn</Text>
               </ShortsGlass>
             </View>
           ) : null}
@@ -1919,31 +2006,44 @@ function ShortItemPlayerSurface({
   }, [player, userPausedRef]);
 
   // Direct VideoPlayer class JSI AI Gimbal control + polling
+  // (Subtitle state is sent via a separate method so subtitle cue transitions NEVER reset Vision tracking!)
   const lastFaceSeqRef = useRef<number>(0);
   useEffect(() => {
     const pAny = player as any;
     if (Platform.OS !== 'ios' || typeof pAny?.setDvaFaceTracking !== 'function') return;
     if (isActive) {
       try {
-        pAny.setDvaFaceTracking(
-          Boolean(faceTrackingEnabled),
-          Boolean(subtitleSpeaking)
-        );
+        if (typeof pAny.getDvaFaceTrackState === 'function') {
+          const cur = pAny.getDvaFaceTrackState();
+          lastFaceSeqRef.current = Number(cur?.seq || 0);
+        }
+        pAny.setDvaFaceTracking(Boolean(faceTrackingEnabled));
       } catch {}
     }
     return () => {
       if (isActive) {
         try {
-          pAny.setDvaFaceTracking(false, false);
+          pAny.setDvaFaceTracking(false);
         } catch {}
       }
     };
-  }, [player, isActive, faceTrackingEnabled, subtitleSpeaking]);
+  }, [player, isActive, faceTrackingEnabled]);
+
+  useEffect(() => {
+    const pAny = player as any;
+    if (!isActive || Platform.OS !== 'ios' || typeof pAny?.setDvaSubtitleSpeaking !== 'function') {
+      return;
+    }
+    try {
+      pAny.setDvaSubtitleSpeaking(Boolean(subtitleSpeaking));
+    } catch {}
+  }, [player, isActive, subtitleSpeaking]);
 
   useEffect(() => {
     const pAny = player as any;
     if (
       Platform.OS !== 'ios' ||
+      !isActive ||
       !faceTrackingEnabled ||
       typeof pAny?.getDvaFaceTrackState !== 'function'
     ) {
@@ -1954,16 +2054,22 @@ function ShortItemPlayerSurface({
         const st = pAny.getDvaFaceTrackState();
         if (!st || typeof st !== 'object') return;
         const seq = Number(st.seq || 0);
+        const stage = typeof st.stage === 'string' ? st.stage : '';
         const x = Number(st.x);
         const mode = typeof st.mode === 'string' ? st.mode : undefined;
-        if (seq > 0 && seq !== lastFaceSeqRef.current && Number.isFinite(x)) {
+        if (
+          stage === 'locked' &&
+          seq > 0 &&
+          seq !== lastFaceSeqRef.current &&
+          Number.isFinite(x)
+        ) {
           lastFaceSeqRef.current = seq;
           onFaceTrack(x, mode);
         }
       } catch {}
-    }, 180);
+    }, 170);
     return () => clearInterval(timer);
-  }, [player, faceTrackingEnabled, onFaceTrack]);
+  }, [player, isActive, faceTrackingEnabled, onFaceTrack]);
 
   // Pause on unmount to release audio cleanly
   useEffect(() => {
@@ -2600,6 +2706,15 @@ const styles = StyleSheet.create({
     color: '#E2E8F0',
     fontSize: 12,
     fontWeight: '600',
+  },
+  aiMovingPillHighlight: {
+    borderWidth: 1,
+    borderColor: 'rgba(52, 211, 153, 0.55)',
+    borderRadius: 40,
+  },
+  aiMovingPillText: {
+    color: '#FFFFFF',
+    fontWeight: '800',
   },
   lockNoticePill: {
     height: 38,
