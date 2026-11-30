@@ -4134,12 +4134,12 @@ internal final class DvaFaceGimbalTracker: NSObject, @unchecked Sendable {
     if let output = ensureOutputAttached() {
       let hostTime = output.itemTime(forHostTime: CACurrentMediaTime())
       if hostTime.isValid {
-        pixelBuffer = output.copyPixelBuffer(forItemTime: hostTime, itemTimeOut: nil)
+        pixelBuffer = output.copyPixelBuffer(forItemTime: hostTime, itemTimeForDisplay: nil)
       }
       if pixelBuffer == nil {
         let currentT = item.currentTime()
         if currentT.isValid && currentT.isNumeric {
-          pixelBuffer = output.copyPixelBuffer(forItemTime: currentT, itemTimeOut: nil)
+          pixelBuffer = output.copyPixelBuffer(forItemTime: currentT, itemTimeForDisplay: nil)
         }
       }
     }
@@ -4441,12 +4441,16 @@ private final class DvaVideoContrastOverlayView: MTKView {
     }
   }
 
-  init?() {
+  static func makeOverlay() -> DvaVideoContrastOverlayView? {
     guard let mtlDevice = MTLCreateSystemDefaultDevice(),
           let queue = mtlDevice.makeCommandQueue() else {
       return nil
     }
-    self.mtlCommandQueue = queue
+    return DvaVideoContrastOverlayView(mtlDevice: mtlDevice, commandQueue: queue)
+  }
+
+  private init(mtlDevice: MTLDevice, commandQueue: MTLCommandQueue) {
+    self.mtlCommandQueue = commandQueue
     self.ciContext = CIContext(mtlDevice: mtlDevice, options: [
       .cacheIntermediates: false,
       .priorityRequestLow: false
@@ -4583,7 +4587,7 @@ private final class DvaVideoContrastOverlayView: MTKView {
     guard output.hasNewPixelBuffer(forItemTime: itemTime) || self.isHidden else {
       return
     }
-    guard let pixelBuffer = output.copyPixelBuffer(forItemTime: itemTime, itemTimeOut: nil) else {
+    guard let pixelBuffer = output.copyPixelBuffer(forItemTime: itemTime, itemTimeForDisplay: nil) else {
       return
     }
     let dSize = self.drawableSize
@@ -4777,7 +4781,7 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
   var contrastEnhance: Bool = false {
     didSet {
       if contrastEnhance, _contrastOverlayView == nil {
-        if let overlay = DvaVideoContrastOverlayView() {
+        if let overlay = DvaVideoContrastOverlayView.makeOverlay() {
           overlay.ownerPlayerViewController = self.playerViewController
           overlay.frame = self.bounds
           self.addSubview(overlay)
