@@ -3725,36 +3725,38 @@ function applyExpoVideoModulePatch(sourceText) {
     throw new Error('Could not find startsPictureInPictureAutomatically Prop anchor in VideoModule.swift');
   }
 
-  const isPipSupportedTarget = `    Function("isPictureInPictureSupported") { () -> Bool in
-      return AVPictureInPictureController.isPictureInPictureSupported()
-    }`;
-  if (!normalized.includes(isPipSupportedTarget)) {
-    throw new Error('Could not find isPictureInPictureSupported Function anchor in VideoModule.swift');
+  const replayTarget = `      Function("replay") { player in
+        player.seeker.seek(to: CMTime.zero)
+        player.ref.play()
+      }`;
+  if (!normalized.includes(replayTarget)) {
+    throw new Error('Could not find replay Function anchor in VideoModule.swift');
   }
 
   let updated = normalized.replace(
-    isPipSupportedTarget,
-    `${isPipSupportedTarget}
+    replayTarget,
+    `${replayTarget}
 
-    Function("setDvaFaceTracking") { (player: VideoPlayer?, enabled: Bool, subtitleSpeaking: Bool) in
-      #if !os(tvOS) && canImport(Vision)
-      DispatchQueue.main.async {
-        DvaFaceGimbalTracker.shared.configure(
-          player: player?.ref,
-          enabled: enabled,
-          subtitleSpeaking: subtitleSpeaking
-        )
+      Function("setDvaFaceTracking") { (player: VideoPlayer, enabled: Bool, subtitleSpeaking: Bool) in
+        #if !os(tvOS) && canImport(Vision)
+        let avPlayer = player.ref
+        DispatchQueue.main.async {
+          DvaFaceGimbalTracker.shared.configure(
+            player: avPlayer,
+            enabled: enabled,
+            subtitleSpeaking: subtitleSpeaking
+          )
+        }
+        #endif
       }
-      #endif
-    }
 
-    Function("getDvaFaceTrackState") { () -> [String: Any] in
-      #if !os(tvOS) && canImport(Vision)
-      return DvaFaceGimbalTracker.shared.snapshotState()
-      #else
-      return ["x": 0.5, "mode": "none", "count": 0, "seq": 0, "ts": 0.0]
-      #endif
-    }`
+      Function("getDvaFaceTrackState") { (_: VideoPlayer) -> [String: Any] in
+        #if !os(tvOS) && canImport(Vision)
+        return DvaFaceGimbalTracker.shared.snapshotState()
+        #else
+        return ["x": 0.5, "mode": "none", "count": 0, "seq": 0, "ts": 0.0]
+        #endif
+      }`
   );
 
   updated = updated.replace(
@@ -4049,8 +4051,11 @@ internal final class DvaFaceGimbalTracker: NSObject {
 
   private func ensureOutputAttached() {
     guard videoOutput == nil, let item = attachedItem else { return }
-    // nil attributes uses native hardware VideoToolbox YUV CVPixelBuffer (zero GPU copy, works on H.264/HEVC/HDR)
-    let output = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)
+    let attrs: [String: Any] = [
+      kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+      kCVPixelBufferMetalCompatibilityKey as String: true
+    ]
+    let output = AVPlayerItemVideoOutput(pixelBufferAttributes: attrs)
     output.suppressesPlayerRendering = false
     item.add(output)
     videoOutput = output
@@ -4064,8 +4069,7 @@ internal final class DvaFaceGimbalTracker: NSObject {
   }
 
   private func updateState() {
-    let shouldRun = isEnabled && attachedItem != nil
-    if shouldRun {
+    if isEnabled {
       ensureOutputAttached()
       if sampleTimer == nil {
         let timer = Timer(timeInterval: 0.18, repeats: true) { [weak self] _ in

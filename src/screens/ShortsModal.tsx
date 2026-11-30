@@ -18,7 +18,6 @@ import {
   ViewStyle,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { requireOptionalNativeModule } from 'expo';
 import { BlurView } from 'expo-blur';
 import { LinearGradient } from 'expo-linear-gradient';
 import { StatusBar } from 'expo-status-bar';
@@ -1663,8 +1662,6 @@ interface ShortItemPlayerSurfaceProps {
 }
 
 const NativeVideoView = VideoView as React.ComponentType<any>;
-const ExpoVideoNative: any =
-  Platform.OS === 'ios' ? requireOptionalNativeModule('ExpoVideo') : null;
 
 function ShortItemPlayerSurface({
   item,
@@ -1921,14 +1918,14 @@ function ShortItemPlayerSurface({
     return () => sub.remove();
   }, [player, userPausedRef]);
 
-  // Direct JSI AI Gimbal control + polling (bypassing Fabric custom View EventDispatcher quirks)
+  // Direct VideoPlayer class JSI AI Gimbal control + polling
   const lastFaceSeqRef = useRef<number>(0);
   useEffect(() => {
-    if (!ExpoVideoNative || typeof ExpoVideoNative.setDvaFaceTracking !== 'function') return;
+    const pAny = player as any;
+    if (Platform.OS !== 'ios' || typeof pAny?.setDvaFaceTracking !== 'function') return;
     if (isActive) {
       try {
-        ExpoVideoNative.setDvaFaceTracking(
-          player,
+        pAny.setDvaFaceTracking(
           Boolean(faceTrackingEnabled),
           Boolean(subtitleSpeaking)
         );
@@ -1937,23 +1934,24 @@ function ShortItemPlayerSurface({
     return () => {
       if (isActive) {
         try {
-          ExpoVideoNative.setDvaFaceTracking(player, false, false);
+          pAny.setDvaFaceTracking(false, false);
         } catch {}
       }
     };
   }, [player, isActive, faceTrackingEnabled, subtitleSpeaking]);
 
   useEffect(() => {
+    const pAny = player as any;
     if (
+      Platform.OS !== 'ios' ||
       !faceTrackingEnabled ||
-      !ExpoVideoNative ||
-      typeof ExpoVideoNative.getDvaFaceTrackState !== 'function'
+      typeof pAny?.getDvaFaceTrackState !== 'function'
     ) {
       return;
     }
     const timer = setInterval(() => {
       try {
-        const st = ExpoVideoNative.getDvaFaceTrackState();
+        const st = pAny.getDvaFaceTrackState();
         if (!st || typeof st !== 'object') return;
         const seq = Number(st.seq || 0);
         const x = Number(st.x);
@@ -1965,7 +1963,7 @@ function ShortItemPlayerSurface({
       } catch {}
     }, 180);
     return () => clearInterval(timer);
-  }, [faceTrackingEnabled, onFaceTrack]);
+  }, [player, faceTrackingEnabled, onFaceTrack]);
 
   // Pause on unmount to release audio cleanly
   useEffect(() => {
