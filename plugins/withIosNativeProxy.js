@@ -3705,6 +3705,17 @@ function applyExpoVideoModulePatch(sourceText) {
     return normalized;
   }
 
+  const eventsTarget = `      Events(
+        "onPictureInPictureStart",
+        "onPictureInPictureStop",
+        "onFullscreenEnter",
+        "onFullscreenExit",
+        "onFirstFrameRender"
+      )`;
+  if (!normalized.includes(eventsTarget)) {
+    throw new Error('Could not find Events anchor in VideoModule.swift');
+  }
+
   const pipPropTarget = `      Prop("startsPictureInPictureAutomatically") { (view, startsPictureInPictureAutomatically: Bool?) in
         #if !os(tvOS)
         view.startPictureInPictureAutomatically = startsPictureInPictureAutomatically ?? false
@@ -3714,7 +3725,19 @@ function applyExpoVideoModulePatch(sourceText) {
     throw new Error('Could not find startsPictureInPictureAutomatically Prop anchor in VideoModule.swift');
   }
 
-  return normalized.replace(
+  let updated = normalized.replace(
+    eventsTarget,
+    `      Events(
+        "onPictureInPictureStart",
+        "onPictureInPictureStop",
+        "onFullscreenEnter",
+        "onFullscreenExit",
+        "onFirstFrameRender",
+        "onDvaFaceTrack"
+      )`
+  );
+
+  return updated.replace(
     pipPropTarget,
     `${pipPropTarget}
 
@@ -3734,6 +3757,12 @@ function applyExpoVideoModulePatch(sourceText) {
       Prop("pipSubCuesJson") { (view, json: String?) in
         #if !os(tvOS)
         view.pipSubCuesJson = json ?? ""
+        #endif
+      }
+
+      Prop("dvaFaceTrackingEnabled") { (view, enabled: Bool?) in
+        #if !os(tvOS)
+        view.dvaFaceTrackingEnabled = enabled ?? false
         #endif
       }`
   );
@@ -3816,12 +3845,199 @@ import ExpoModulesCore
 import UIKit
 #if canImport(MetalKit)
 import MetalKit
+#endif
+#if !os(tvOS) && canImport(Vision)
+import Vision
 #endif`
   );
 
   updated = updated.replace(
     'public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {',
-    `#if !os(tvOS) && canImport(MetalKit)
+    `#if !os(tvOS) && canImport(Vision)
+private final class DvaFaceGimbalTracker: NSObject {
+  private let visionQueue = DispatchQueue(label: "com.dangvietanh.dvaplay.facegimbal", qos: .userInitiated)
+  private var sampleTimer: Timer?
+  private var videoOutput: AVPlayerItemVideoOutput?
+  private weak var observedPlayer: AVPlayer?
+  private weak var attachedItem: AVPlayerItem?
+  private var currentItemObserver: NSKeyValueObservation?
+  private var isAnalyzing: Bool = false
+  private var smoothedX: Double = 0.5
+  private var hasFaceLock: Bool = false
+  private var lastEmittedX: Double = 0.5
+  private var lastEmitTime: CFTimeInterval = 0
+
+  var onFaceTrack: (([String: Any]) -> Void)?
+
+  var isEnabled: Bool = false {
+    didSet {
+      if oldValue != isEnabled {
+        updateState()
+      }
+    }
+  }
+
+  func setAVPlayer(_ player: AVPlayer?) {
+    if observedPlayer === player {
+      attachToItem(player?.currentItem)
+      return
+    }
+    currentItemObserver?.invalidate()
+    currentItemObserver = nil
+    detachOutput()
+    observedPlayer = player
+    hasFaceLock = false
+    smoothedX = 0.5
+    guard let player else {
+      updateState()
+      return
+    }
+    attachToItem(player.currentItem)
+    currentItemObserver = player.observe(\\.currentItem, options: [.new]) { [weak self] avPlayer, _ in
+      DispatchQueue.main.async {
+        self?.attachToItem(avPlayer.currentItem)
+      }
+    }
+    updateState()
+  }
+
+  private func attachToItem(_ item: AVPlayerItem?) {
+    if attachedItem === item {
+      return
+    }
+    detachOutput()
+    attachedItem = item
+    hasFaceLock = false
+    smoothedX = 0.5
+    updateState()
+  }
+
+  private func ensureOutputAttached() {
+    guard videoOutput == nil, let item = attachedItem else { return }
+    let attrs: [String: Any] = [
+      kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+    ]
+    let output = AVPlayerItemVideoOutput(pixelBufferAttributes: attrs)
+    output.suppressesPlayerRendering = false
+    item.add(output)
+    videoOutput = output
+  }
+
+  private func detachOutput() {
+    if let output = videoOutput, let item = attachedItem {
+      item.remove(output)
+    }
+    videoOutput = nil
+  }
+
+  private func updateState() {
+    let shouldRun = isEnabled && attachedItem != nil
+    if shouldRun {
+      ensureOutputAttached()
+      if sampleTimer == nil {
+        let timer = Timer(timeInterval: 0.22, repeats: true) { [weak self] _ in
+          self?.tickSample()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        sampleTimer = timer
+      }
+    } else {
+      sampleTimer?.invalidate()
+      sampleTimer = nil
+      detachOutput()
+    }
+  }
+
+  private func tickSample() {
+    guard isEnabled, !isAnalyzing else { return }
+    guard let player = observedPlayer, player.rate > 0.01 else { return }
+    ensureOutputAttached()
+    guard let output = videoOutput else { return }
+    let itemTime = output.itemTime(forHostTime: CACurrentMediaTime())
+    guard itemTime.isValid, output.hasNewPixelBuffer(forItemTime: itemTime) else { return }
+    guard let pixelBuffer = output.copyPixelBuffer(forItemTime: itemTime, itemTimeOut: nil) else { return }
+
+    isAnalyzing = true
+    let prevX = smoothedX
+    let hadLock = hasFaceLock
+    nonisolated(unsafe) let bufferRef = pixelBuffer
+
+    visionQueue.async { [weak self] in
+      let request = VNDetectFaceRectanglesRequest()
+      let handler = VNImageRequestHandler(cvPixelBuffer: bufferRef, orientation: .up, options: [:])
+      var bestX: Double? = nil
+      var bestConfidence: Double = 0
+      var faceCount: Int = 0
+
+      do {
+        try handler.perform([request])
+        if let faces = request.results, !faces.isEmpty {
+          faceCount = faces.count
+          var bestScore: Double = -1
+          for face in faces {
+            let box = face.boundingBox
+            let area = Double(box.width * box.height)
+            guard area >= 0.0025 else { continue }
+            let conf = Double(face.confidence)
+            let midX = Double(box.midX)
+            var score = area * (0.7 + 0.3 * conf)
+            if hadLock && abs(midX - prevX) < 0.18 {
+              score *= 1.22
+            }
+            if score > bestScore {
+              bestScore = score
+              bestX = midX
+              bestConfidence = conf
+            }
+          }
+        }
+      } catch {
+        // Ignore single-frame Vision errors
+      }
+
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        self.isAnalyzing = false
+        guard self.isEnabled, let detectedX = bestX else { return }
+        let clampedX = max(0.08, min(0.92, detectedX))
+        if !self.hasFaceLock {
+          self.smoothedX = clampedX
+          self.hasFaceLock = true
+        } else {
+          self.smoothedX = self.smoothedX * 0.62 + clampedX * 0.38
+        }
+        let now = CACurrentMediaTime()
+        if abs(self.smoothedX - self.lastEmittedX) >= 0.015 || (now - self.lastEmitTime) >= 0.65 {
+          self.lastEmittedX = self.smoothedX
+          self.lastEmitTime = now
+          self.onFaceTrack?([
+            "x": self.smoothedX,
+            "confidence": bestConfidence,
+            "count": faceCount
+          ])
+        }
+      }
+    }
+  }
+
+  func cleanup() {
+    isEnabled = false
+    sampleTimer?.invalidate()
+    sampleTimer = nil
+    currentItemObserver?.invalidate()
+    currentItemObserver = nil
+    detachOutput()
+    observedPlayer = nil
+    attachedItem = nil
+  }
+
+  deinit {
+    cleanup()
+  }
+}
+#endif
+
+#if !os(tvOS) && canImport(MetalKit)
 private final class DvaDisplayLinkProxy: NSObject {
   weak var target: DvaVideoContrastOverlayView?
   init(target: DvaVideoContrastOverlayView) {
@@ -4537,6 +4753,29 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
       }
     }
   }
+  #endif
+
+  let onDvaFaceTrack = EventDispatcher()
+
+  #if !os(tvOS) && canImport(Vision)
+  private lazy var dvaFaceGimbalTracker: DvaFaceGimbalTracker = {
+    let tracker = DvaFaceGimbalTracker()
+    tracker.onFaceTrack = { [weak self] payload in
+      self?.onDvaFaceTrack(payload)
+    }
+    return tracker
+  }()
+  #endif
+
+  #if !os(tvOS)
+  var dvaFaceTrackingEnabled: Bool = false {
+    didSet {
+      #if canImport(Vision)
+      dvaFaceGimbalTracker.setAVPlayer(self.player?.ref)
+      dvaFaceGimbalTracker.isEnabled = dvaFaceTrackingEnabled
+      #endif
+    }
+  }
   #endif`
   );
 
@@ -4553,6 +4792,11 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
       #endif
       #if !os(tvOS) && canImport(MetalKit)
       contrastOverlayView?.setAVPlayer(player?.ref)
+      #endif
+      #if !os(tvOS) && canImport(Vision)
+      if dvaFaceTrackingEnabled {
+        dvaFaceGimbalTracker.setAVPlayer(player?.ref)
+      }
       #endif
     }
   }`
@@ -4591,6 +4835,11 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     #endif
     #if !os(tvOS) && canImport(MetalKit)
     contrastOverlayView?.cleanup()
+    #endif
+    #if !os(tvOS) && canImport(Vision)
+    if dvaFaceTrackingEnabled {
+      dvaFaceGimbalTracker.cleanup()
+    }
     #endif
   }`
   );

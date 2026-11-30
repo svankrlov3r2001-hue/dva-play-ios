@@ -3,7 +3,7 @@
     "name": "Đặng Việt Anh",
     "slug": "dva-play-ios",
     "scheme": "dvaplay",
-    "version": "1.0.58",
+    "version": "1.0.59",
     "runtimeVersion": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
@@ -23,7 +23,7 @@
     "ios": {
       "supportsTablet": false,
       "bundleIdentifier": "com.dangvietanh.dvaplay",
-      "buildNumber": "59",
+      "buildNumber": "60",
       "infoPlist": {
         "LSApplicationQueriesSchemes": ["altstore", "sidestore"],
         "NSFaceIDUsageDescription": "Sử dụng Face ID để mở khóa nhanh ứng dụng Đặng Việt Anh.",

@@ -32,10 +32,19 @@ export interface ShortSubtitleCue {
 const DEFAULT_CLIP_DURATION_SEC = 300;
 const EDGE_MARGIN_SEC = 120;
 const MIN_FULL_MARGIN_DURATION_SEC = DEFAULT_CLIP_DURATION_SEC + EDGE_MARGIN_SEC * 2; // 540s
-const MAX_CONCURRENT_PREFETCH = 2;
-const MAX_SUBTITLE_CACHE_ENTRIES = 60;
-const MAX_CACHED_SEGMENT_FILES = 10;
-const PREFETCH_RANGE_BYTES = 'bytes=0-524287'; // 512 KB initial chunk
+const MAX_CONCURRENT_PREFETCH = 3;
+const MAX_SUBTITLE_CACHE_ENTRIES = 100;
+const MAX_CACHED_SEGMENT_FILES = 16;
+const PREFETCH_RANGE_BYTES = 'bytes=0-1048575'; // 1 MB initial chunk (moov metadata + opening bytes)
+
+export const SHORTS_PREFETCH_AHEAD_COUNT = 8;
+
+export interface ShortSubtitleAvailability {
+  vn: boolean;
+  en: boolean;
+  checkedVn: boolean;
+  checkedEn: boolean;
+}
 
 const SHORTS_CACHE_DIR = `${FileSystem.cacheDirectory ?? ''}dva_shorts_cache/`;
 
@@ -50,6 +59,35 @@ const cachedSegmentFiles: string[] = [];
 // Full parsed VTT cues keyed by `${fileKey}|${lang}` so re-rolled windows slice instantaneously
 const subtitleCueCache = new Map<string, ShortSubtitleCue[]>();
 const subtitleInFlight = new Map<string, Promise<ShortSubtitleCue[]>>();
+const subtitleAvailabilityMap = new Map<string, ShortSubtitleAvailability>();
+
+function recordSubtitleAvailability(fileKey: string, lang: 'vn' | 'en', available: boolean): void {
+  const cur = subtitleAvailabilityMap.get(fileKey) ?? {
+    vn: false,
+    en: false,
+    checkedVn: false,
+    checkedEn: false,
+  };
+  if (lang === 'vn') {
+    cur.vn = available;
+    cur.checkedVn = true;
+  } else {
+    cur.en = available;
+    cur.checkedEn = true;
+  }
+  subtitleAvailabilityMap.set(fileKey, cur);
+}
+
+export function getCachedSubtitleAvailability(fileKey: string): ShortSubtitleAvailability {
+  return (
+    subtitleAvailabilityMap.get(fileKey) ?? {
+      vn: false,
+      en: false,
+      checkedVn: false,
+      checkedEn: false,
+    }
+  );
+}
 
 function safeCacheHash(input: string): string {
   let hash = 2166136261;
@@ -402,6 +440,7 @@ async function fetchAndCacheFullSubtitles(
               }));
               if (genAtStart === cacheGeneration) {
                 setSubtitleCacheEntry(cacheKey, parsedDisk);
+                recordSubtitleAvailability(fileKey, lang, parsedDisk.length > 0);
               }
               return parsedDisk;
             }
@@ -427,6 +466,10 @@ async function fetchAndCacheFullSubtitles(
       }
 
       if (!vttText || genAtStart !== cacheGeneration) {
+        if (genAtStart === cacheGeneration) {
+          setSubtitleCacheEntry(cacheKey, []);
+          recordSubtitleAvailability(fileKey, lang, false);
+        }
         return [];
       }
 
@@ -438,13 +481,17 @@ async function fetchAndCacheFullSubtitles(
 
       if (genAtStart === cacheGeneration) {
         setSubtitleCacheEntry(cacheKey, cues);
-        if (await ensureShortsCacheDir()) {
+        recordSubtitleAvailability(fileKey, lang, cues.length > 0);
+        if (cues.length > 0 && (await ensureShortsCacheDir())) {
           await FileSystem.writeAsStringAsync(subFileUri, vttText).catch(() => {});
         }
       }
 
       return cues;
     } catch {
+      if (genAtStart === cacheGeneration) {
+        recordSubtitleAvailability(fileKey, lang, false);
+      }
       return [];
     } finally {
       subtitleInFlight.delete(cacheKey);
@@ -453,6 +500,32 @@ async function fetchAndCacheFullSubtitles(
 
   subtitleInFlight.set(cacheKey, task);
   return task;
+}
+
+export async function probeShortSubtitlesAvailability(
+  item: ShortClipItem
+): Promise<ShortSubtitleAvailability> {
+  const existing = getCachedSubtitleAvailability(item.fileKey);
+  if (existing.checkedVn && existing.checkedEn) {
+    return existing;
+  }
+
+  await Promise.allSettled([
+    !existing.checkedVn && item.subVnUrl
+      ? fetchAndCacheFullSubtitles(item.fileKey, 'vn', item.subVnUrl)
+      : (() => {
+          if (!existing.checkedVn) recordSubtitleAvailability(item.fileKey, 'vn', false);
+          return Promise.resolve([]);
+        })(),
+    !existing.checkedEn && item.subEnUrl
+      ? fetchAndCacheFullSubtitles(item.fileKey, 'en', item.subEnUrl)
+      : (() => {
+          if (!existing.checkedEn) recordSubtitleAvailability(item.fileKey, 'en', false);
+          return Promise.resolve([]);
+        })(),
+  ]);
+
+  return getCachedSubtitleAvailability(item.fileKey);
 }
 
 export async function loadShortSubtitles(
@@ -580,6 +653,7 @@ export async function clearShortsCache(): Promise<void> {
   // Clear in-memory caches
   subtitleCueCache.clear();
   subtitleInFlight.clear();
+  subtitleAvailabilityMap.clear();
   prefetchedVideoKeys.clear();
   cachedSegmentFiles.length = 0;
 
