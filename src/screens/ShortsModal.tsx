@@ -125,7 +125,7 @@ function ShortsGlass({
           pointerEvents="none"
           style={[
             StyleSheet.absoluteFill,
-            { backgroundColor: 'rgba(16, 18, 24, 0.52)', borderRadius: radius },
+            { backgroundColor: 'rgba(20, 20, 20, 0.2)', borderRadius: radius },
           ]}
         />
         <View style={[styles.shortsGlassContent, contentStyle]}>{children}</View>
@@ -357,6 +357,8 @@ const ShortItemCard = React.memo(function ShortItemCard({
   isManualPannedRef.current = isManualPanned;
   const [aiFaceLocked, setAiFaceLocked] = useState<boolean>(false);
 
+  const videoWidthRef = useRef<number>(videoWidth);
+  videoWidthRef.current = videoWidth;
   const maxPanXRef = useRef<number>(maxPanX);
   maxPanXRef.current = maxPanX;
   const isLandscapeRef = useRef<boolean>(isLandscape);
@@ -511,19 +513,20 @@ const ShortItemCard = React.memo(function ShortItemCard({
     [panX, triggerCenterFeedback, onManualPanLockChange]
   );
 
-  // Handle native Apple Vision AI face tracking updates (smooth gimbal pan)
+  // Handle native Apple Vision AI face/person tracking updates (smooth gimbal pan)
   const handleAiFaceTrack = useCallback(
     (normalizedFaceX: number) => {
       if (!isActiveRef.current || isLandscapeRef.current || isManualPannedRef.current) return;
       const limit = maxPanXRef.current;
-      if (limit <= 4) return;
-      // normalizedFaceX: 0 = left edge, 0.5 = center, 1 = right edge
-      const desiredPan = (0.5 - normalizedFaceX) * (limit * 2);
+      const fullW = videoWidthRef.current;
+      if (limit <= 4 || fullW <= 0) return;
+      // normalizedFaceX: 0 = left edge, 0.5 = center, 1 = right edge of 16:9 frame
+      const desiredPan = (0.5 - normalizedFaceX) * fullW;
       const clamped = Math.max(-limit, Math.min(limit, desiredPan));
       setAiFaceLocked(true);
       Animated.timing(panX, {
         toValue: clamped,
-        duration: 360,
+        duration: 340,
         easing: Easing.out(Easing.cubic),
         useNativeDriver: true,
       }).start();
@@ -1961,6 +1964,8 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
   const flatListRef = useRef<FlatList<ShortClipItem> | null>(null);
   const activeIndexRef = useRef<number>(0);
   activeIndexRef.current = activeIndex;
+  const isRotatingRef = useRef<boolean>(false);
+  const rotateUnlockTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fetchingMoreRef = useRef<boolean>(false);
   const seenKeysRef = useRef<Set<string>>(new Set());
   const usedWindowsRef = useRef<Map<string, Array<{ start: number; end: number }>>>(new Map());
@@ -1977,6 +1982,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
   useEffect(() => {
     return () => {
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      if (rotateUnlockTimerRef.current) clearTimeout(rotateUnlockTimerRef.current);
     };
   }, []);
 
@@ -2043,21 +2049,32 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
     }
   }, [activeIndex, items, loadBatch]);
 
-  // Keep FlatList locked to activeIndex when orientation / screenHeight changes
+  // Keep FlatList locked to activeIndex instantaneously when orientation / screenHeight changes
   useEffect(() => {
-    if (!items.length || !flatListRef.current) return;
+    if (!items.length || !flatListRef.current || screenHeight <= 0) return;
     const idx = Math.max(0, Math.min(items.length - 1, activeIndexRef.current));
-    const t = setTimeout(() => {
+    const targetOffset = idx * screenHeight;
+    try {
+      flatListRef.current.scrollToOffset({ offset: targetOffset, animated: false });
+    } catch {}
+    const rafId = requestAnimationFrame(() => {
       try {
-        flatListRef.current?.scrollToIndex({ index: idx, animated: false });
+        flatListRef.current?.scrollToOffset({ offset: targetOffset, animated: false });
       } catch {}
-    }, 40);
-    return () => clearTimeout(t);
+    });
+    return () => cancelAnimationFrame(rafId);
   }, [screenHeight, screenWidth, items.length]);
 
   const handleToggleLandscape = useCallback(() => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     setIsManualPanLocked(false);
+    // Lock activeIndex changes while orientation dimensions transition so AVPlayer never remounts
+    isRotatingRef.current = true;
+    if (rotateUnlockTimerRef.current) clearTimeout(rotateUnlockTimerRef.current);
+    rotateUnlockTimerRef.current = setTimeout(() => {
+      isRotatingRef.current = false;
+    }, 650);
+
     setIsLandscape((prev) => {
       const next = !prev;
       if (next) {
@@ -2151,6 +2168,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
 
   const onViewableItemsChanged = useRef(
     ({ viewableItems }: { viewableItems: Array<{ index?: number | null }> }) => {
+      if (isRotatingRef.current) return;
       if (!viewableItems || !viewableItems.length) return;
       const primary = viewableItems[0];
       if (typeof primary.index === 'number' && primary.index >= 0) {
@@ -2161,7 +2179,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
 
   const handleMomentumScrollEnd = useCallback(
     (e: { nativeEvent: { contentOffset: { y: number } } }) => {
-      if (screenHeight <= 0) return;
+      if (isRotatingRef.current || screenHeight <= 0) return;
       const idx = Math.round(e.nativeEvent.contentOffset.y / screenHeight);
       if (idx >= 0 && idx < items.length) {
         setActiveIndex(idx);

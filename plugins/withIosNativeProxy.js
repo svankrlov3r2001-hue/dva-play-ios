@@ -3953,8 +3953,18 @@ private final class DvaFaceGimbalTracker: NSObject {
     guard let player = observedPlayer, player.rate > 0.01 else { return }
     ensureOutputAttached()
     guard let output = videoOutput else { return }
-    let itemTime = output.itemTime(forHostTime: CACurrentMediaTime())
-    guard itemTime.isValid, output.hasNewPixelBuffer(forItemTime: itemTime) else { return }
+
+    var itemTime = output.itemTime(forHostTime: CACurrentMediaTime())
+    if !itemTime.isValid || (!output.hasNewPixelBuffer(forItemTime: itemTime) && !hasFaceLock) {
+      let currentT = player.currentTime()
+      if currentT.isValid && currentT.isNumeric {
+        itemTime = currentT
+      }
+    }
+    guard itemTime.isValid else { return }
+    if hasFaceLock && !output.hasNewPixelBuffer(forItemTime: itemTime) {
+      return
+    }
     guard let pixelBuffer = output.copyPixelBuffer(forItemTime: itemTime, itemTimeOut: nil) else { return }
 
     isAnalyzing = true
@@ -3963,57 +3973,121 @@ private final class DvaFaceGimbalTracker: NSObject {
     nonisolated(unsafe) let bufferRef = pixelBuffer
 
     visionQueue.async { [weak self] in
-      let request = VNDetectFaceRectanglesRequest()
       let handler = VNImageRequestHandler(cvPixelBuffer: bufferRef, orientation: .up, options: [:])
       var bestX: Double? = nil
       var bestConfidence: Double = 0
-      var faceCount: Int = 0
+      var targetCount: Int = 0
+      var trackingMode: String = "none"
 
+      // Tier 1: Direct face detection (highest priority)
       do {
-        try handler.perform([request])
-        if let faces = request.results, !faces.isEmpty {
-          faceCount = faces.count
+        let faceReq = VNDetectFaceRectanglesRequest()
+        try handler.perform([faceReq])
+        if let faces = faceReq.results, !faces.isEmpty {
+          targetCount = faces.count
           var bestScore: Double = -1
           for face in faces {
             let box = face.boundingBox
             let area = Double(box.width * box.height)
-            guard area >= 0.0025 else { continue }
+            guard area >= 0.0018 else { continue }
             let conf = Double(face.confidence)
             let midX = Double(box.midX)
             var score = area * (0.7 + 0.3 * conf)
-            if hadLock && abs(midX - prevX) < 0.18 {
-              score *= 1.22
+            if hadLock && abs(midX - prevX) < 0.2 {
+              score *= 1.24
             }
             if score > bestScore {
               bestScore = score
               bestX = midX
               bestConfidence = conf
+              trackingMode = "face"
             }
           }
         }
       } catch {
-        // Ignore single-frame Vision errors
+        // Fallback to Tier 2
+      }
+
+      // Tier 2: Human upper-body / profile / back-turned person detection
+      if bestX == nil {
+        do {
+          let humanReq = VNDetectHumanRectanglesRequest()
+          if #available(iOS 15.0, *) {
+            humanReq.upperBodyOnly = true
+          }
+          try handler.perform([humanReq])
+          if let humans = humanReq.results, !humans.isEmpty {
+            targetCount = humans.count
+            var bestScore: Double = -1
+            for human in humans {
+              let box = human.boundingBox
+              let area = Double(box.width * box.height)
+              guard area >= 0.008 else { continue }
+              let conf = Double(human.confidence)
+              let midX = Double(box.midX)
+              var score = area * (0.65 + 0.35 * conf)
+              if hadLock && abs(midX - prevX) < 0.22 {
+                score *= 1.2
+              }
+              if score > bestScore {
+                bestScore = score
+                bestX = midX
+                bestConfidence = conf
+                trackingMode = "human"
+              }
+            }
+          }
+        } catch {
+          // Fallback to Tier 3
+        }
+      }
+
+      // Tier 3: Attention-based visual saliency (main subject in frame)
+      if bestX == nil {
+        do {
+          let saliencyReq = VNGenerateAttentionBasedSaliencyImageRequest()
+          try handler.perform([saliencyReq])
+          if let obs = saliencyReq.results?.first,
+             let objects = obs.salientObjects,
+             !objects.isEmpty {
+            targetCount = objects.count
+            var bestArea: Double = -1
+            for obj in objects {
+              let box = obj.boundingBox
+              let area = Double(box.width * box.height)
+              if area > bestArea {
+                bestArea = area
+                bestX = Double(box.midX)
+                bestConfidence = Double(obj.confidence)
+                trackingMode = "subject"
+              }
+            }
+          }
+        } catch {
+          // Ignore single-frame errors
+        }
       }
 
       DispatchQueue.main.async { [weak self] in
         guard let self else { return }
         self.isAnalyzing = false
         guard self.isEnabled, let detectedX = bestX else { return }
-        let clampedX = max(0.08, min(0.92, detectedX))
+        let clampedX = max(0.05, min(0.95, detectedX))
         if !self.hasFaceLock {
           self.smoothedX = clampedX
           self.hasFaceLock = true
         } else {
-          self.smoothedX = self.smoothedX * 0.62 + clampedX * 0.38
+          self.smoothedX = self.smoothedX * 0.58 + clampedX * 0.42
         }
         let now = CACurrentMediaTime()
-        if abs(self.smoothedX - self.lastEmittedX) >= 0.015 || (now - self.lastEmitTime) >= 0.65 {
+        if abs(self.smoothedX - self.lastEmittedX) >= 0.012 || (now - self.lastEmitTime) >= 0.55 {
           self.lastEmittedX = self.smoothedX
           self.lastEmitTime = now
           self.onFaceTrack?([
             "x": self.smoothedX,
             "confidence": bestConfidence,
-            "count": faceCount
+            "count": targetCount,
+            "mode": trackingMode
           ])
         }
       }
