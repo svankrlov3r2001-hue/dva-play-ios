@@ -17,7 +17,7 @@ import {
   View,
   ViewStyle,
 } from 'react-native';
-import { Ionicons } from '@expo/vector-icons';
+import { Feather, Ionicons } from '@expo/vector-icons';
 import { BlurView } from 'expo-blur';
 import { LinearGradient } from 'expo-linear-gradient';
 import { StatusBar } from 'expo-status-bar';
@@ -26,7 +26,12 @@ import * as Haptics from 'expo-haptics';
 import * as ScreenOrientation from 'expo-screen-orientation';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BouncyButton } from '../components/BouncyButton';
-import { WaterDropPopupView } from '../components/GlassSurface';
+import {
+  CenterSeekButton,
+  GlassSurface,
+  JwSubtitleIcon,
+  WaterDropPopupView,
+} from '../components/GlassSurface';
 import { SkeletonBox, useShimmerProgress } from '../components/SkeletonLoaders';
 import { COLORS } from '../constants/config';
 import { toggleWishlistApi } from '../services/api';
@@ -68,6 +73,7 @@ const NEXT_BATCH_COUNT = 15;
 const FETCH_MORE_THRESHOLD = 8;
 const DOUBLE_TAP_DELAY_MS = 230;
 const LANDSCAPE_HUD_HIDE_MS = 4000;
+const SHORTS_SPEED_OPTIONS = [0.75, 1.0, 1.25, 1.5, 2.0];
 
 function formatClock(sec: number): string {
   const s = Math.max(0, Math.floor(sec || 0));
@@ -260,6 +266,7 @@ function ShortsLoadingSkeleton({ onClose }: { onClose: () => void }) {
 interface ShortItemCardProps {
   item: ShortClipItem;
   index: number;
+  totalCount: number;
   isActive: boolean;
   shouldMountPlayer: boolean;
   itemWidth: number;
@@ -278,6 +285,8 @@ interface ShortItemCardProps {
   onToggleLandscape: () => void;
   onToggleLandscapeFillMode: () => void;
   onManualPanLockChange: (locked: boolean) => void;
+  onScreenLockChange: (locked: boolean) => void;
+  onNavigateClip: (delta: -1 | 1) => void;
   onAutoAdvance: (fromIndex: number) => void;
   onClose: () => void;
   onOpenFullMovie: (item: ShortClipItem, currentTimeSec: number) => void;
@@ -288,6 +297,7 @@ interface ShortItemCardProps {
 const ShortItemCard = React.memo(function ShortItemCard({
   item,
   index,
+  totalCount,
   isActive,
   shouldMountPlayer,
   itemWidth,
@@ -306,6 +316,8 @@ const ShortItemCard = React.memo(function ShortItemCard({
   onToggleLandscape,
   onToggleLandscapeFillMode,
   onManualPanLockChange,
+  onScreenLockChange,
+  onNavigateClip,
   onAutoAdvance,
   onClose,
   onOpenFullMovie,
@@ -332,6 +344,15 @@ const ShortItemCard = React.memo(function ShortItemCard({
   const [wishlistBusy, setWishlistBusy] = useState<boolean>(false);
   const [inWishlist, setInWishlist] = useState<boolean>(item.inWishlist);
   const [posterFailed, setPosterFailed] = useState<boolean>(false);
+
+  // Landscape full-player interactive states (matching iOS PlayerModal HUD)
+  const [playbackRate, setPlaybackRate] = useState<number>(1.0);
+  const [contrastEnhance, setContrastEnhance] = useState<boolean>(false);
+  const [speedMenuOpen, setSpeedMenuOpen] = useState<boolean>(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState<boolean>(false);
+  const [isScreenLocked, setIsScreenLocked] = useState<boolean>(false);
+  const [lockHintVisible, setLockHintVisible] = useState<boolean>(false);
+  const lockHintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Subtitle popup state
   const [subPopupVisible, setSubPopupVisible] = useState<boolean>(false);
@@ -402,8 +423,21 @@ const ShortItemCard = React.memo(function ShortItemCard({
     setInWishlist(item.inWishlist);
   }, [item.inWishlist]);
 
-  // Reset manual pan & close subtitle popup when leaving active card or switching orientation
+  // Reset manual pan & popups/screen-lock cleanly when leaving active card or changing orientation
   useEffect(() => {
+    if (!isActive || !isLandscape) {
+      setSpeedMenuOpen(false);
+      setMoreMenuOpen(false);
+      setIsScreenLocked(false);
+      setLockHintVisible(false);
+      if (lockHintTimerRef.current) {
+        clearTimeout(lockHintTimerRef.current);
+        lockHintTimerRef.current = null;
+      }
+      if (isActive) {
+        onScreenLockChange(false);
+      }
+    }
     if (!isActive || isLandscape) {
       setSubPopupVisible(false);
       if (isManualPannedRef.current) {
@@ -424,14 +458,20 @@ const ShortItemCard = React.memo(function ShortItemCard({
       panX.setValue(0);
       panValRef.current = 0;
     }
-  }, [isActive, isLandscape, itemWidth, itemHeight, panX, onManualPanLockChange]);
+  }, [isActive, isLandscape, itemWidth, itemHeight, panX, onManualPanLockChange, onScreenLockChange]);
 
-  // Notify parent FlatList scroll lock state when active card's manual pan changes
+  // Notify parent FlatList scroll lock state when active card's manual pan or landscape touch-lock changes
   useEffect(() => {
     if (isActive) {
       onManualPanLockChange(!isLandscape && isManualPanned);
     }
   }, [isActive, isLandscape, isManualPanned, onManualPanLockChange]);
+
+  useEffect(() => {
+    if (isActive) {
+      onScreenLockChange(isLandscape && isScreenLocked);
+    }
+  }, [isActive, isLandscape, isScreenLocked, onScreenLockChange]);
 
   // Track Animated.Value for panValRef
   useEffect(() => {
@@ -535,9 +575,9 @@ const ShortItemCard = React.memo(function ShortItemCard({
     [panX, triggerCenterFeedback, onManualPanLockChange]
   );
 
-  // Handle native Apple Vision AI face/speaker/person tracking updates (smart 2-speed gimbal pan)
+  // Handle native Apple Vision AI face/speaker/person tracking updates (smooth anti-jump gimbal)
   const handleAiFaceTrack = useCallback(
-    (normalizedFaceX: number, mode?: string, aspect?: number) => {
+    (normalizedFaceX: number, mode?: string, aspect?: number, transition?: string) => {
       if (!isActiveRef.current || isLandscapeRef.current || isManualPannedRef.current) return;
       const limit = maxPanXRef.current;
       const itemH = Math.max(1, itemHeightRef.current);
@@ -558,29 +598,45 @@ const ShortItemCard = React.memo(function ShortItemCard({
         setAiTrackMode(mode);
       }
 
-      if (absDelta <= 6) {
+      const isSwitch = transition === 'switch';
+      const isCut = transition === 'cut';
+      if (absDelta <= 10 && !isSwitch && !isCut) {
         return;
       }
 
-      if (absDelta > 16) {
+      if (absDelta > 18 || isSwitch || isCut) {
         // deltaPx > 0 shifts video right -> camera view pans LEFT toward left-side character
         // deltaPx < 0 shifts video left  -> camera view pans RIGHT toward right-side character
-        setAiMoveDir(deltaPx > 0 ? 'left' : 'right');
-        if (aiMoveTimerRef.current) {
-          clearTimeout(aiMoveTimerRef.current);
+        if (absDelta > 10) {
+          setAiMoveDir(deltaPx > 0 ? 'left' : 'right');
+          if (aiMoveTimerRef.current) {
+            clearTimeout(aiMoveTimerRef.current);
+          }
+          aiMoveTimerRef.current = setTimeout(() => {
+            setAiMoveDir('idle');
+            aiMoveTimerRef.current = null;
+          }, 950);
         }
-        aiMoveTimerRef.current = setTimeout(() => {
-          setAiMoveDir('idle');
-          aiMoveTimerRef.current = null;
-        }, 900);
       }
 
-      // Smart 2-speed gimbal: 240ms decisive snap on wide scene cuts, 420ms smooth glide on subtle motion
-      const isSceneCut = absDelta > screenW * 0.42;
+      // 3-tier anti-dizziness gimbal curve:
+      // - Speaker switch within same shot: 900ms slow cinematic pan (no jarring snap)
+      // - Scene cut / person appeared cleanly: 320ms crisp acquisition
+      // - Following same character walking/moving: 540ms smooth glide
+      const duration = isSwitch
+        ? 900
+        : isCut || absDelta > screenW * 0.48
+        ? 320
+        : 540;
+      const easing = isSwitch
+        ? Easing.inOut(Easing.cubic)
+        : isCut
+        ? Easing.out(Easing.cubic)
+        : Easing.out(Easing.quad);
       Animated.timing(panX, {
         toValue: clamped,
-        duration: isSceneCut ? 240 : 420,
-        easing: isSceneCut ? Easing.out(Easing.cubic) : Easing.out(Easing.quad),
+        duration,
+        easing,
         useNativeDriver: true,
       }).start();
     },
@@ -732,17 +788,42 @@ const ShortItemCard = React.memo(function ShortItemCard({
   }, [shouldMountPlayer, subLang, item, windowStart, windowEnd]);
 
   // Landscape HUD auto-hide timer
-  const scheduleLandscapeHudHide = useCallback(() => {
+  const speedMenuOpenRef = useRef<boolean>(false);
+  speedMenuOpenRef.current = speedMenuOpen;
+  const moreMenuOpenRef = useRef<boolean>(false);
+  moreMenuOpenRef.current = moreMenuOpen;
+  const subPopupVisibleRef = useRef<boolean>(false);
+  subPopupVisibleRef.current = subPopupVisible;
+
+  const scheduleLandscapeHudHide = useCallback((delayMs: number = LANDSCAPE_HUD_HIDE_MS) => {
     if (landscapeHudTimerRef.current) {
       clearTimeout(landscapeHudTimerRef.current);
       landscapeHudTimerRef.current = null;
     }
     if (!isLandscapeRef.current) return;
     landscapeHudTimerRef.current = setTimeout(() => {
-      if (!isScrubbingRef.current && !userPausedRef.current) {
+      if (
+        !isScrubbingRef.current &&
+        !userPausedRef.current &&
+        !speedMenuOpenRef.current &&
+        !moreMenuOpenRef.current &&
+        !subPopupVisibleRef.current
+      ) {
         setLandscapeHudVisible(false);
       }
-    }, LANDSCAPE_HUD_HIDE_MS);
+    }, delayMs);
+  }, []);
+
+  const showLockHintWithTimer = useCallback((durationMs = 3500) => {
+    setLockHintVisible(true);
+    if (lockHintTimerRef.current) {
+      clearTimeout(lockHintTimerRef.current);
+      lockHintTimerRef.current = null;
+    }
+    lockHintTimerRef.current = setTimeout(() => {
+      setLockHintVisible(false);
+      lockHintTimerRef.current = null;
+    }, durationMs);
   }, []);
 
   useEffect(() => {
@@ -761,7 +842,7 @@ const ShortItemCard = React.memo(function ShortItemCard({
     };
   }, [isLandscape, scheduleLandscapeHudHide]);
 
-  // Cleanup tap & AI timers on unmount
+  // Cleanup tap, lock & AI timers on unmount
   useEffect(() => {
     return () => {
       if (singleTapTimerRef.current) {
@@ -771,6 +852,10 @@ const ShortItemCard = React.memo(function ShortItemCard({
       if (aiMoveTimerRef.current) {
         clearTimeout(aiMoveTimerRef.current);
         aiMoveTimerRef.current = null;
+      }
+      if (lockHintTimerRef.current) {
+        clearTimeout(lockHintTimerRef.current);
+        lockHintTimerRef.current = null;
       }
     };
   }, []);
@@ -782,6 +867,8 @@ const ShortItemCard = React.memo(function ShortItemCard({
 
   const handleOpenSubPopup = useCallback(() => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    setSpeedMenuOpen(false);
+    setMoreMenuOpen(false);
     setSubPopupVisible((prev) => {
       const next = !prev;
       if (next) {
@@ -808,8 +895,11 @@ const ShortItemCard = React.memo(function ShortItemCard({
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
       onSelectSubLang(lang);
       setSubPopupVisible(false);
+      if (isLandscapeRef.current) {
+        scheduleLandscapeHudHide();
+      }
     },
-    [onSelectSubLang]
+    [onSelectSubLang, scheduleLandscapeHudHide]
   );
 
   const handleWishlistPress = useCallback(async () => {
@@ -856,8 +946,15 @@ const ShortItemCard = React.memo(function ShortItemCard({
   } | null>(null);
 
   const handleViewportTap = useCallback(() => {
-    if (subPopupVisible) {
+    if (isLandscape && isScreenLocked) {
+      showLockHintWithTimer(3500);
+      return;
+    }
+    if (subPopupVisible || speedMenuOpen || moreMenuOpen) {
       setSubPopupVisible(false);
+      setSpeedMenuOpen(false);
+      setMoreMenuOpen(false);
+      if (isLandscape) scheduleLandscapeHudHide();
       return;
     }
 
@@ -887,7 +984,16 @@ const ShortItemCard = React.memo(function ShortItemCard({
       singleTapTimerRef.current = null;
       playerControlRef.current?.togglePlayPause();
     }, DOUBLE_TAP_DELAY_MS);
-  }, [subPopupVisible, isLandscape, recenterPan, scheduleLandscapeHudHide]);
+  }, [
+    isLandscape,
+    isScreenLocked,
+    showLockHintWithTimer,
+    subPopupVisible,
+    speedMenuOpen,
+    moreMenuOpen,
+    recenterPan,
+    scheduleLandscapeHudHide,
+  ]);
 
   const handleScrubTrackLayout = useCallback((e: LayoutChangeEvent) => {
     scrubTrackWidthRef.current = Math.max(1, e.nativeEvent.layout.width);
@@ -982,6 +1088,8 @@ const ShortItemCard = React.memo(function ShortItemCard({
                 isMuted={isMuted}
                 isLandscape={isLandscape}
                 landscapeFillMode={landscapeFillMode}
+                playbackRate={playbackRate}
+                contrastEnhance={isLandscape && contrastEnhance}
                 faceTrackingEnabled={faceTrackActive}
                 subtitleSpeaking={Boolean(activeSubtitle)}
                 onFaceTrack={handleAiFaceTrack}
@@ -1435,18 +1543,20 @@ const ShortItemCard = React.memo(function ShortItemCard({
           </View>
         </>
       ) : (
-        /* ===================== LANDSCAPE FULLSCREEN HUD ===================== */
+        /* ===================== LANDSCAPE FULLSCREEN HUD (PlayerModal Liquid Glass) ===================== */
         <>
-          {/* Landscape Subtitle (positioned above bottom bar) */}
-          {isActive && activeSubtitle ? (
+          {/* Landscape Subtitle (positioned cleanly above bottom controls without overlapping buttons) */}
+          {isActive && activeSubtitle && !isScreenLocked ? (
             <View
               pointerEvents="none"
               style={[
                 styles.landscapeSubtitleWrap,
                 {
+                  left: Math.max(insets.left + 72, 84),
+                  right: Math.max(insets.right + 72, 84),
                   bottom: landscapeHudVisible
-                    ? 92
-                    : Math.max(insets.bottom + 14, 22),
+                    ? Math.max(insets.bottom + 122, 132)
+                    : Math.max(insets.bottom + 18, 26),
                 },
               ]}
             >
@@ -1456,88 +1566,215 @@ const ShortItemCard = React.memo(function ShortItemCard({
             </View>
           ) : null}
 
-          {landscapeHudVisible ? (
-            <View pointerEvents="box-none" style={StyleSheet.absoluteFill}>
+          {landscapeHudVisible && !isScreenLocked ? (
+            <View
+              pointerEvents="box-none"
+              style={[
+                styles.lsHudOverlay,
+                {
+                  paddingLeft: Math.max(insets.left, 18),
+                  paddingRight: Math.max(insets.right, 18),
+                  paddingTop: Math.max(insets.top, 12),
+                  paddingBottom: Math.max(insets.bottom > 0 ? insets.bottom - 2 : 12, 14),
+                },
+              ]}
+            >
               <LinearGradient
                 pointerEvents="none"
-                colors={['rgba(7, 9, 15, 0.78)', 'rgba(7, 9, 15, 0)']}
+                colors={['rgba(7, 9, 15, 0.72)', 'rgba(7, 9, 15, 0)']}
                 style={styles.landscapeTopGrad}
               />
               <LinearGradient
                 pointerEvents="none"
-                colors={['rgba(7, 9, 15, 0)', 'rgba(7, 9, 15, 0.88)']}
+                colors={['rgba(7, 9, 15, 0)', 'rgba(7, 9, 15, 0.85)']}
                 style={styles.landscapeBottomGrad}
               />
 
-              {/* Landscape Top Bar */}
-              <View
-                style={[
-                  styles.landscapeTopBar,
-                  {
-                    paddingTop: Math.max(insets.top + 2, 10),
-                    paddingLeft: 18,
-                    paddingRight: 18,
-                  },
-                ]}
-              >
-                <View style={styles.landscapeTopLeft}>
-                  <BouncyButton onPress={onToggleLandscape} accessibilityLabel="Quay lại dọc">
-                    <ShortsGlass radius={40} style={styles.landscapeIconBtn} contentStyle={styles.centeredFill}>
-                      <Ionicons name="phone-portrait-outline" size={20} color="#FFFFFF" />
-                    </ShortsGlass>
+              {(speedMenuOpen || moreMenuOpen) ? (
+                <Pressable
+                  style={StyleSheet.absoluteFill}
+                  onPress={() => {
+                    setSpeedMenuOpen(false);
+                    setMoreMenuOpen(false);
+                    scheduleLandscapeHudHide();
+                  }}
+                />
+              ) : null}
+
+              {/* Top Bar matching PlayerModal Image 2 */}
+              <View style={styles.lsTopBarRow} pointerEvents="box-none">
+                <View style={styles.lsTopLeftGroup}>
+                  <BouncyButton
+                    activeOpacity={0.8}
+                    pressScale={0.86}
+                    onPress={onToggleLandscape}
+                    accessibilityLabel="Quay lại màn hình dọc"
+                  >
+                    <GlassSurface variant="liquid" radius={22} intensity={28} style={styles.lsBackBtn}>
+                      <Ionicons name="chevron-back" size={23} color="#FFF" />
+                    </GlassSurface>
                   </BouncyButton>
 
-                  <View style={styles.landscapeTitleGroup}>
-                    <Text style={styles.landscapeTitle} numberOfLines={1}>
+                  <View style={styles.lsTitleMetaWrap}>
+                    <Text style={styles.lsHudTitle} numberOfLines={1}>
                       {item.title}
                     </Text>
-                    <Text style={styles.landscapeSubtitleMeta} numberOfLines={1}>
-                      {item.isTvSeries && item.episodeLabel ? `${item.episodeLabel} • ` : ''}
-                      Đoạn {formatClock(windowStart)} – {formatClock(windowEnd)} • Vuốt lên/xuống để đổi video
+                    <Text style={styles.lsHudMeta} numberOfLines={1}>
+                      {item.isTvSeries && item.episodeLabel ? `${item.episodeLabel} · ` : ''}
+                      Đoạn {formatClock(windowStart)} – {formatClock(windowEnd)} · Vuốt dọc để đổi video
                     </Text>
                   </View>
                 </View>
 
-                <View style={styles.landscapeTopRight}>
-                  {item.videosId > 0 ? (
-                    <BouncyButton onPress={handleOpenFullPress}>
-                      <ShortsGlass
-                        radius={40}
-                        style={styles.landscapeFullBtn}
-                        contentStyle={styles.landscapeFullBtnContent}
-                      >
-                        {showAvatarImage ? (
-                          <Image
-                            source={{ uri: item.posterUrl }}
-                            style={styles.landscapeAvatarMini}
-                            resizeMode="cover"
-                          />
-                        ) : (
-                          <Ionicons name="film-outline" size={16} color="#FFFFFF" />
-                        )}
-                        <Text style={styles.landscapeFullBtnText}>Xem Ngay</Text>
-                      </ShortsGlass>
+                {/* Top-right 3 separated Liquid Glass capsules */}
+                <View style={styles.lsTopRightCapsulesRow}>
+                  {/* Capsule 1: Bookmark, Audio, Subtitle */}
+                  <GlassSurface variant="liquid" radius={40} intensity={28} style={styles.lsTopRightCapsule}>
+                    <BouncyButton
+                      pressScale={0.86}
+                      style={styles.lsTopCapsuleBtn}
+                      onPress={() => {
+                        void handleWishlistPress();
+                        scheduleLandscapeHudHide();
+                      }}
+                      accessibilityLabel={inWishlist ? 'Xóa khỏi Tủ phim' : 'Lưu vào Tủ phim'}
+                    >
+                      <Ionicons
+                        name={inWishlist ? 'bookmark' : 'bookmark-outline'}
+                        size={20}
+                        color={inWishlist ? COLORS.accent : '#FFF'}
+                      />
                     </BouncyButton>
-                  ) : null}
 
-                  <BouncyButton onPress={onClose} accessibilityLabel="Đóng Shorts">
-                    <ShortsGlass radius={40} style={styles.landscapeIconBtn} contentStyle={styles.centeredFill}>
-                      <Ionicons name="close" size={20} color="#FFFFFF" />
-                    </ShortsGlass>
-                  </BouncyButton>
+                    <BouncyButton
+                      pressScale={0.86}
+                      style={styles.lsTopCapsuleBtn}
+                      onPress={() => {
+                        onToggleMute();
+                        scheduleLandscapeHudHide();
+                      }}
+                      accessibilityLabel={isMuted ? 'Bật âm thanh' : 'Tắt tiếng'}
+                    >
+                      <Feather
+                        name={isMuted ? 'volume-x' : 'volume-2'}
+                        size={20}
+                        color={isMuted ? '#FF453A' : '#FFF'}
+                      />
+                    </BouncyButton>
+
+                    <BouncyButton
+                      pressScale={0.86}
+                      style={styles.lsTopCapsuleBtn}
+                      onPress={() => {
+                        handleOpenSubPopup();
+                        scheduleLandscapeHudHide(6000);
+                      }}
+                      accessibilityLabel="Chọn phụ đề"
+                    >
+                      <JwSubtitleIcon size={21} color={subLang === 'off' ? COLORS.muted : '#FFF'} />
+                    </BouncyButton>
+                  </GlassSurface>
+
+                  {/* Capsule 2: Open Full Movie & Return Portrait */}
+                  <GlassSurface variant="liquid" radius={40} intensity={28} style={styles.lsTopRightCapsule}>
+                    <BouncyButton
+                      pressScale={0.86}
+                      style={styles.lsTopCapsuleBtn}
+                      onPress={handleOpenFullPress}
+                      accessibilityLabel="Xem bản đầy đủ"
+                    >
+                      <Feather name="external-link" size={19} color="#FFF" />
+                    </BouncyButton>
+
+                    <BouncyButton
+                      pressScale={0.86}
+                      style={styles.lsTopCapsuleBtn}
+                      onPress={onToggleLandscape}
+                      accessibilityLabel="Quay lại màn hình dọc"
+                    >
+                      <Ionicons name="phone-portrait-outline" size={20} color="#FFF" />
+                    </BouncyButton>
+                  </GlassSurface>
+
+                  {/* Capsule 3: Close Shorts */}
+                  <GlassSurface variant="liquid" radius={25} intensity={28} style={styles.lsTopRightSingleCapsule}>
+                    <BouncyButton
+                      pressScale={0.86}
+                      style={styles.lsTopCapsuleBtn}
+                      onPress={onClose}
+                      accessibilityLabel="Đóng Shorts"
+                    >
+                      <Ionicons name="close" size={21} color="#FFF" />
+                    </BouncyButton>
+                  </GlassSurface>
                 </View>
               </View>
 
-              {/* Landscape Center Playback Controls (centered identically to iOS PlayerModal) */}
-              <View pointerEvents="box-none" style={styles.landscapeCenterRow}>
-                <BouncyButton onPress={() => handleRelativeSeek(-10)} accessibilityLabel="Tua lùi 10 giây">
-                  <ShortsGlass radius={40} style={styles.landscapeSeekBtn} contentStyle={styles.centeredFill}>
-                    <Ionicons name="play-back" size={22} color="#FFFFFF" />
-                    <Text style={styles.landscapeSeekTxt}>10s</Text>
-                  </ShortsGlass>
+              {/* Right-Edge Vertical Liquid Glass Capsule (Prev, Next, Fill Mode) */}
+              <GlassSurface
+                variant="liquid"
+                radius={40}
+                intensity={28}
+                style={[styles.lsRightSideCapsule, { right: Math.max(insets.right, 14) }]}
+              >
+                <BouncyButton
+                  pressScale={0.86}
+                  style={styles.lsSideBtn}
+                  onPress={() => {
+                    Haptics.selectionAsync().catch(() => {});
+                    onNavigateClip(-1);
+                    scheduleLandscapeHudHide();
+                  }}
+                  accessibilityLabel="Video trước"
+                >
+                  <Ionicons
+                    name="chevron-up"
+                    size={21}
+                    color={index > 0 ? '#FFFFFF' : 'rgba(255, 255, 255, 0.3)'}
+                  />
                 </BouncyButton>
 
                 <BouncyButton
+                  pressScale={0.86}
+                  style={styles.lsSideBtn}
+                  onPress={() => {
+                    Haptics.selectionAsync().catch(() => {});
+                    onNavigateClip(1);
+                    scheduleLandscapeHudHide();
+                  }}
+                  accessibilityLabel="Video tiếp theo"
+                >
+                  <Ionicons
+                    name="chevron-down"
+                    size={21}
+                    color={index < totalCount - 1 ? '#FF3B4E' : 'rgba(255, 255, 255, 0.3)'}
+                  />
+                </BouncyButton>
+
+                <BouncyButton
+                  pressScale={0.86}
+                  style={styles.lsSideBtn}
+                  onPress={() => {
+                    onToggleLandscapeFillMode();
+                    scheduleLandscapeHudHide();
+                  }}
+                  accessibilityLabel="Chuyển chế độ tràn viền"
+                >
+                  <Ionicons
+                    name={landscapeFillMode === 'cover' ? 'contract-outline' : 'scan-outline'}
+                    size={19}
+                    color={landscapeFillMode === 'cover' ? '#FF3B4E' : '#FFFFFF'}
+                  />
+                </BouncyButton>
+              </GlassSurface>
+
+              {/* Center Playback Controls (centered identically to iOS PlayerModal Image 2) */}
+              <View pointerEvents="box-none" style={styles.lsCenterControlsRow}>
+                <CenterSeekButton direction="backward" onPress={() => handleRelativeSeek(-10)} />
+
+                <BouncyButton
+                  activeOpacity={0.8}
+                  pressScale={0.86}
                   onPress={() => {
                     playerControlRef.current?.togglePlayPause();
                     scheduleLandscapeHudHide();
@@ -1547,134 +1784,367 @@ const ShortItemCard = React.memo(function ShortItemCard({
                   {isBuffering && !userPaused && !isPlaying ? (
                     <ShortsBufferingSkeletonButton />
                   ) : (
-                    <ShortsGlass radius={40} style={styles.landscapePlayBtn} contentStyle={styles.centeredFill}>
+                    <GlassSurface variant="liquid" radius={26} intensity={26} style={styles.lsCenterPlayBox}>
                       <Ionicons
                         name={isPlaying && !userPaused ? 'pause' : 'play'}
-                        size={38}
-                        color="#FFFFFF"
+                        size={40}
+                        color="#FFF"
                         style={isPlaying && !userPaused ? undefined : { marginLeft: 3 }}
                       />
-                    </ShortsGlass>
+                    </GlassSurface>
                   )}
                 </BouncyButton>
 
-                <BouncyButton onPress={() => handleRelativeSeek(10)} accessibilityLabel="Tua tới 10 giây">
-                  <ShortsGlass radius={40} style={styles.landscapeSeekBtn} contentStyle={styles.centeredFill}>
-                    <Ionicons name="play-forward" size={22} color="#FFFFFF" />
-                    <Text style={styles.landscapeSeekTxt}>10s</Text>
-                  </ShortsGlass>
-                </BouncyButton>
+                <CenterSeekButton direction="forward" onPress={() => handleRelativeSeek(10)} />
               </View>
 
-              {/* Landscape Bottom Scrubber & Quick Controls */}
-              <View
-                style={[
-                  styles.landscapeBottomBar,
-                  {
-                    paddingBottom: Math.max(insets.bottom > 0 ? insets.bottom - 2 : 10, 12),
-                    paddingLeft: 18,
-                    paddingRight: 18,
-                  },
-                ]}
-              >
-                {/* Scrubber scoped to [windowStart, windowEnd] */}
-                <View style={styles.scrubberRow}>
-                  <Text style={styles.scrubberTimeText}>{formatClock(relativeElapsedSec)}</Text>
-
-                  <View
-                    style={styles.scrubberTouchArea}
-                    onLayout={handleScrubTrackLayout}
-                    onStartShouldSetResponder={() => true}
-                    onMoveShouldSetResponder={() => true}
-                    onResponderTerminationRequest={() => false}
-                    onResponderGrant={(e) => handleScrubGrant(e.nativeEvent.locationX)}
-                    onResponderMove={(e) => handleScrubMove(e.nativeEvent.locationX)}
-                    onResponderRelease={(e) => handleScrubRelease(e.nativeEvent.locationX)}
-                  >
-                    <View style={[styles.scrubberTrackBg, isScrubbing && styles.scrubberTrackBgActive]}>
-                      <View style={[styles.scrubberTrackFill, { width: `${progressRatio * 100}%` }]} />
-                    </View>
-                    <View
-                      style={[
-                        styles.scrubberThumb,
-                        { left: `${progressRatio * 100}%` },
-                        isScrubbing && styles.scrubberThumbActive,
-                      ]}
-                    />
-                  </View>
-
-                  <Text style={styles.scrubberTimeText}>{formatClock(clipSpan)}</Text>
+              {/* Bottom Controls Block matching Image 2 */}
+              <View style={styles.lsBottomBlock} pointerEvents="box-none">
+                {/* Time Readout Row directly above scrub bar */}
+                <View style={styles.lsTimeRow}>
+                  <Text style={styles.lsTimeReadout}>
+                    {formatClock(relativeElapsedSec)} / {formatClock(clipSpan)}
+                  </Text>
+                  <Text style={styles.lsSegmentReadout}>
+                    Mốc phim: {formatClock(displayedSec)} / {formatClock(windowEnd)}
+                    {Math.abs(playbackRate - 1.0) >= 0.01 ? ` · ${playbackRate}x` : ''}
+                  </Text>
                 </View>
 
-                <View style={styles.landscapeBottomActions}>
-                  <Text style={styles.landscapeExactRange}>
-                    Mốc phim: {formatClock(displayedSec)} / {formatClock(windowEnd)}
-                  </Text>
+                {/* Red Timeline Scrubber */}
+                <View
+                  style={styles.lsScrubberHit}
+                  onLayout={handleScrubTrackLayout}
+                  onStartShouldSetResponder={() => true}
+                  onMoveShouldSetResponder={() => true}
+                  onResponderTerminationRequest={() => false}
+                  onResponderGrant={(e) => handleScrubGrant(e.nativeEvent.locationX)}
+                  onResponderMove={(e) => handleScrubMove(e.nativeEvent.locationX)}
+                  onResponderRelease={(e) => handleScrubRelease(e.nativeEvent.locationX)}
+                >
+                  {isScrubbing ? (
+                    <View
+                      pointerEvents="none"
+                      style={[styles.lsScrubTooltipWrap, { left: `${progressRatio * 100}%` }]}
+                    >
+                      <GlassSurface variant="liquid" radius={16} intensity={28} style={styles.lsScrubTooltip}>
+                        <Text style={styles.lsScrubTooltipTxt}>{formatClock(relativeElapsedSec)}</Text>
+                      </GlassSurface>
+                    </View>
+                  ) : null}
 
-                  <View style={styles.landscapeBottomRightBtns}>
-                    <BouncyButton onPress={handleOpenSubPopup}>
-                      <ShortsGlass
-                        radius={40}
-                        style={styles.landscapePillBtn}
-                        contentStyle={styles.landscapePillContent}
-                      >
-                        <Ionicons
-                          name="chatbox-ellipses-outline"
-                          size={16}
-                          color={subLang === 'off' ? COLORS.muted : '#FFFFFF'}
-                        />
-                        <Text style={styles.landscapePillText}>Phụ đề: {subLangLabel(subLang)}</Text>
-                      </ShortsGlass>
-                    </BouncyButton>
+                  <View pointerEvents="none" style={[styles.lsScrubberTrack, isScrubbing && { height: 7 }]}>
+                    <View style={[styles.lsScrubberFill, { width: `${progressRatio * 100}%` }]} />
+                  </View>
+                  <View
+                    pointerEvents="none"
+                    style={[
+                      styles.lsScrubberThumb,
+                      { left: `${progressRatio * 100}%` },
+                      isScrubbing && styles.lsScrubberThumbActive,
+                    ]}
+                  />
+                </View>
 
-                    <BouncyButton onPress={onToggleMute}>
-                      <ShortsGlass
-                        radius={40}
-                        style={styles.landscapePillBtn}
-                        contentStyle={styles.landscapePillContent}
-                      >
-                        <Ionicons
-                          name={isMuted ? 'volume-mute-outline' : 'volume-high-outline'}
-                          size={16}
-                          color={isMuted ? COLORS.danger : '#FFFFFF'}
-                        />
-                        <Text style={styles.landscapePillText}>{isMuted ? 'Tắt tiếng' : 'Âm thanh'}</Text>
-                      </ShortsGlass>
+                {/* Bottom Action Pills Row */}
+                <View style={styles.lsBottomActionsRow} pointerEvents="box-none">
+                  <View style={styles.lsBottomLeftRow}>
+                    <BouncyButton activeOpacity={0.82} pressScale={0.86} onPress={handleOpenFullPress}>
+                      <GlassSurface variant="liquid" radius={40} intensity={28} style={styles.lsAvatarPill}>
+                        {showAvatarImage ? (
+                          <Image
+                            source={{ uri: item.posterUrl }}
+                            style={styles.lsAvatarThumb}
+                            resizeMode="cover"
+                            onError={() => setPosterFailed(true)}
+                          />
+                        ) : (
+                          <View style={[styles.lsAvatarThumb, styles.lsAvatarThumbFallback]}>
+                            <Ionicons name="film-outline" size={14} color="#FFF" />
+                          </View>
+                        )}
+                        <Text style={styles.lsAvatarPillTxt}>Xem Ngay</Text>
+                        <Ionicons name="chevron-forward" size={16} color="#FFF" />
+                      </GlassSurface>
                     </BouncyButton>
 
                     <BouncyButton
+                      activeOpacity={0.82}
+                      pressScale={0.86}
                       onPress={() => {
-                        onToggleLandscapeFillMode();
+                        void handleWishlistPress();
                         scheduleLandscapeHudHide();
                       }}
-                      accessibilityLabel="Chuyển chế độ tràn viền màn hình"
                     >
-                      <ShortsGlass
-                        radius={40}
-                        style={styles.landscapeIconPillBtn}
-                        contentStyle={styles.centeredFill}
-                      >
+                      <GlassSurface variant="liquid" radius={22} intensity={28} style={styles.lsCircleActionBtn}>
                         <Ionicons
-                          name={landscapeFillMode === 'cover' ? 'contract-outline' : 'scan-outline'}
-                          size={17}
-                          color={landscapeFillMode === 'cover' ? '#FF3B4E' : '#FFFFFF'}
+                          name={inWishlist ? 'bookmark' : 'bookmark-outline'}
+                          size={19}
+                          color={inWishlist ? COLORS.accent : '#FFF'}
                         />
-                      </ShortsGlass>
+                      </GlassSurface>
                     </BouncyButton>
 
-                    <BouncyButton onPress={onToggleLandscape}>
-                      <ShortsGlass
-                        radius={40}
-                        style={styles.landscapePillBtn}
-                        contentStyle={styles.landscapePillContent}
-                      >
-                        <Ionicons name="phone-portrait-outline" size={16} color="#FFFFFF" />
-                        <Text style={styles.landscapePillText}>Về dọc</Text>
-                      </ShortsGlass>
+                    <BouncyButton
+                      activeOpacity={0.82}
+                      pressScale={0.86}
+                      onPress={() => {
+                        handleOpenSubPopup();
+                        scheduleLandscapeHudHide(6000);
+                      }}
+                    >
+                      <GlassSurface variant="liquid" radius={22} intensity={28} style={styles.lsCircleActionBtn}>
+                        <JwSubtitleIcon size={18} color={subLang === 'off' ? COLORS.muted : '#FFF'} />
+                      </GlassSurface>
+                    </BouncyButton>
+
+                    <BouncyButton
+                      activeOpacity={0.82}
+                      pressScale={0.86}
+                      onPress={() => {
+                        onToggleMute();
+                        scheduleLandscapeHudHide();
+                      }}
+                    >
+                      <GlassSurface variant="liquid" radius={22} intensity={28} style={styles.lsCircleActionBtn}>
+                        <Ionicons
+                          name={isMuted ? 'volume-mute-outline' : 'volume-high-outline'}
+                          size={19}
+                          color={isMuted ? '#FF453A' : '#FFF'}
+                        />
+                      </GlassSurface>
+                    </BouncyButton>
+
+                    <BouncyButton
+                      activeOpacity={0.82}
+                      pressScale={0.86}
+                      onPress={() => {
+                        Haptics.selectionAsync().catch(() => {});
+                        setSpeedMenuOpen(false);
+                        setMoreMenuOpen(false);
+                        setSubPopupVisible(false);
+                        setIsScreenLocked(true);
+                        showLockHintWithTimer(3500);
+                      }}
+                      accessibilityLabel="Khóa màn hình chống chạm nhầm"
+                    >
+                      <GlassSurface variant="liquid" radius={22} intensity={28} style={styles.lsCircleActionBtn}>
+                        <Ionicons name="lock-closed-outline" size={19} color="#FFF" />
+                      </GlassSurface>
                     </BouncyButton>
                   </View>
+
+                  <View style={styles.lsBottomRightCluster}>
+                    <BouncyButton
+                      activeOpacity={0.82}
+                      pressScale={0.86}
+                      onPress={() => {
+                        Haptics.selectionAsync().catch(() => {});
+                        setMoreMenuOpen(false);
+                        setSubPopupVisible(false);
+                        setSpeedMenuOpen((v) => !v);
+                        scheduleLandscapeHudHide(6000);
+                      }}
+                    >
+                      <GlassSurface variant="liquid" radius={40} intensity={28} style={styles.lsRightPillBtn}>
+                        <Ionicons name="play" size={14} color="#FFF" />
+                        <Text style={styles.lsRightPillTxt}>
+                          {playbackRate.toFixed(playbackRate % 1 === 0 ? 1 : 2).replace(/\.00$/, '.0')}x
+                        </Text>
+                      </GlassSurface>
+                    </BouncyButton>
+
+                    <BouncyButton
+                      activeOpacity={0.82}
+                      pressScale={0.86}
+                      onPress={() => {
+                        Haptics.selectionAsync().catch(() => {});
+                        setSpeedMenuOpen(false);
+                        setSubPopupVisible(false);
+                        setMoreMenuOpen((v) => !v);
+                        scheduleLandscapeHudHide(6000);
+                      }}
+                    >
+                      <GlassSurface variant="liquid" radius={40} intensity={28} style={styles.lsRightPillBtn}>
+                        <Text style={styles.lsRightPillTxt}>Tùy chọn khác</Text>
+                        <Ionicons name="chevron-down" size={15} color="#FFF" />
+                      </GlassSurface>
+                    </BouncyButton>
+                  </View>
+
+                  {/* Speed Popover */}
+                  {speedMenuOpen ? (
+                    <WaterDropPopupView from="bottom" style={styles.lsSpeedPopoverWrap}>
+                      <GlassSurface variant="liquid" radius={30} intensity={34} style={styles.lsSpeedPopover}>
+                        {SHORTS_SPEED_OPTIONS.map((rate) => {
+                          const active = Math.abs(playbackRate - rate) < 0.01;
+                          return (
+                            <BouncyButton
+                              key={rate}
+                              bounciness="gentle"
+                              style={[styles.lsPopoverItem, active && styles.lsPopoverItemActive]}
+                              onPress={() => {
+                                Haptics.selectionAsync().catch(() => {});
+                                setPlaybackRate(rate);
+                                setSpeedMenuOpen(false);
+                                scheduleLandscapeHudHide();
+                              }}
+                            >
+                              <Text style={styles.lsPopoverItemTxt}>
+                                {rate.toFixed(rate % 1 === 0 ? 1 : 2).replace(/\.00$/, '.0')}x
+                              </Text>
+                              {active ? <Ionicons name="checkmark" size={16} color="#FFF" /> : null}
+                            </BouncyButton>
+                          );
+                        })}
+                      </GlassSurface>
+                    </WaterDropPopupView>
+                  ) : null}
+
+                  {/* More Options Popover — Borderless Liquid Glass matching Image 2 */}
+                  {moreMenuOpen ? (
+                    <WaterDropPopupView from="bottom" style={styles.lsMorePopoverWrap}>
+                      <GlassSurface variant="liquid" radius={40} intensity={24} style={styles.lsMorePopover}>
+                        <BouncyButton
+                          bounciness="gentle"
+                          activeOpacity={0.75}
+                          style={styles.lsMorePopoverRow}
+                          onPress={() => {
+                            Haptics.selectionAsync().catch(() => {});
+                            setContrastEnhance((prev) => {
+                              const next = !prev;
+                              onShowToast(next ? 'Đã bật Tăng độ tương phản' : 'Tương phản: Mặc định');
+                              return next;
+                            });
+                            setMoreMenuOpen(false);
+                            scheduleLandscapeHudHide();
+                          }}
+                        >
+                          <View style={styles.lsMorePopoverIconBadge}>
+                            <Ionicons name="contrast" size={18} color={contrastEnhance ? '#30D158' : '#FFFFFF'} />
+                          </View>
+                          <Text style={styles.lsMorePopoverText}>Tăng độ tương phản</Text>
+                          {contrastEnhance ? <View style={styles.lsMorePopoverActiveDot} /> : null}
+                        </BouncyButton>
+
+                        <BouncyButton
+                          bounciness="gentle"
+                          activeOpacity={0.75}
+                          style={styles.lsMorePopoverRow}
+                          onPress={() => {
+                            onToggleLandscapeFillMode();
+                            setMoreMenuOpen(false);
+                            scheduleLandscapeHudHide();
+                          }}
+                        >
+                          <View style={styles.lsMorePopoverIconBadge}>
+                            <Ionicons
+                              name={landscapeFillMode === 'cover' ? 'contract-outline' : 'scan-outline'}
+                              size={18}
+                              color="#FFFFFF"
+                            />
+                          </View>
+                          <Text style={styles.lsMorePopoverText}>
+                            {landscapeFillMode === 'cover' ? 'Về tỷ lệ khung gốc' : 'Phóng to tràn viền'}
+                          </Text>
+                        </BouncyButton>
+
+                        {item.videosId > 0 ? (
+                          <BouncyButton
+                            bounciness="gentle"
+                            activeOpacity={0.75}
+                            style={styles.lsMorePopoverRow}
+                            onPress={() => {
+                              setMoreMenuOpen(false);
+                              handleOpenFullPress();
+                            }}
+                          >
+                            <View style={styles.lsMorePopoverIconBadge}>
+                              <Feather name="film" size={18} color="#FFFFFF" />
+                            </View>
+                            <Text style={styles.lsMorePopoverText}>
+                              Xem bản đầy đủ ({formatClock(displayedSec)})
+                            </Text>
+                          </BouncyButton>
+                        ) : null}
+
+                        <BouncyButton
+                          bounciness="gentle"
+                          activeOpacity={0.75}
+                          style={styles.lsMorePopoverRow}
+                          onPress={() => {
+                            setMoreMenuOpen(false);
+                            onToggleLandscape();
+                          }}
+                        >
+                          <View style={styles.lsMorePopoverIconBadge}>
+                            <Ionicons name="phone-portrait-outline" size={18} color="#FFFFFF" />
+                          </View>
+                          <Text style={styles.lsMorePopoverText}>Quay về màn hình dọc</Text>
+                        </BouncyButton>
+
+                        <BouncyButton
+                          bounciness="gentle"
+                          activeOpacity={0.75}
+                          style={styles.lsMorePopoverRow}
+                          onPress={() => {
+                            setMoreMenuOpen(false);
+                            onClose();
+                          }}
+                        >
+                          <View style={styles.lsMorePopoverIconBadge}>
+                            <Ionicons name="close-circle-outline" size={19} color="#FF453A" />
+                          </View>
+                          <Text style={styles.lsMorePopoverText}>Đóng Shorts</Text>
+                        </BouncyButton>
+                      </GlassSurface>
+                    </WaterDropPopupView>
+                  ) : null}
                 </View>
               </View>
+            </View>
+          ) : null}
+
+          {/* Screen Touch Lock Overlay in Landscape */}
+          {isScreenLocked ? (
+            <View style={styles.lsScreenLockOverlay}>
+              <Pressable
+                style={StyleSheet.absoluteFill}
+                onPress={() => {
+                  Haptics.selectionAsync().catch(() => {});
+                  showLockHintWithTimer(3500);
+                }}
+              />
+              {lockHintVisible ? (
+                <View
+                  pointerEvents="box-none"
+                  style={[styles.lsScreenLockPillWrap, { top: Math.max(insets.top + 8, 16) }]}
+                >
+                  <WaterDropPopupView from="top">
+                    <BouncyButton
+                      activeOpacity={0.85}
+                      pressScale={0.94}
+                      onPress={() => {
+                        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+                        setIsScreenLocked(false);
+                        setLockHintVisible(false);
+                        setLandscapeHudVisible(true);
+                        scheduleLandscapeHudHide();
+                      }}
+                    >
+                      <GlassSurface variant="liquid" radius={40} intensity={24} style={styles.lsScreenLockPill}>
+                        <View style={styles.lsScreenLockBadge}>
+                          <Ionicons name="lock-closed" size={16} color="#FBBF24" />
+                        </View>
+                        <View style={styles.lsScreenLockTxtCol}>
+                          <Text style={styles.lsScreenLockTitle}>Màn hình đang khóa</Text>
+                          <Text style={styles.lsScreenLockSub}>Chạm vào đây để mở khóa cảm ứng</Text>
+                        </View>
+                      </GlassSurface>
+                    </BouncyButton>
+                  </WaterDropPopupView>
+                </View>
+              ) : null}
             </View>
           ) : null}
         </>
@@ -1693,7 +2163,7 @@ const ShortItemCard = React.memo(function ShortItemCard({
             style={[
               styles.subPopupAnchor,
               isLandscape
-                ? { right: 18, bottom: 68 }
+                ? { right: Math.max(insets.right, 18), bottom: 72 }
                 : { right: 80, bottom: Math.max(insets.bottom + 170, 180) },
             ]}
           >
@@ -1767,9 +2237,11 @@ interface ShortItemPlayerSurfaceProps {
   isMuted: boolean;
   isLandscape: boolean;
   landscapeFillMode: 'contain' | 'cover';
+  playbackRate: number;
+  contrastEnhance: boolean;
   faceTrackingEnabled: boolean;
   subtitleSpeaking: boolean;
-  onFaceTrack: (normalizedX: number, mode?: string, aspect?: number) => void;
+  onFaceTrack: (normalizedX: number, mode?: string, aspect?: number, transition?: string) => void;
   windowStartRef: React.MutableRefObject<number>;
   windowEndRef: React.MutableRefObject<number>;
   windowValidatedRef: React.MutableRefObject<boolean>;
@@ -1800,6 +2272,8 @@ function ShortItemPlayerSurface({
   isMuted,
   isLandscape,
   landscapeFillMode,
+  playbackRate,
+  contrastEnhance,
   faceTrackingEnabled,
   subtitleSpeaking,
   onFaceTrack,
@@ -2106,6 +2580,7 @@ function ShortItemPlayerSurface({
         const x = Number(st.x);
         const mode = typeof st.mode === 'string' ? st.mode : undefined;
         const aspect = Number(st.aspect);
+        const transition = typeof st.transition === 'string' ? st.transition : undefined;
         if (
           stage === 'locked' &&
           seq > 0 &&
@@ -2113,12 +2588,24 @@ function ShortItemPlayerSurface({
           Number.isFinite(x)
         ) {
           lastFaceSeqRef.current = seq;
-          onFaceTrack(x, mode, Number.isFinite(aspect) && aspect > 0.2 ? aspect : undefined);
+          onFaceTrack(
+            x,
+            mode,
+            Number.isFinite(aspect) && aspect > 0.2 ? aspect : undefined,
+            transition
+          );
         }
       } catch {}
     }, 170);
     return () => clearInterval(timer);
   }, [player, isActive, faceTrackingEnabled, onFaceTrack]);
+
+  // Apply playback rate changes smoothly
+  useEffect(() => {
+    try {
+      player.playbackRate = playbackRate;
+    } catch {}
+  }, [player, playbackRate]);
 
   // Pause on unmount to release audio cleanly
   useEffect(() => {
@@ -2135,6 +2622,7 @@ function ShortItemPlayerSurface({
       player={player}
       style={StyleSheet.absoluteFill}
       contentFit={isLandscape ? landscapeFillMode : 'cover'}
+      contrastEnhance={contrastEnhance}
       nativeControls={false}
       allowsPictureInPicture={false}
     />
@@ -2160,6 +2648,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
   const [subLang, setSubLang] = useState<SubtitleLangMode>('vn');
   const [aiGimbalEnabled, setAiGimbalEnabled] = useState<boolean>(true);
   const [isManualPanLocked, setIsManualPanLocked] = useState<boolean>(false);
+  const [isLandscapeScreenLocked, setIsLandscapeScreenLocked] = useState<boolean>(false);
   const [showPanHint, setShowPanHint] = useState<boolean>(true);
   const [toastText, setToastText] = useState<string>('');
 
@@ -2317,6 +2806,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
   const handleToggleLandscape = useCallback(() => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     setIsManualPanLocked(false);
+    setIsLandscapeScreenLocked(false);
     // Lock activeIndex changes while orientation dimensions transition so AVPlayer never remounts
     lockRotationAtCurrentIndex(1200);
 
@@ -2373,6 +2863,28 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
   const handleManualPanLockChange = useCallback((locked: boolean) => {
     setIsManualPanLocked(locked);
   }, []);
+
+  const handleScreenLockChange = useCallback((locked: boolean) => {
+    setIsLandscapeScreenLocked(locked);
+  }, []);
+
+  const handleNavigateClip = useCallback(
+    (delta: -1 | 1) => {
+      const targetIdx = activeIndexRef.current + delta;
+      if (targetIdx < 0 || targetIdx >= items.length) {
+        showToast(delta < 0 ? 'Đây là video đầu tiên' : 'Đang tải thêm video...');
+        return;
+      }
+      setIsManualPanLocked(false);
+      setIsLandscapeScreenLocked(false);
+      try {
+        flatListRef.current?.scrollToIndex({ index: targetIdx, animated: true });
+      } catch {
+        setActiveIndex(targetIdx);
+      }
+    },
+    [items.length, showToast]
+  );
 
   const handleAutoAdvance = useCallback(
     (fromIndex: number) => {
@@ -2488,6 +3000,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
       <ShortItemCard
         item={item}
         index={index}
+        totalCount={items.length}
         isActive={index === activeIndex}
         shouldMountPlayer={index >= activeIndex - 1 && index <= activeIndex + 2}
         itemWidth={screenWidth}
@@ -2506,6 +3019,8 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
         onToggleLandscape={handleToggleLandscape}
         onToggleLandscapeFillMode={handleToggleLandscapeFillMode}
         onManualPanLockChange={handleManualPanLockChange}
+        onScreenLockChange={handleScreenLockChange}
+        onNavigateClip={handleNavigateClip}
         onAutoAdvance={handleAutoAdvance}
         onClose={handleCloseClean}
         onOpenFullMovie={handleOpenFullMovieClean}
@@ -2515,6 +3030,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
     ),
     [
       activeIndex,
+      items.length,
       screenWidth,
       screenHeight,
       isLandscape,
@@ -2529,6 +3045,8 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
       handleToggleLandscape,
       handleToggleLandscapeFillMode,
       handleManualPanLockChange,
+      handleScreenLockChange,
+      handleNavigateClip,
       handleAutoAdvance,
       handleCloseClean,
       handleOpenFullMovieClean,
@@ -2570,7 +3088,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
           pagingEnabled
           decelerationRate="fast"
           showsVerticalScrollIndicator={false}
-          scrollEnabled={!isManualPanLocked}
+          scrollEnabled={!isManualPanLocked && !isLandscapeScreenLocked}
           windowSize={5}
           initialNumToRender={3}
           maxToRenderPerBatch={3}
@@ -2583,7 +3101,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
           onViewableItemsChanged={onViewableItemsChanged}
           viewabilityConfig={viewabilityConfig}
           onScrollToIndexFailed={() => {}}
-          extraData={`${activeIndex}-${isLandscape}-${landscapeFillMode}-${isMuted}-${subLang}-${aiGimbalEnabled}-${showPanHint}-${isManualPanLocked}`}
+          extraData={`${activeIndex}-${items.length}-${isLandscape}-${landscapeFillMode}-${isMuted}-${subLang}-${aiGimbalEnabled}-${showPanHint}-${isManualPanLocked}-${isLandscapeScreenLocked}`}
         />
       )}
 
@@ -3178,7 +3696,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
     paddingVertical: 4,
   },
-  /* Landscape HUD styles */
+  /* Landscape HUD styles matching Image 2 (PlayerModal Liquid Glass layout) */
   landscapeTopGrad: {
     position: 'absolute',
     top: 0,
@@ -3191,71 +3709,102 @@ const styles = StyleSheet.create({
     bottom: 0,
     left: 0,
     right: 0,
-    height: 128,
+    height: 136,
   },
-  landscapeTopBar: {
+  lsHudOverlay: {
     position: 'absolute',
     top: 0,
-    left: 0,
     right: 0,
+    bottom: 0,
+    left: 0,
+    zIndex: 18,
+    backgroundColor: 'rgba(0, 0, 0, 0.24)',
+    justifyContent: 'space-between',
+  },
+  lsTopBarRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 12,
   },
-  landscapeTopLeft: {
+  lsTopLeftGroup: {
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 12,
+    minWidth: 0,
   },
-  landscapeTopRight: {
-    flexDirection: 'row',
+  lsBackBtn: {
+    width: 44,
+    height: 44,
     alignItems: 'center',
-    gap: 10,
+    justifyContent: 'center',
   },
-  landscapeIconBtn: {
-    width: 42,
-    height: 42,
-  },
-  landscapeTitleGroup: {
+  lsTitleMetaWrap: {
     flex: 1,
+    minWidth: 0,
   },
-  landscapeTitle: {
+  lsHudTitle: {
     color: '#FFFFFF',
     fontSize: 16,
-    fontWeight: '800',
+    fontWeight: '700',
+    textShadowColor: 'rgba(0, 0, 0, 0.75)',
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 4,
   },
-  landscapeSubtitleMeta: {
-    color: COLORS.textSecondary,
+  lsHudMeta: {
+    color: 'rgba(255, 255, 255, 0.72)',
     fontSize: 12,
     fontWeight: '600',
     marginTop: 2,
     fontVariant: ['tabular-nums'],
+    textShadowColor: 'rgba(0, 0, 0, 0.75)',
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 3,
   },
-  landscapeFullBtn: {
-    height: 38,
-  },
-  landscapeFullBtnContent: {
-    flex: 1,
+  lsTopRightCapsulesRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 12,
     gap: 8,
   },
-  landscapeAvatarMini: {
-    width: 24,
-    height: 24,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: COLORS.accent,
+  lsTopRightCapsule: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    gap: 6,
   },
-  landscapeFullBtnText: {
-    color: '#FFFFFF',
-    fontSize: 13,
-    fontWeight: '700',
+  lsTopRightSingleCapsule: {
+    width: 50,
+    height: 50,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  landscapeCenterRow: {
+  lsTopCapsuleBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+    position: 'relative',
+  },
+  lsRightSideCapsule: {
+    position: 'absolute',
+    top: '29%',
+    paddingVertical: 6,
+    paddingHorizontal: 5,
+    gap: 6,
+    alignItems: 'center',
+    zIndex: 20,
+  },
+  lsSideBtn: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  lsCenterControlsRow: {
     position: 'absolute',
     left: 0,
     right: 0,
@@ -3267,114 +3816,266 @@ const styles = StyleSheet.create({
     gap: 44,
     zIndex: 16,
   },
-  landscapeSeekBtn: {
-    width: 56,
-    height: 56,
-  },
-  landscapeSeekTxt: {
-    color: '#FFFFFF',
-    fontSize: 10,
-    fontWeight: '700',
-    marginTop: 1,
-  },
-  landscapePlayBtn: {
+  lsCenterPlayBox: {
     width: 78,
     height: 78,
-  },
-  landscapeBottomBar: {
-    position: 'absolute',
-    bottom: 0,
-    left: 0,
-    right: 0,
-  },
-  scrubberRow: {
-    flexDirection: 'row',
     alignItems: 'center',
-    gap: 12,
-    marginBottom: 8,
-  },
-  scrubberTimeText: {
-    color: '#F8FAFC',
-    fontSize: 12,
-    fontWeight: '700',
-    fontVariant: ['tabular-nums'],
-    minWidth: 42,
-    textAlign: 'center',
-  },
-  scrubberTouchArea: {
-    flex: 1,
-    height: 32,
     justifyContent: 'center',
-    position: 'relative',
   },
-  scrubberTrackBg: {
-    height: 6,
-    borderRadius: 40,
-    backgroundColor: 'rgba(255, 255, 255, 0.28)',
-    overflow: 'hidden',
+  lsBottomBlock: {
+    gap: 6,
   },
-  scrubberTrackBgActive: {
-    height: 9,
-  },
-  scrubberTrackFill: {
-    height: '100%',
-    backgroundColor: COLORS.accent,
-    borderRadius: 40,
-  },
-  scrubberThumb: {
-    position: 'absolute',
-    width: 16,
-    height: 16,
-    borderRadius: 8,
-    backgroundColor: '#FFFFFF',
-    marginLeft: -8,
-    top: 8,
-    shadowColor: '#000000',
-    shadowOpacity: 0.45,
-    shadowRadius: 4,
-    shadowOffset: { width: 0, height: 2 },
-  },
-  scrubberThumbActive: {
-    transform: [{ scale: 1.25 }],
-    backgroundColor: COLORS.accent,
-    borderWidth: 2,
-    borderColor: '#FFFFFF',
-  },
-  landscapeBottomActions: {
+  lsTimeRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 12,
   },
-  landscapeExactRange: {
-    color: COLORS.muted,
+  lsTimeReadout: {
+    color: 'rgba(255, 255, 255, 0.92)',
+    fontSize: 13.5,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+    textShadowColor: 'rgba(0, 0, 0, 0.75)',
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 3,
+  },
+  lsSegmentReadout: {
+    color: 'rgba(255, 255, 255, 0.72)',
     fontSize: 12,
     fontWeight: '600',
     fontVariant: ['tabular-nums'],
+    textShadowColor: 'rgba(0, 0, 0, 0.75)',
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 3,
   },
-  landscapeBottomRightBtns: {
+  lsScrubberHit: {
+    height: 24,
+    justifyContent: 'center',
+    position: 'relative',
+  },
+  lsScrubberTrack: {
+    height: 5,
+    borderRadius: 2.5,
+    backgroundColor: 'rgba(255, 255, 255, 0.24)',
+    overflow: 'hidden',
+  },
+  lsScrubberFill: {
+    height: '100%',
+    backgroundColor: '#E50914',
+  },
+  lsScrubberThumb: {
+    position: 'absolute',
+    width: 14,
+    height: 14,
+    borderRadius: 7,
+    marginLeft: -7,
+    backgroundColor: '#E50914',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.45,
+    shadowRadius: 3,
+  },
+  lsScrubberThumbActive: {
+    transform: [{ scale: 1.25 }],
+    backgroundColor: '#E50914',
+    borderWidth: 2,
+    borderColor: '#FFFFFF',
+  },
+  lsScrubTooltipWrap: {
+    position: 'absolute',
+    bottom: 26,
+    marginLeft: -28,
+  },
+  lsScrubTooltip: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+  },
+  lsScrubTooltipTxt: {
+    color: '#FFF',
+    fontSize: 11.5,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  lsBottomActionsRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
+    position: 'relative',
   },
-  landscapePillBtn: {
-    height: 34,
-  },
-  landscapeIconPillBtn: {
-    width: 34,
-    height: 34,
-  },
-  landscapePillContent: {
+  lsBottomLeftRow: {
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 13,
+    gap: 8,
+    backgroundColor: 'transparent',
+  },
+  lsAvatarPill: {
+    height: 42,
+    paddingLeft: 8,
+    paddingRight: 11,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+  },
+  lsAvatarThumb: {
+    width: 26,
+    height: 26,
+    borderRadius: 13,
+    borderWidth: 1,
+    borderColor: '#E50914',
+  },
+  lsAvatarThumbFallback: {
+    backgroundColor: 'rgba(255, 255, 255, 0.16)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  lsAvatarPillTxt: {
+    color: '#FFF',
+    fontSize: 12.5,
+    fontWeight: '700',
+  },
+  lsCircleActionBtn: {
+    width: 42,
+    height: 42,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  lsBottomRightCluster: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    flexShrink: 0,
+  },
+  lsRightPillBtn: {
+    height: 42,
+    paddingHorizontal: 14,
+    flexDirection: 'row',
+    alignItems: 'center',
     gap: 6,
   },
-  landscapePillText: {
-    color: '#FFFFFF',
-    fontSize: 12,
+  lsRightPillTxt: {
+    color: '#FFF',
+    fontSize: 13,
     fontWeight: '700',
+  },
+  lsSpeedPopoverWrap: {
+    position: 'absolute',
+    right: 128,
+    bottom: 50,
+    zIndex: 35,
+  },
+  lsSpeedPopover: {
+    padding: 8,
+    gap: 4,
+    minWidth: 112,
+  },
+  lsPopoverItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: 16,
+  },
+  lsPopoverItemActive: {
+    backgroundColor: 'rgba(229, 9, 20, 0.78)',
+  },
+  lsPopoverItemTxt: {
+    color: '#FFF',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  lsMorePopoverWrap: {
+    position: 'absolute',
+    right: 0,
+    bottom: 52,
+    zIndex: 35,
+  },
+  lsMorePopover: {
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+    gap: 2,
+    minWidth: 256,
+    borderRadius: 40,
+    elevation: 18,
+  },
+  lsMorePopoverRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'flex-start',
+    gap: 13,
+    paddingVertical: 7,
+    paddingHorizontal: 6,
+    borderRadius: 16,
+  },
+  lsMorePopoverIconBadge: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    backgroundColor: 'rgba(255, 255, 255, 0.12)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  lsMorePopoverText: {
+    color: '#FFFFFF',
+    fontSize: 15,
+    fontWeight: '600',
+    textAlign: 'left',
+    flexShrink: 1,
+  },
+  lsMorePopoverActiveDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    backgroundColor: '#30D158',
+    marginLeft: 'auto',
+  },
+  lsScreenLockOverlay: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    zIndex: 45,
+    backgroundColor: 'transparent',
+  },
+  lsScreenLockPillWrap: {
+    position: 'absolute',
+    left: 16,
+    right: 16,
+    alignItems: 'center',
+  },
+  lsScreenLockPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingVertical: 10,
+    paddingHorizontal: 16,
+    borderRadius: 40,
+    maxWidth: 370,
+  },
+  lsScreenLockBadge: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: 'rgba(251, 191, 36, 0.18)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  lsScreenLockTxtCol: {
+    flexShrink: 1,
+  },
+  lsScreenLockTitle: {
+    color: '#FFFFFF',
+    fontSize: 13.5,
+    fontWeight: '700',
+  },
+  lsScreenLockSub: {
+    color: 'rgba(255, 255, 255, 0.72)',
+    fontSize: 11.5,
+    fontWeight: '500',
   },
   /* Error state */
   loadingState: {

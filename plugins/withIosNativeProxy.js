@@ -4052,7 +4052,7 @@ function applyExpoVideoModulePatch(sourceText) {
         _ = player
         return DvaFaceGimbalTracker.shared.snapshotState()
         #else
-        return ["x": 0.5, "mode": "none", "count": 0, "seq": 0, "ts": 0.0, "stage": "unsupported", "aspect": 0.0]
+        return ["x": 0.5, "mode": "none", "count": 0, "seq": 0, "ts": 0.0, "stage": "unsupported", "aspect": 0.0, "transition": "follow"]
         #endif
       }`
   );
@@ -4186,6 +4186,8 @@ internal final class DvaFaceGimbalTracker: NSObject, @unchecked Sendable {
     var midY: Double
     var lastMar: Double
     var energy: Double
+    var framesSeen: Int
+    var speakingFrames: Int
     var lastSeen: CFTimeInterval
   }
 
@@ -4198,6 +4200,12 @@ internal final class DvaFaceGimbalTracker: NSObject, @unchecked Sendable {
   private var isAnalyzing: Bool = false
   private var smoothedX: Double = 0.5
   private var hasFaceLock: Bool = false
+  private var lockedAnchorX: Double = 0.5
+  private var lockedMode: String = "none"
+  private var lockSwitchTime: CFTimeInterval = 0
+  private var challengerX: Double = 0.5
+  private var challengerCount: Int = 0
+  private var missingLockFrames: Int = 0
   private var lastEmittedX: Double = 0.5
   private var lastEmitTime: CFTimeInterval = 0
   private var lipTracks: [DvaLipTrack] = []
@@ -4210,6 +4218,7 @@ internal final class DvaFaceGimbalTracker: NSObject, @unchecked Sendable {
   private var snapTs: Double = 0
   private var snapStage: String = "idle"
   private var snapAspect: Double = 0.0
+  private var snapTransition: String = "follow"
 
   var isSubtitleActive: Bool = false
 
@@ -4240,6 +4249,7 @@ internal final class DvaFaceGimbalTracker: NSObject, @unchecked Sendable {
     } else {
       if player == nil || observedPlayer === player {
         self.isEnabled = false
+        resetLockState()
         stateLock.lock()
         snapStage = "idle"
         stateLock.unlock()
@@ -4256,13 +4266,14 @@ internal final class DvaFaceGimbalTracker: NSObject, @unchecked Sendable {
       "seq": snapSeq,
       "ts": snapTs,
       "stage": snapStage,
-      "aspect": snapAspect
+      "aspect": snapAspect,
+      "transition": snapTransition
     ]
     stateLock.unlock()
     return dict
   }
 
-  private func publishTrack(x: Double, count: Int, mode: String, aspect: Double) {
+  private func publishTrack(x: Double, count: Int, mode: String, aspect: Double, transition: String) {
     let ts = Date().timeIntervalSince1970
     stateLock.lock()
     snapX = x
@@ -4271,10 +4282,22 @@ internal final class DvaFaceGimbalTracker: NSObject, @unchecked Sendable {
     snapSeq += 1
     snapTs = ts
     snapStage = "locked"
+    snapTransition = transition
     if aspect > 0.2 {
       snapAspect = aspect
     }
     stateLock.unlock()
+  }
+
+  private func resetLockState() {
+    hasFaceLock = false
+    smoothedX = 0.5
+    lockedAnchorX = 0.5
+    lockedMode = "none"
+    lockSwitchTime = 0
+    challengerX = 0.5
+    challengerCount = 0
+    missingLockFrames = 0
   }
 
   private func resetLipTracks() {
@@ -4319,8 +4342,7 @@ internal final class DvaFaceGimbalTracker: NSObject, @unchecked Sendable {
     currentItemObserver = nil
     detachOutput()
     observedPlayer = player
-    hasFaceLock = false
-    smoothedX = 0.5
+    resetLockState()
     resetLipTracks()
     guard let player else {
       updateState()
@@ -4343,8 +4365,7 @@ internal final class DvaFaceGimbalTracker: NSObject, @unchecked Sendable {
     imageGenerator?.cancelAllCGImageGeneration()
     imageGenerator = nil
     attachedItem = item
-    hasFaceLock = false
-    smoothedX = 0.5
+    resetLockState()
     stateLock.lock()
     snapStage = item != nil ? "scanning" : "idle"
     stateLock.unlock()
@@ -4451,6 +4472,7 @@ internal final class DvaFaceGimbalTracker: NSObject, @unchecked Sendable {
 
     isAnalyzing = true
     let prevX = smoothedX
+    let prevAnchorX = lockedAnchorX
     let hadLock = hasFaceLock
     stateLock.lock()
     let subActive = isSubtitleActive
@@ -4483,11 +4505,15 @@ internal final class DvaFaceGimbalTracker: NSObject, @unchecked Sendable {
         return
       }
       var bestX: Double? = nil
-      var bestConfidence: Double = 0
+      var bestScoreVal: Double = 0
+      var bestFramesSeen: Int = 1
+      var bestIsSpeaking: Bool = false
+      var lockedScoreVal: Double = 0
+      var lockedStillPresent: Bool = false
       var targetCount: Int = 0
       var trackingMode: String = "none"
 
-      // Tier 1: Direct face detection + active-speaker lip-motion analysis when multiple faces exist
+      // Priority 1 & 2: Active Speaker (innerLips/outerLips + subtitle) -> Clear Frontal Face
       do {
         let faceReq = VNDetectFaceRectanglesRequest()
         try handler.perform([faceReq])
@@ -4515,18 +4541,19 @@ internal final class DvaFaceGimbalTracker: NSObject, @unchecked Sendable {
           }
 
           var bestScore: Double = -1
-          var bestWasSpeaking: Bool = false
           for face in analyzedFaces {
             let box = face.boundingBox
             let area = Double(box.width * box.height)
-            guard area >= 0.0018 else { continue }
+            guard area >= 0.0020 else { continue }
             let conf = Double(face.confidence)
             let midX = Double(box.midX)
             let midY = Double(box.midY)
 
             var lipEnergy: Double = 0
-            if isMultiFace, let tracker = self,
-               let mar = DvaFaceGimbalTracker.computeMouthAspectRatio(for: face) {
+            var framesSeen: Int = 1
+            var speakingFrames: Int = 0
+            if let tracker = self {
+              let mar = isMultiFace ? DvaFaceGimbalTracker.computeMouthAspectRatio(for: face) : nil
               var matchedIdx: Int? = nil
               var bestDist = 0.16
               for idx in 0..<tracker.lipTracks.count {
@@ -4539,57 +4566,107 @@ internal final class DvaFaceGimbalTracker: NSObject, @unchecked Sendable {
                 }
               }
               if let idx = matchedIdx {
-                let delta = abs(mar - tracker.lipTracks[idx].lastMar)
-                let openness = max(0.0, mar - 0.14) * 0.32
-                let nextEnergy = tracker.lipTracks[idx].energy * 0.55 + (delta + openness) * 0.45
+                var nextEnergy = tracker.lipTracks[idx].energy * 0.65
+                if let curMar = mar {
+                  let delta = abs(curMar - tracker.lipTracks[idx].lastMar)
+                  let openness = max(0.0, curMar - 0.14) * 0.30
+                  nextEnergy = tracker.lipTracks[idx].energy * 0.60 + (delta + openness) * 0.40
+                  tracker.lipTracks[idx].lastMar = curMar
+                }
+                let nextFrames = min(999, tracker.lipTracks[idx].framesSeen + 1)
+                let speakThresh = subActive ? 0.022 : 0.035
+                let nextSpeaking = (mar != nil && nextEnergy > speakThresh)
+                  ? min(99, tracker.lipTracks[idx].speakingFrames + 1)
+                  : max(0, tracker.lipTracks[idx].speakingFrames - 1)
                 tracker.lipTracks[idx].midX = midX
                 tracker.lipTracks[idx].midY = midY
-                tracker.lipTracks[idx].lastMar = mar
                 tracker.lipTracks[idx].energy = nextEnergy
+                tracker.lipTracks[idx].framesSeen = nextFrames
+                tracker.lipTracks[idx].speakingFrames = nextSpeaking
                 tracker.lipTracks[idx].lastSeen = nowTs
                 lipEnergy = nextEnergy
+                framesSeen = nextFrames
+                speakingFrames = nextSpeaking
               } else {
-                let initEnergy = max(0.0, mar - 0.16) * 0.25
+                let initEnergy = mar.map { max(0.0, $0 - 0.16) * 0.22 } ?? 0.0
                 tracker.lipTracks.append(DvaLipTrack(
                   midX: midX,
                   midY: midY,
-                  lastMar: mar,
+                  lastMar: mar ?? 0.0,
                   energy: initEnergy,
+                  framesSeen: 1,
+                  speakingFrames: 0,
                   lastSeen: nowTs
                 ))
                 lipEnergy = initEnergy
+                framesSeen = 1
+                speakingFrames = 0
               }
             }
 
-            var score = area * (0.7 + 0.3 * conf)
+            let nearAnchor = hadLock && abs(midX - prevAnchorX) <= 0.17
+            if nearAnchor && framesSeen >= 1 {
+              lockedStillPresent = true
+            }
+
+            // Priority base: foreground size * confidence * center composition preference
+            let centerWeight = 1.0 - min(0.24, abs(midX - 0.5) * 0.28)
+            var score = area * (0.68 + 0.32 * conf) * centerWeight
+
+            // Priority 2 boost: Direct frontal face (yaw near 0) vs side profile
+            if let yawVal = face.yaw?.doubleValue {
+              let absYaw = abs(yawVal)
+              if absYaw <= 0.35 {
+                score *= 1.32
+              } else if absYaw >= 0.72 {
+                score *= 0.74
+              }
+            }
+
+            // Priority 1 boost: Active speaker confirmed across >= 2 frames (strongly boosted when subtitle is speaking)
             var isSpeakingNow = false
-            if isMultiFace && lipEnergy > 0.02 {
+            let speakThresh = subActive ? 0.022 : 0.035
+            if isMultiFace && framesSeen >= 2 && speakingFrames >= 2 && lipEnergy > speakThresh {
               let speakerBoost = subActive
-                ? (1.0 + min(5.0, lipEnergy * 32.0))
-                : (1.0 + min(2.4, lipEnergy * 16.0))
+                ? (1.0 + min(4.8, lipEnergy * 30.0))
+                : (1.0 + min(2.2, lipEnergy * 14.0))
               score *= speakerBoost
-              isSpeakingNow = lipEnergy > 0.028
+              isSpeakingNow = true
             }
-            if hadLock && abs(midX - prevX) < 0.18 {
-              score *= 1.22
+
+            // Edge-extra guard: penalize passers-by near extreme outer edges unless currently locked
+            if analyzedFaces.count >= 2 && !nearAnchor && (midX < 0.06 || midX > 0.94) {
+              score *= 0.32
             }
+
+            // Hysteresis stability bias for locked character
+            if nearAnchor {
+              score *= 1.35
+              if score > lockedScoreVal {
+                lockedScoreVal = score
+              }
+            } else if hadLock && abs(midX - prevX) < 0.16 {
+              score *= 1.12
+            }
+
             if score > bestScore {
               bestScore = score
               bestX = midX
-              bestConfidence = conf
-              bestWasSpeaking = isSpeakingNow
+              bestScoreVal = score
+              bestFramesSeen = framesSeen
+              bestIsSpeaking = isSpeakingNow
               trackingMode = isSpeakingNow ? "speaker" : "face"
             }
           }
-          if bestX != nil && bestWasSpeaking {
+          if bestX != nil && bestIsSpeaking {
             trackingMode = "speaker"
           }
         }
       } catch {
-        // Fallback to Tier 2
+        // Fallback to Priority 3
       }
 
-      // Tier 2: Human upper-body / profile / back-turned person detection
+      // Priority 3: Human upper-body / profile / back-turned person detection
       if bestX == nil {
         do {
           let humanReq = VNDetectHumanRectanglesRequest()
@@ -4606,24 +4683,34 @@ internal final class DvaFaceGimbalTracker: NSObject, @unchecked Sendable {
               guard area >= 0.008 else { continue }
               let conf = Double(human.confidence)
               let midX = Double(box.midX)
+              let nearAnchor = hadLock && abs(midX - prevAnchorX) <= 0.20
+              if nearAnchor {
+                lockedStillPresent = true
+              }
               var score = area * (0.65 + 0.35 * conf)
-              if hadLock && abs(midX - prevX) < 0.22 {
-                score *= 1.2
+              if nearAnchor {
+                score *= 1.30
+                if score > lockedScoreVal {
+                  lockedScoreVal = score
+                }
+              } else if hadLock && abs(midX - prevX) < 0.22 {
+                score *= 1.15
               }
               if score > bestScore {
                 bestScore = score
                 bestX = midX
-                bestConfidence = conf
+                bestScoreVal = score
+                bestFramesSeen = 3
                 trackingMode = "human"
               }
             }
           }
         } catch {
-          // Fallback to Tier 3
+          // Fallback to Priority 4
         }
       }
 
-      // Tier 3: Attention-based visual saliency (main subject in frame)
+      // Priority 4: Wide scene / no clear person -> most salient subject in frame
       if bestX == nil {
         do {
           let saliencyReq = VNGenerateAttentionBasedSaliencyImageRequest()
@@ -4639,7 +4726,8 @@ internal final class DvaFaceGimbalTracker: NSObject, @unchecked Sendable {
               if area > bestArea {
                 bestArea = area
                 bestX = Double(box.midX)
-                bestConfidence = Double(obj.confidence)
+                bestScoreVal = area
+                bestFramesSeen = 2
                 trackingMode = "subject"
               }
             }
@@ -4650,28 +4738,133 @@ internal final class DvaFaceGimbalTracker: NSObject, @unchecked Sendable {
       }
 
       let capturedAspect = frameAspect
+      let finalBestScore = bestScoreVal
+      let finalLockedScore = lockedScoreVal
+      let finalLockedPresent = lockedStillPresent
+      let finalFramesSeen = bestFramesSeen
+      let finalIsSpeaking = bestIsSpeaking
+
       DispatchQueue.main.async { [weak self] in
         guard let self else { return }
         self.isAnalyzing = false
-        guard self.isEnabled, let detectedX = bestX else { return }
-        let clampedX = max(0.05, min(0.95, detectedX))
-        if !self.hasFaceLock {
-          self.smoothedX = clampedX
-          self.hasFaceLock = true
-        } else {
-          self.smoothedX = self.smoothedX * 0.58 + clampedX * 0.42
+        guard self.isEnabled, let detectedX = bestX else {
+          if self.hasFaceLock {
+            self.missingLockFrames += 1
+          }
+          return
         }
+
+        let clampedX = max(0.05, min(0.95, detectedX))
         let now = CACurrentMediaTime()
-        if abs(self.smoothedX - self.lastEmittedX) >= 0.012 || (now - self.lastEmitTime) >= 0.55 || !hadLock {
-          self.lastEmittedX = self.smoothedX
+
+        if !self.hasFaceLock {
+          // Avoid locking immediately onto extreme edge noise if multi-target or saliency edge
+          self.hasFaceLock = true
+          self.lockedAnchorX = clampedX
+          self.lockedMode = trackingMode
+          self.lockSwitchTime = now
+          self.smoothedX = clampedX
+          self.challengerCount = 0
+          self.missingLockFrames = 0
+          self.lastEmittedX = clampedX
           self.lastEmitTime = now
           self.publishTrack(
             x: self.smoothedX,
             count: targetCount,
             mode: trackingMode,
-            aspect: capturedAspect
+            aspect: capturedAspect,
+            transition: "lock"
           )
+          return
         }
+
+        // Never drop an active person lock for saliency after a 1-2 frame blink
+        if trackingMode == "subject" && self.lockedMode != "subject" && !finalLockedPresent {
+          self.missingLockFrames += 1
+          if self.missingLockFrames < 4 {
+            return
+          }
+        }
+
+        let distFromAnchor = abs(clampedX - self.lockedAnchorX)
+        if distFromAnchor <= 0.15 {
+          // Staying on the same character -> reset switch/missing counters and apply head-jitter deadzone
+          self.missingLockFrames = 0
+          self.challengerCount = 0
+          self.lockedAnchorX = self.lockedAnchorX * 0.65 + clampedX * 0.35
+          if trackingMode == "speaker" || self.lockedMode == "subject" {
+            self.lockedMode = trackingMode
+          }
+          let jitter = abs(clampedX - self.smoothedX)
+          if jitter <= 0.035 {
+            self.smoothedX = self.smoothedX * 0.90 + clampedX * 0.10
+          } else {
+            self.smoothedX = self.smoothedX * 0.72 + clampedX * 0.28
+          }
+          if abs(self.smoothedX - self.lastEmittedX) >= 0.024 {
+            self.lastEmittedX = self.smoothedX
+            self.lastEmitTime = now
+            self.publishTrack(
+              x: self.smoothedX,
+              count: targetCount,
+              mode: trackingMode,
+              aspect: capturedAspect,
+              transition: "follow"
+            )
+          }
+          return
+        }
+
+        // Candidate is a different character or scene region
+        if finalLockedPresent {
+          self.missingLockFrames = 0
+        } else {
+          self.missingLockFrames += 1
+        }
+
+        // Edge-extra filter: never whip to a transient person at outer 6% edges while current target is still present
+        if finalLockedPresent && (clampedX < 0.06 || clampedX > 0.94) {
+          self.challengerCount = 0
+          return
+        }
+
+        if abs(clampedX - self.challengerX) <= 0.14 {
+          self.challengerCount += 1
+          self.challengerX = self.challengerX * 0.6 + clampedX * 0.4
+        } else {
+          self.challengerX = clampedX
+          self.challengerCount = 1
+        }
+
+        let dwellElapsed = now - self.lockSwitchTime
+        let isPriorityUpgrade = self.lockedMode == "subject" && (trackingMode == "face" || trackingMode == "speaker") && finalFramesSeen >= 2
+        let isHardCutOrGone = !finalLockedPresent && self.missingLockFrames >= 3 && self.challengerCount >= 2 && finalFramesSeen >= 2
+        let isConfirmedSwitch = finalLockedPresent
+          && dwellElapsed >= 2.35
+          && self.challengerCount >= 3
+          && finalFramesSeen >= 3
+          && ((finalIsSpeaking && self.lockedMode != "speaker") || finalBestScore >= max(finalLockedScore, 0.0001) * 1.48)
+
+        guard isPriorityUpgrade || isHardCutOrGone || isConfirmedSwitch else {
+          return
+        }
+
+        let transitionKind = (isHardCutOrGone || isPriorityUpgrade) ? "cut" : "switch"
+        self.lockedAnchorX = clampedX
+        self.lockedMode = trackingMode
+        self.lockSwitchTime = now
+        self.challengerCount = 0
+        self.missingLockFrames = 0
+        self.smoothedX = clampedX
+        self.lastEmittedX = clampedX
+        self.lastEmitTime = now
+        self.publishTrack(
+          x: self.smoothedX,
+          count: targetCount,
+          mode: trackingMode,
+          aspect: capturedAspect,
+          transition: transitionKind
+        )
       }
     }
   }

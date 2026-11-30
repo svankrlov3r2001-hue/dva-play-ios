@@ -24,7 +24,12 @@ import * as ScreenOrientation from 'expo-screen-orientation';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { showAppAlert } from '../components/AppAlertModal';
 import { BouncyButton } from '../components/BouncyButton';
-import { GlassSurface, WaterDropPopupView } from '../components/GlassSurface';
+import {
+  CenterSeekButton,
+  GlassSurface,
+  JwSubtitleIcon,
+  WaterDropPopupView,
+} from '../components/GlassSurface';
 import { NativeSubtitleOverlay } from '../components/NativeSubtitleOverlay';
 import { OfflineDownloadSheet } from '../components/OfflineDownloadSheet';
 import { PlayerEpisodeListModal } from '../components/PlayerEpisodeListModal';
@@ -232,46 +237,6 @@ function resolveEpisodeMetaFromParams(
     }
   }
   return { episodeNumber: epNum, seasonId: sId };
-}
-
-/**
- * Pure-RN outline subtitle box icon normalized to match neighboring 22px Feather icons.
- */
-function JwSubtitleIcon({ size = 22, color = '#FFF' }: { size?: number; color?: string }) {
-  const boxW = Math.round(size);
-  const boxH = Math.round(size * 0.79);
-  const stroke = Math.max(1.9, size * 0.09);
-  return (
-    <View
-      style={{
-        width: boxW,
-        height: boxH,
-        borderRadius: 4.5,
-        borderWidth: stroke,
-        borderColor: color,
-        paddingHorizontal: 3.5,
-        justifyContent: 'center',
-        gap: 3,
-      }}
-    >
-      <View
-        style={{
-          width: '100%',
-          height: stroke,
-          borderRadius: stroke / 2,
-          backgroundColor: color,
-        }}
-      />
-      <View
-        style={{
-          width: '66%',
-          height: stroke,
-          borderRadius: stroke / 2,
-          backgroundColor: color,
-        }}
-      />
-    </View>
-  );
 }
 
 /**
@@ -550,157 +515,6 @@ function DownloadingIconAnim() {
   );
 }
 
-/**
- * Geometric 10-second seek button keeping "10" dead-center inside the circular arc,
- * with crisp rotational kick, elastic number bounce, and expanding glass halo ring on tap.
- */
-function CenterSeekButton({
-  direction,
-  onPress,
-}: {
-  direction: 'backward' | 'forward';
-  onPress: () => void;
-}) {
-  const isBackward = direction === 'backward';
-  const spinAnim = useRef(new Animated.Value(0)).current;
-  const numScale = useRef(new Animated.Value(1)).current;
-  const numShiftX = useRef(new Animated.Value(0)).current;
-  const haloScale = useRef(new Animated.Value(0.75)).current;
-  const haloOpacity = useRef(new Animated.Value(0)).current;
-
-  const triggerAnim = useCallback(() => {
-    spinAnim.stopAnimation();
-    numScale.stopAnimation();
-    numShiftX.stopAnimation();
-    haloScale.stopAnimation();
-    haloOpacity.stopAnimation();
-
-    spinAnim.setValue(0);
-    numScale.setValue(0.88);
-    numShiftX.setValue(0);
-    haloScale.setValue(0.72);
-    haloOpacity.setValue(0.82);
-
-    Animated.parallel([
-      Animated.sequence([
-        Animated.timing(spinAnim, {
-          toValue: 1,
-          duration: 105,
-          easing: Easing.out(Easing.cubic),
-          useNativeDriver: true,
-        }),
-        Animated.spring(spinAnim, {
-          toValue: 0,
-          stiffness: 230,
-          damping: 12,
-          mass: 0.9,
-          useNativeDriver: true,
-        }),
-      ]),
-      Animated.sequence([
-        Animated.timing(numScale, {
-          toValue: 1.2,
-          duration: 105,
-          easing: Easing.bezier(0.34, 1.56, 0.64, 1),
-          useNativeDriver: true,
-        }),
-        Animated.spring(numScale, {
-          toValue: 1,
-          stiffness: 240,
-          damping: 10,
-          mass: 0.9,
-          useNativeDriver: true,
-        }),
-      ]),
-      Animated.sequence([
-        Animated.timing(numShiftX, {
-          toValue: isBackward ? -3.5 : 3.5,
-          duration: 95,
-          easing: Easing.out(Easing.quad),
-          useNativeDriver: true,
-        }),
-        Animated.spring(numShiftX, {
-          toValue: 0,
-          stiffness: 240,
-          damping: 12,
-          useNativeDriver: true,
-        }),
-      ]),
-      Animated.timing(haloScale, {
-        toValue: 1.42,
-        duration: 360,
-        easing: Easing.out(Easing.cubic),
-        useNativeDriver: true,
-      }),
-      Animated.timing(haloOpacity, {
-        toValue: 0,
-        duration: 360,
-        easing: Easing.out(Easing.quad),
-        useNativeDriver: true,
-      }),
-    ]).start();
-  }, [isBackward, spinAnim, numScale, numShiftX, haloScale, haloOpacity]);
-
-  const spinDeg = spinAnim.interpolate({
-    inputRange: [0, 1],
-    outputRange: ['0deg', isBackward ? '-46deg' : '46deg'],
-  });
-
-  return (
-    <BouncyButton
-      activeOpacity={0.85}
-      pressScale={0.86}
-      style={playerSkStyles.centerSeekTouch}
-      onPress={() => {
-        triggerAnim();
-        onPress();
-      }}
-    >
-      <View style={playerSkStyles.centerSeekInner}>
-        <Animated.View
-          pointerEvents="none"
-          style={[
-            playerSkStyles.centerSeekHalo,
-            { opacity: haloOpacity, transform: [{ scale: haloScale }] },
-          ]}
-        />
-        <Animated.View
-          pointerEvents="none"
-          style={[playerSkStyles.seekArcBox, { transform: [{ rotate: spinDeg }] }]}
-        >
-          <View
-            style={[
-              playerSkStyles.seekArcBox,
-              isBackward && { transform: [{ scaleX: -1 }] },
-            ]}
-          >
-            <View style={playerSkStyles.seekCircleFrame}>
-              <View style={playerSkStyles.seekRightHalfClip}>
-                <View style={playerSkStyles.seekRightCircleBorder} />
-              </View>
-              <View style={playerSkStyles.seekRotatedWrap}>
-                <View style={playerSkStyles.seekLeftHalfClip}>
-                  <View style={playerSkStyles.seekLeftCircleBorder} />
-                </View>
-              </View>
-            </View>
-            <View style={playerSkStyles.seekArrowHead} />
-          </View>
-        </Animated.View>
-        <Animated.View
-          pointerEvents="none"
-          style={[
-            playerSkStyles.seekCenterNumWrap,
-            { transform: [{ scale: numScale }, { translateX: numShiftX }] },
-          ]}
-        >
-          <Text style={playerSkStyles.seekCenterNumTxt}>10</Text>
-        </Animated.View>
-      </View>
-    </BouncyButton>
-  );
-}
-
 const playerSkStyles = StyleSheet.create({
   centerSkeletonBox: {
     width: 78,
@@ -744,112 +558,6 @@ const playerSkStyles = StyleSheet.create({
     height: 2,
     borderRadius: 1,
     backgroundColor: '#30D158',
-  },
-  centerSeekTouch: {
-    width: 60,
-    height: 60,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  centerSeekInner: {
-    width: 48,
-    height: 48,
-    alignItems: 'center',
-    justifyContent: 'center',
-    position: 'relative',
-  },
-  centerSeekHalo: {
-    position: 'absolute',
-    width: 46,
-    height: 46,
-    borderRadius: 23,
-    backgroundColor: 'rgba(255, 255, 255, 0.22)',
-    borderWidth: 1.5,
-    borderColor: 'rgba(255, 255, 255, 0.5)',
-  },
-  seekArcBox: {
-    width: 48,
-    height: 48,
-    position: 'relative',
-  },
-  seekCircleFrame: {
-    position: 'absolute',
-    top: 5,
-    left: 5,
-    width: 38,
-    height: 38,
-  },
-  seekRightHalfClip: {
-    position: 'absolute',
-    top: 0,
-    left: 19,
-    width: 19,
-    height: 38,
-    overflow: 'hidden',
-  },
-  seekRightCircleBorder: {
-    position: 'absolute',
-    top: 0,
-    left: -19,
-    width: 38,
-    height: 38,
-    borderRadius: 19,
-    borderWidth: 2.3,
-    borderColor: '#FFFFFF',
-  },
-  seekRotatedWrap: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    width: 38,
-    height: 38,
-    transform: [{ rotate: '-42deg' }],
-  },
-  seekLeftHalfClip: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    width: 19,
-    height: 38,
-    overflow: 'hidden',
-  },
-  seekLeftCircleBorder: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
-    borderWidth: 2.3,
-    borderColor: '#FFFFFF',
-  },
-  seekArrowHead: {
-    position: 'absolute',
-    top: 1.65,
-    left: 20,
-    width: 0,
-    height: 0,
-    borderTopWidth: 4.5,
-    borderBottomWidth: 4.5,
-    borderLeftWidth: 6.8,
-    borderTopColor: 'transparent',
-    borderBottomColor: 'transparent',
-    borderLeftColor: '#FFFFFF',
-  },
-  seekCenterNumWrap: {
-    position: 'absolute',
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  seekCenterNumTxt: {
-    color: '#FFFFFF',
-    fontSize: 12.5,
-    lineHeight: 15,
-    fontWeight: '800',
-    fontVariant: ['tabular-nums'],
-    textAlign: 'center',
-    includeFontPadding: false,
   },
 });
 
