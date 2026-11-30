@@ -3725,7 +3725,39 @@ function applyExpoVideoModulePatch(sourceText) {
     throw new Error('Could not find startsPictureInPictureAutomatically Prop anchor in VideoModule.swift');
   }
 
+  const isPipSupportedTarget = `    Function("isPictureInPictureSupported") { () -> Bool in
+      return AVPictureInPictureController.isPictureInPictureSupported()
+    }`;
+  if (!normalized.includes(isPipSupportedTarget)) {
+    throw new Error('Could not find isPictureInPictureSupported Function anchor in VideoModule.swift');
+  }
+
   let updated = normalized.replace(
+    isPipSupportedTarget,
+    `${isPipSupportedTarget}
+
+    Function("setDvaFaceTracking") { (player: VideoPlayer?, enabled: Bool, subtitleSpeaking: Bool) in
+      #if !os(tvOS) && canImport(Vision)
+      DispatchQueue.main.async {
+        DvaFaceGimbalTracker.shared.configure(
+          player: player?.ref,
+          enabled: enabled,
+          subtitleSpeaking: subtitleSpeaking
+        )
+      }
+      #endif
+    }
+
+    Function("getDvaFaceTrackState") { () -> [String: Any] in
+      #if !os(tvOS) && canImport(Vision)
+      return DvaFaceGimbalTracker.shared.snapshotState()
+      #else
+      return ["x": 0.5, "mode": "none", "count": 0, "seq": 0, "ts": 0.0]
+      #endif
+    }`
+  );
+
+  updated = updated.replace(
     eventsTarget,
     `      Events(
         "onPictureInPictureStart",
@@ -3860,8 +3892,11 @@ import Vision
   updated = updated.replace(
     'public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {',
     `#if !os(tvOS) && canImport(Vision)
-private final class DvaFaceGimbalTracker: NSObject {
+internal final class DvaFaceGimbalTracker: NSObject {
+  nonisolated(unsafe) static let shared = DvaFaceGimbalTracker()
+
   private let visionQueue = DispatchQueue(label: "com.dangvietanh.dvaplay.facegimbal", qos: .userInitiated)
+  private let stateLock = NSLock()
   private var sampleTimer: Timer?
   private struct DvaLipTrack {
     var midX: Double
@@ -3882,6 +3917,13 @@ private final class DvaFaceGimbalTracker: NSObject {
   private var lastEmitTime: CFTimeInterval = 0
   private var lipTracks: [DvaLipTrack] = []
 
+  // Thread-safe snapshot for direct JSI polling from JS
+  private var snapX: Double = 0.5
+  private var snapMode: String = "none"
+  private var snapCount: Int = 0
+  private var snapSeq: Int = 0
+  private var snapTs: Double = 0
+
   var onFaceTrack: (([String: Any]) -> Void)?
   var isSubtitleActive: Bool = false
 
@@ -3891,6 +3933,48 @@ private final class DvaFaceGimbalTracker: NSObject {
         updateState()
       }
     }
+  }
+
+  func configure(player: AVPlayer?, enabled: Bool, subtitleSpeaking: Bool) {
+    self.isSubtitleActive = subtitleSpeaking
+    if enabled {
+      setAVPlayer(player)
+      self.isEnabled = true
+    } else {
+      if player == nil || observedPlayer === player {
+        self.isEnabled = false
+      }
+    }
+  }
+
+  func snapshotState() -> [String: Any] {
+    stateLock.lock()
+    let dict: [String: Any] = [
+      "x": snapX,
+      "mode": snapMode,
+      "count": snapCount,
+      "seq": snapSeq,
+      "ts": snapTs
+    ]
+    stateLock.unlock()
+    return dict
+  }
+
+  private func publishTrack(x: Double, confidence: Double, count: Int, mode: String) {
+    let ts = Date().timeIntervalSince1970
+    stateLock.lock()
+    snapX = x
+    snapMode = mode
+    snapCount = count
+    snapSeq += 1
+    snapTs = ts
+    stateLock.unlock()
+    self.onFaceTrack?([
+      "x": x,
+      "confidence": confidence,
+      "count": count,
+      "mode": mode
+    ])
   }
 
   private func resetLipTracks() {
@@ -3965,10 +4049,8 @@ private final class DvaFaceGimbalTracker: NSObject {
 
   private func ensureOutputAttached() {
     guard videoOutput == nil, let item = attachedItem else { return }
-    let attrs: [String: Any] = [
-      kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
-    ]
-    let output = AVPlayerItemVideoOutput(pixelBufferAttributes: attrs)
+    // nil attributes uses native hardware VideoToolbox YUV CVPixelBuffer (zero GPU copy, works on H.264/HEVC/HDR)
+    let output = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)
     output.suppressesPlayerRendering = false
     item.add(output)
     videoOutput = output
@@ -4001,22 +4083,26 @@ private final class DvaFaceGimbalTracker: NSObject {
 
   private func tickSample() {
     guard isEnabled, !isAnalyzing else { return }
-    guard let player = observedPlayer, player.rate > 0.01 else { return }
+    guard let player = observedPlayer else { return }
+    if attachedItem !== player.currentItem {
+      attachToItem(player.currentItem)
+    }
+    guard player.rate > 0.01 || !hasFaceLock else { return }
     ensureOutputAttached()
     guard let output = videoOutput else { return }
 
-    var itemTime = output.itemTime(forHostTime: CACurrentMediaTime())
-    if !itemTime.isValid || (!output.hasNewPixelBuffer(forItemTime: itemTime) && !hasFaceLock) {
+    let hostTime = output.itemTime(forHostTime: CACurrentMediaTime())
+    var pixelBuffer: CVPixelBuffer? = nil
+    if hostTime.isValid {
+      pixelBuffer = output.copyPixelBuffer(forItemTime: hostTime, itemTimeOut: nil)
+    }
+    if pixelBuffer == nil {
       let currentT = player.currentTime()
       if currentT.isValid && currentT.isNumeric {
-        itemTime = currentT
+        pixelBuffer = output.copyPixelBuffer(forItemTime: currentT, itemTimeOut: nil)
       }
     }
-    guard itemTime.isValid else { return }
-    if hasFaceLock && !output.hasNewPixelBuffer(forItemTime: itemTime) {
-      return
-    }
-    guard let pixelBuffer = output.copyPixelBuffer(forItemTime: itemTime, itemTimeOut: nil) else { return }
+    guard let pixelBuffer else { return }
 
     isAnalyzing = true
     let prevX = smoothedX
@@ -4205,15 +4291,15 @@ private final class DvaFaceGimbalTracker: NSObject {
           self.smoothedX = self.smoothedX * 0.58 + clampedX * 0.42
         }
         let now = CACurrentMediaTime()
-        if abs(self.smoothedX - self.lastEmittedX) >= 0.012 || (now - self.lastEmitTime) >= 0.55 {
+        if abs(self.smoothedX - self.lastEmittedX) >= 0.012 || (now - self.lastEmitTime) >= 0.55 || !hadLock {
           self.lastEmittedX = self.smoothedX
           self.lastEmitTime = now
-          self.onFaceTrack?([
-            "x": self.smoothedX,
-            "confidence": bestConfidence,
-            "count": targetCount,
-            "mode": trackingMode
-          ])
+          self.publishTrack(
+            x: self.smoothedX,
+            confidence: bestConfidence,
+            count: targetCount,
+            mode: trackingMode
+          )
         }
       }
     }

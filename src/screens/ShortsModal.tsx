@@ -18,6 +18,7 @@ import {
   ViewStyle,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { requireOptionalNativeModule } from 'expo';
 import { BlurView } from 'expo-blur';
 import { LinearGradient } from 'expo-linear-gradient';
 import { StatusBar } from 'expo-status-bar';
@@ -897,7 +898,7 @@ const ShortItemCard = React.memo(function ShortItemCard({
   const relativeElapsedSec = Math.max(0, Math.min(clipSpan, displayedSec - windowStart));
   const showAvatarImage = Boolean(item.posterUrl && !posterFailed);
   const faceTrackActive =
-    isActive && !isLandscape && aiGimbalEnabled && !isManualPanned && !userPaused;
+    isActive && !isLandscape && aiGimbalEnabled && !isManualPanned;
 
   return (
     <View style={[styles.itemPage, { width: itemWidth, height: itemHeight }]}>
@@ -1662,6 +1663,8 @@ interface ShortItemPlayerSurfaceProps {
 }
 
 const NativeVideoView = VideoView as React.ComponentType<any>;
+const ExpoVideoNative: any =
+  Platform.OS === 'ios' ? requireOptionalNativeModule('ExpoVideo') : null;
 
 function ShortItemPlayerSurface({
   item,
@@ -1918,6 +1921,52 @@ function ShortItemPlayerSurface({
     return () => sub.remove();
   }, [player, userPausedRef]);
 
+  // Direct JSI AI Gimbal control + polling (bypassing Fabric custom View EventDispatcher quirks)
+  const lastFaceSeqRef = useRef<number>(0);
+  useEffect(() => {
+    if (!ExpoVideoNative || typeof ExpoVideoNative.setDvaFaceTracking !== 'function') return;
+    if (isActive) {
+      try {
+        ExpoVideoNative.setDvaFaceTracking(
+          player,
+          Boolean(faceTrackingEnabled),
+          Boolean(subtitleSpeaking)
+        );
+      } catch {}
+    }
+    return () => {
+      if (isActive) {
+        try {
+          ExpoVideoNative.setDvaFaceTracking(player, false, false);
+        } catch {}
+      }
+    };
+  }, [player, isActive, faceTrackingEnabled, subtitleSpeaking]);
+
+  useEffect(() => {
+    if (
+      !faceTrackingEnabled ||
+      !ExpoVideoNative ||
+      typeof ExpoVideoNative.getDvaFaceTrackState !== 'function'
+    ) {
+      return;
+    }
+    const timer = setInterval(() => {
+      try {
+        const st = ExpoVideoNative.getDvaFaceTrackState();
+        if (!st || typeof st !== 'object') return;
+        const seq = Number(st.seq || 0);
+        const x = Number(st.x);
+        const mode = typeof st.mode === 'string' ? st.mode : undefined;
+        if (seq > 0 && seq !== lastFaceSeqRef.current && Number.isFinite(x)) {
+          lastFaceSeqRef.current = seq;
+          onFaceTrack(x, mode);
+        }
+      } catch {}
+    }, 180);
+    return () => clearInterval(timer);
+  }, [faceTrackingEnabled, onFaceTrack]);
+
   // Pause on unmount to release audio cleanly
   useEffect(() => {
     return () => {
@@ -1928,18 +1977,6 @@ function ShortItemPlayerSurface({
     };
   }, [player]);
 
-  const handleNativeFaceTrack = useCallback(
-    (ev: any) => {
-      const payload = ev?.nativeEvent ?? ev;
-      const x = Number(payload?.x);
-      const mode = typeof payload?.mode === 'string' ? payload.mode : undefined;
-      if (Number.isFinite(x)) {
-        onFaceTrack(x, mode);
-      }
-    },
-    [onFaceTrack]
-  );
-
   return (
     <NativeVideoView
       player={player}
@@ -1947,9 +1984,6 @@ function ShortItemPlayerSurface({
       contentFit={isLandscape ? 'contain' : 'cover'}
       nativeControls={false}
       allowsPictureInPicture={false}
-      dvaFaceTrackingEnabled={faceTrackingEnabled}
-      dvaSubtitleSpeaking={subtitleSpeaking}
-      onDvaFaceTrack={handleNativeFaceTrack}
     />
   );
 }
