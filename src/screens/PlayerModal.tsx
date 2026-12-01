@@ -4530,37 +4530,6 @@ export function PlayerModal({
     };
   }, []);
 
-  if (!visible || !params) {
-    return null;
-  }
-
-  const skipIntroSec = resolved?.skip_intro_sec || 0;
-  const endCreditsSec = resolved?.end_credits_sec || 0;
-  const effectiveRatio =
-    dragRatio !== null
-      ? dragRatio
-      : duration > 0
-        ? Math.min(1, Math.max(0, currentTime / duration))
-        : 0;
-  const progressPct = effectiveRatio * 100;
-  const bufferPct = duration > 0 ? Math.min(100, Math.max(0, (bufferedPos / duration) * 100)) : 0;
-  const shownClockSec = dragRatio !== null ? dragRatio * duration : currentTime;
-
-  const activeSrvObj = servers.find((s) => s.id === activeServerId);
-  const serverBadgeLabel = activeSrvObj?.label || (isOfflineOnlyMode ? 'Phát từ máy' : 'Đang kết nối');
-  const durationBadge = duration > 0 ? formatDurationShort(duration) : '';
-  const topMetaLine = [durationBadge, qualityBadge, serverBadgeLabel].filter(Boolean).join(' · ');
-
-  const displayTitle =
-    resolved?.title || params.title || 'Đang phát phim';
-  const epDisplay = formatEpisodeDisplayTitle(
-    activeEpTitle || resolved?.episode_title || params.episodeTitle || ''
-  );
-  const fullHeaderTitle = epDisplay ? `${displayTitle} · ${epDisplay}` : displayTitle;
-
-  const isContrastActive =
-    settings.contrastLevel === 'Cao' || settings.contrastLevel === 'Rất cao';
-
   const activeVideoColorProfile =
     settings.videoColorProfiles?.[settings.contrastLevel] ??
     DEFAULT_VIDEO_COLOR_PROFILES[settings.contrastLevel || 'Mặc định'];
@@ -4648,6 +4617,37 @@ export function PlayerModal({
     const iv = setInterval(readTelemetry, 450);
     return () => clearInterval(iv);
   }, [visible, generalSettingsOpen, playerA, playerB]);
+
+  if (!visible || !params) {
+    return null;
+  }
+
+  const skipIntroSec = resolved?.skip_intro_sec || 0;
+  const endCreditsSec = resolved?.end_credits_sec || 0;
+  const effectiveRatio =
+    dragRatio !== null
+      ? dragRatio
+      : duration > 0
+        ? Math.min(1, Math.max(0, currentTime / duration))
+        : 0;
+  const progressPct = effectiveRatio * 100;
+  const bufferPct = duration > 0 ? Math.min(100, Math.max(0, (bufferedPos / duration) * 100)) : 0;
+  const shownClockSec = dragRatio !== null ? dragRatio * duration : currentTime;
+
+  const activeSrvObj = servers.find((s) => s.id === activeServerId);
+  const serverBadgeLabel = activeSrvObj?.label || (isOfflineOnlyMode ? 'Phát từ máy' : 'Đang kết nối');
+  const durationBadge = duration > 0 ? formatDurationShort(duration) : '';
+  const topMetaLine = [durationBadge, qualityBadge, serverBadgeLabel].filter(Boolean).join(' · ');
+
+  const displayTitle =
+    resolved?.title || params.title || 'Đang phát phim';
+  const epDisplay = formatEpisodeDisplayTitle(
+    activeEpTitle || resolved?.episode_title || params.episodeTitle || ''
+  );
+  const fullHeaderTitle = epDisplay ? `${displayTitle} · ${epDisplay}` : displayTitle;
+
+  const isContrastActive =
+    settings.contrastLevel === 'Cao' || settings.contrastLevel === 'Rất cao';
 
   const isDownloadedNow = Boolean(
     matchedOfflineItem?.status === 'completed' || downloadingOfflineItem?.status === 'completed'
