@@ -107,7 +107,7 @@ export async function resolvePlayableTrailer(
   if (!candidateFallback && cleanDot) {
     const isSeries = typeof isTvSeries === 'boolean' ? isTvSeries : Number(isTvSeries) === 1;
     const fallbackCode = isSeries ? `${cleanDot}.Tập.01` : cleanDot;
-    candidateFallback = `https://dangvietanh.io.vn/?code=${encodeURIComponent(fallbackCode)}`;
+    candidateFallback = `https://balancing.dangvietanh.com/index_remote?code=${encodeURIComponent(fallbackCode)}`;
   }
 
   if (!candidateFallback) return null;

@@ -615,6 +615,7 @@ export function PreviewSheetModal({
     (async () => {
       const resolvedTrailer = await resolvePlayableTrailer({
         titleDot: info.title_dot,
+        isTvSeries: info.is_tvseries,
         hlsUrl: info.url_trailer_hls,
         streamUrl: info.url_trailer_stream,
         fallbackUrl: info.url_trailer_fallback,
