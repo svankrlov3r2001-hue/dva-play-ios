@@ -107,8 +107,11 @@ import {
   BackupServerId,
   buildInitialServerStates,
   buildOfflineServerUrl,
+  checkAllBackupFileStatuses,
+  CheckFileResult,
   checkGgdriverApi,
   checkServerFileStatus,
+  isServerEligibleForWatchTime,
   isServerPlayable,
   measureAllServerPings,
   PREVIEW_10P_HARD_LIMIT_SEC,
@@ -116,7 +119,9 @@ import {
   PREVIEW_30P_SAFE_LIMIT_SEC,
   probeVideoQualityLabel,
   selectOptimalServer,
+  ServerCheckFileMap,
   ServerRuntimeState,
+  triggerMissingBackupPrepares,
   triggerServerPrepare,
   wrapUrlForIosNativePlayer,
 } from '../services/playerServerService';
@@ -1587,6 +1592,33 @@ function PlayerModalSession({
     }
   }, [visible, isOfflineOnlyMode, matchedOfflineItem, playServerOnActiveLayer]);
 
+  const refreshQualityBadge = useCallback(
+    (
+      sfk: string,
+      serverId: BackupServerId,
+      mySeq: number,
+      fallbackQuality?: string,
+      requireActiveServer = false
+    ) => {
+      if (!sfk || serverId === '99') return;
+      probeVideoQualityLabel(
+        sfk,
+        serverId,
+        fallbackQuality ?? resolvedRef.current?.movie?.video_quality
+      )
+        .then((badge) => {
+          if (
+            loadSeqRef.current === mySeq &&
+            (!requireActiveServer || activeServerIdRef.current === serverId)
+          ) {
+            setQualityBadge(badge);
+          }
+        })
+        .catch(() => {});
+    },
+    []
+  );
+
   // Start or restart polling for Phiên 11 / Phiên 36 readiness
   const startCheckFilePolling = useCallback(
     (pollOpts: {
@@ -1597,24 +1629,70 @@ function PlayerModalSession({
       vnUrl: string;
       enUrl: string;
       movieTitle: string;
+      initialCheckMap?: ServerCheckFileMap;
     }) => {
-      const { mySeq, sfk, targetStartSec, hasGgdDirect, vnUrl, enUrl, movieTitle } = pollOpts;
+      const { mySeq, sfk, targetStartSec, hasGgdDirect, vnUrl, enUrl, movieTitle, initialCheckMap } = pollOpts;
       if (!sfk) return;
       if (checkFilePollRef.current) {
         clearInterval(checkFilePollRef.current);
         checkFilePollRef.current = null;
       }
 
+      let res11: CheckFileResult | undefined = initialCheckMap?.['11'];
+      let res36: CheckFileResult | undefined = initialCheckMap?.['36'];
+      let errStreak11 = 0;
+      let errStreak36 = 0;
+
+      const isErrResult = (r: CheckFileResult) =>
+        !r.ok || r.status === 'error' || r.status === 'error_disk_quota';
+
+      const needsPollFor = (
+        cur: CheckFileResult | undefined,
+        errStreak: number,
+        id: '11' | '36'
+      ): boolean => {
+        if (cur?.status === 'success') return false;
+        if (
+          errStreak >= 6 &&
+          activeServerIdRef.current !== id &&
+          manualLockedServerRef.current !== id
+        ) {
+          return false;
+        }
+        return true;
+      };
+
+      const refreshQualityAsync = (serverId: BackupServerId) =>
+        refreshQualityBadge(sfk, serverId, mySeq, undefined, true);
+
       checkFilePollRef.current = setInterval(async () => {
         if (loadSeqRef.current !== mySeq) return;
-        const pollRes = await checkServerFileStatus(sfk);
+        const poll11Now = needsPollFor(res11, errStreak11, '11');
+        const poll36Now = needsPollFor(res36, errStreak36, '36');
+        const [next11, next36] = await Promise.all([
+          poll11Now ? checkServerFileStatus(sfk, '11') : Promise.resolve(res11!),
+          poll36Now ? checkServerFileStatus(sfk, '36') : Promise.resolve(res36!),
+        ]);
         if (loadSeqRef.current !== mySeq) return;
 
-        const updated = applyCheckFileToServers(serversRef.current, sfk, pollRes, durationRef.current);
+        if (poll11Now) {
+          res11 = next11;
+          errStreak11 = isErrResult(next11) ? errStreak11 + 1 : 0;
+        }
+        if (poll36Now) {
+          res36 = next36;
+          errStreak36 = isErrResult(next36) ? errStreak36 + 1 : 0;
+        }
+
+        const pollMap: ServerCheckFileMap = {
+          ...(res11 ? { '11': res11 } : {}),
+          ...(res36 ? { '36': res36 } : {}),
+        };
+        const updated = applyCheckFileToServers(serversRef.current, sfk, pollMap, durationRef.current);
         serversRef.current = updated;
         setServers(updated);
 
-        if (pollRes.status === 'success') {
+        if (!needsPollFor(res11, errStreak11, '11') && !needsPollFor(res36, errStreak36, '36')) {
           if (checkFilePollRef.current) {
             clearInterval(checkFilePollRef.current);
             checkFilePollRef.current = null;
@@ -1629,6 +1707,35 @@ function PlayerModalSession({
         const effectiveWatchPos = initialSeekPendingRef.current.done
           ? currentTimeRef.current
           : Math.max(targetStartSec, currentTimeRef.current);
+
+        // If user manually tapped Phiên 11/36 while it was preparing, switch as soon as eligible
+        if ((lockedId === '11' || lockedId === '36') && curId !== lockedId) {
+          const lockedSrv = updated.find((s) => s.id === lockedId);
+          if (lockedSrv && isServerEligibleForWatchTime(lockedSrv, effectiveWatchPos)) {
+            lastAutoServerSwitchAtRef.current = Date.now();
+            await playServerOnActiveLayer(lockedSrv, {
+              seekToSec: currentTimeRef.current,
+              serverFileKey: sfk,
+              vnUrl,
+              enUrl,
+              title: movieTitle,
+            });
+            refreshQualityAsync(lockedSrv.id);
+            showToast(
+              `Đã chuyển sang ${lockedSrv.label}`,
+              lockedSrv.previewTag
+                ? `Xem trước ${lockedSrv.previewTag === '30p' ? '30 phút' : '10 phút'}`
+                : 'Máy chủ đã sẵn sàng phát toàn thời lượng',
+              lockedSrv.previewTag ? 'info' : 'success',
+              {
+                family: 'ionicons',
+                name: 'server-outline',
+                color: lockedSrv.previewTag ? '#38BDF8' : '#34D399',
+              }
+            );
+            return;
+          }
+        }
 
         if (!curId || !curSrv || !isServerPlayable(curSrv)) {
           const firstPlayable = selectOptimalServer(updated, {
@@ -1645,18 +1752,20 @@ function PlayerModalSession({
               enUrl,
               title: movieTitle,
             });
+            refreshQualityAsync(firstPlayable.id);
           }
           return;
         }
 
+        const curPollRes = curId === '36' ? res36 : res11;
         const effectiveTotalSec = Math.max(
-          pollRes.total_seconds || 0,
+          curPollRes?.total_seconds || 0,
           durationRef.current || 0,
           curSrv.totalSeconds || 0
         );
         if (curId === '11' || curId === '36') {
           if (
-            pollRes.status === 'success' &&
+            curPollRes?.status === 'success' &&
             curSrv.status === 'ready' &&
             curSrv.streamUrl &&
             (loadedTag !== '' || (loadedRawUrl !== '' && curSrv.streamUrl !== loadedRawUrl))
@@ -1680,6 +1789,7 @@ function PlayerModalSession({
               enUrl,
               title: movieTitle,
             });
+            refreshQualityAsync(preferredTier1.id);
             showToast(
               `Đã nâng cấp ${preferredTier1.label} lên bản đầy đủ`,
               'Phát toàn thời lượng không giới hạn',
@@ -1691,9 +1801,9 @@ function PlayerModalSession({
               }
             );
           } else if (
-            pollRes.preview_30p &&
+            curPollRes?.preview_30p &&
             effectiveTotalSec >= 3600 &&
-            pollRes.format !== 'mp4' &&
+            curPollRes.format !== 'mp4' &&
             loadedTag === '10p' &&
             curSrv.previewTag === '30p' &&
             curSrv.streamUrl &&
@@ -1738,6 +1848,7 @@ function PlayerModalSession({
                 enUrl,
                 title: movieTitle,
               });
+              refreshQualityAsync(fallbackTier2.id);
               showToast(
                 `Đã chuyển sang ${fallbackTier2.label}`,
                 'Đoạn xem trước sắp hết, tạm chuyển trong khi chờ máy chủ hoàn tất',
@@ -1760,6 +1871,7 @@ function PlayerModalSession({
             watchPosSec: effectiveWatchPos,
           });
           if (better && (better.id === '99' || better.id === '11' || better.id === '36')) {
+            const betterPollRes = better.id === '36' ? res36 : res11;
             lastAutoServerSwitchAtRef.current = Date.now();
             await playServerOnActiveLayer(better, {
               seekToSec: currentTimeRef.current,
@@ -1768,13 +1880,14 @@ function PlayerModalSession({
               enUrl,
               title: movieTitle,
             });
+            refreshQualityAsync(better.id);
             if (better.id === '99') {
               showToast('Đã chuyển sang Phát từ máy', 'Tệp ngoại tuyến đã sẵn sàng', 'success', {
                 family: 'ionicons',
                 name: 'phone-portrait-outline',
                 color: '#34D399',
               });
-            } else if (pollRes.status === 'success') {
+            } else if (betterPollRes?.status === 'success') {
               showToast(
                 `Đã chuyển sang ${better.label}`,
                 `Máy chủ tốc độ cao đã hoàn tất (${better.pingMs || 0} ms)`,
@@ -2088,7 +2201,7 @@ function PlayerModalSession({
           }
           const [pings, cfRes, ggdRes] = await Promise.all([
             measureAllServerPings(true),
-            sfkBg ? checkServerFileStatus(sfkBg) : Promise.resolve(null),
+            sfkBg ? checkAllBackupFileStatuses(sfkBg) : Promise.resolve(null),
             sfkBg
               ? checkGgdriverApi(sfkBg, onlineRes?.server_movie_title || localOffline.server_movie_title)
               : Promise.resolve({ ggdriver_1: false, ggdriver_2: false, ggdriver_3: false }),
@@ -2118,7 +2231,12 @@ function PlayerModalSession({
             erroredIds: erroredServersRef.current,
           });
           if (cfRes && sfkBg) {
-            updatedList = applyCheckFileToServers(updatedList, sfkBg, cfRes, durationRef.current);
+            updatedList = applyCheckFileToServers(
+              updatedList,
+              sfkBg,
+              { '11': cfRes.check11, '36': cfRes.check36 },
+              durationRef.current
+            );
           }
           setServers(updatedList);
         })();
@@ -2165,7 +2283,7 @@ function PlayerModalSession({
             offlineItem: localOffline,
           }),
           measureAllServerPings(Boolean(localOffline)),
-          sfk ? checkServerFileStatus(sfk) : Promise.resolve(null),
+          sfk ? checkAllBackupFileStatuses(sfk) : Promise.resolve(null),
           sfk &&
           !resData.ggdriver_1 &&
           !resData.ggdriver_2 &&
@@ -2233,13 +2351,12 @@ function PlayerModalSession({
         }
 
         if (checkFileRes) {
-          initialServers = applyCheckFileToServers(initialServers, sfk, checkFileRes, durationRef.current);
-          if (
-            sfk &&
-            (checkFileRes.status === 'error_file' || checkFileRes.status === 'error_file_log')
-          ) {
-            void triggerServerPrepare(sfk);
-          }
+          const checkMap: ServerCheckFileMap = {
+            '11': checkFileRes.check11,
+            '36': checkFileRes.check36,
+          };
+          initialServers = applyCheckFileToServers(initialServers, sfk, checkMap, durationRef.current);
+          triggerMissingBackupPrepares(sfk, checkMap);
         }
         serversRef.current = initialServers;
         setServers(initialServers);
@@ -2261,20 +2378,19 @@ function PlayerModalSession({
             enUrl: effectiveEnUrl,
             title: resData.title || params.title,
           });
-          if (sfk) {
-            probeVideoQualityLabel(sfk, chosen.id, resData.movie?.video_quality)
-              .then((badge) => {
-                if (loadSeqRef.current === mySeq) setQualityBadge(badge);
-              })
-              .catch(() => {});
-          }
+          refreshQualityBadge(sfk, chosen.id, mySeq, resData.movie?.video_quality);
         } else {
           setFirstFrameReady(true);
           setIsBuffering(false);
         }
 
         // Poll Phiên 11 / Phiên 36 progress while preparing so user sees live % & auto-upgrades to 100%
-        if (sfk && (!checkFileRes || checkFileRes.status !== 'success')) {
+        if (
+          sfk &&
+          (!checkFileRes ||
+            checkFileRes.check11.status !== 'success' ||
+            checkFileRes.check36.status !== 'success')
+        ) {
           startCheckFilePolling({
             mySeq,
             sfk,
@@ -2283,6 +2399,9 @@ function PlayerModalSession({
             vnUrl: effectiveVnUrl,
             enUrl: effectiveEnUrl,
             movieTitle: resData.title || params.title,
+            initialCheckMap: checkFileRes
+              ? { '11': checkFileRes.check11, '36': checkFileRes.check36 }
+              : undefined,
           });
         }
       } catch {
@@ -2349,7 +2468,7 @@ function PlayerModalSession({
           isOfflineOnlyMode
             ? Promise.resolve({ ping99: 1, ping11: null, ping36: null, ping40: null, ping3: null })
             : measureAllServerPings(true),
-          !isOfflineOnlyMode && nextSfk ? checkServerFileStatus(nextSfk) : Promise.resolve(null),
+          !isOfflineOnlyMode && nextSfk ? checkAllBackupFileStatuses(nextSfk) : Promise.resolve(null),
           !isOfflineOnlyMode &&
           nextSfk &&
           !nextResolved?.ggdriver_1 &&
@@ -2362,13 +2481,11 @@ function PlayerModalSession({
                 ggdriver_3: Boolean(nextResolved?.ggdriver_3),
               }),
         ]);
-        if (
-          !isOfflineOnlyMode &&
-          nextSfk &&
-          cfRes &&
-          (cfRes.status === 'error_file' || cfRes.status === 'error_file_log')
-        ) {
-          void triggerServerPrepare(nextSfk);
+        const offlineNextCheckMap: ServerCheckFileMap | null = cfRes
+          ? { '11': cfRes.check11, '36': cfRes.check36 }
+          : null;
+        if (!isOfflineOnlyMode && nextSfk && offlineNextCheckMap) {
+          triggerMissingBackupPrepares(nextSfk, offlineNextCheckMap);
         }
         let nextServers = buildInitialServerStates({
           serverFileKey: nextSfk,
@@ -2389,11 +2506,11 @@ function PlayerModalSession({
                   progressLabel: 'Chế độ ngoại tuyến',
                 }
           );
-        } else if (cfRes && nextSfk) {
+        } else if (offlineNextCheckMap && nextSfk) {
           nextServers = applyCheckFileToServers(
             nextServers,
             nextSfk,
-            cfRes,
+            offlineNextCheckMap,
             nextResolved?.skip_intro_sec || localNextOff.skip_intro_sec || 0
           );
         }
@@ -2463,7 +2580,7 @@ function PlayerModalSession({
           resolvedSubtitles: nextResolved.subtitles,
         }),
         measureAllServerPings(false),
-        nextSfk ? checkServerFileStatus(nextSfk) : Promise.resolve(null),
+        nextSfk ? checkAllBackupFileStatuses(nextSfk) : Promise.resolve(null),
         nextSfk && !nextResolved.ggdriver_1 && !nextResolved.ggdriver_2 && !nextResolved.ggdriver_3
           ? checkGgdriverApi(nextSfk, nextResolved.server_movie_title)
           : Promise.resolve({
@@ -2473,8 +2590,11 @@ function PlayerModalSession({
             }),
       ]);
 
-      if (nextSfk && cfRes && (cfRes.status === 'error_file' || cfRes.status === 'error_file_log')) {
-        void triggerServerPrepare(nextSfk);
+      const onlineNextCheckMap: ServerCheckFileMap | null = cfRes
+        ? { '11': cfRes.check11, '36': cfRes.check36 }
+        : null;
+      if (nextSfk && onlineNextCheckMap) {
+        triggerMissingBackupPrepares(nextSfk, onlineNextCheckMap);
       }
 
       let nextServers = buildInitialServerStates({
@@ -2484,7 +2604,14 @@ function PlayerModalSession({
         ggd: ggdRes,
         pings,
       });
-      if (cfRes) nextServers = applyCheckFileToServers(nextServers, nextSfk, cfRes, nextResolved.skip_intro_sec || 0);
+      if (onlineNextCheckMap) {
+        nextServers = applyCheckFileToServers(
+          nextServers,
+          nextSfk,
+          onlineNextCheckMap,
+          nextResolved.skip_intro_sec || 0
+        );
+      }
 
       const best = selectOptimalServer(nextServers, {
         preferOffline: settingsRef.current.preferOfflineWhenOnline,
@@ -3117,7 +3244,7 @@ function PlayerModalSession({
     const online = await probeConnectivity(2000).catch(() => false);
     const [p, checkRes, ggdRes] = await Promise.all([
       measureAllServerPings(Boolean(matchedOfflineItem)),
-      online && sfk ? checkServerFileStatus(sfk) : Promise.resolve(null),
+      online && sfk ? checkAllBackupFileStatuses(sfk) : Promise.resolve(null),
       online && sfk
         ? checkGgdriverApi(sfk, resolvedRef.current?.server_movie_title)
         : Promise.resolve(null),
@@ -3172,7 +3299,12 @@ function PlayerModalSession({
       return s;
     });
     if (checkRes) {
-      next = applyCheckFileToServers(next, sfk, checkRes, durationRef.current);
+      next = applyCheckFileToServers(
+        next,
+        sfk,
+        { '11': checkRes.check11, '36': checkRes.check36 },
+        durationRef.current
+      );
     } else if (!online) {
       next = next.map((s) =>
         s.id !== '99' && s.status === 'checking'
@@ -6089,7 +6221,7 @@ function PlayerModalSession({
                       : s
                   )
                 );
-                void triggerServerPrepare(sfk);
+                void triggerServerPrepare(sfk, id);
                 startCheckFilePolling({
                   mySeq: loadSeqRef.current,
                   sfk,
@@ -6126,6 +6258,7 @@ function PlayerModalSession({
                   enUrl: enSubUrl,
                   title: displayTitle,
                 });
+                refreshQualityBadge(sfk, id, loadSeqRef.current, undefined, true);
                 showToast(`Đã chọn ${target.label}`, undefined, 'info', {
                   family: 'ionicons',
                   name: 'server-outline',

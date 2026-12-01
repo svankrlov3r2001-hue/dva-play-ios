@@ -63,17 +63,33 @@ export interface GgdriverCheckResult {
   ggdriver_3: boolean;
 }
 
-const CHECK_FILE_PRIMARY = 'https://dangvietanh.io.vn/check_file';
-const CHECK_FILE_FALLBACK = 'https://handle.dangvietanh.com/check_file';
-const TRIGGER_GDRIVE_PRIMARY = 'https://download.s1dangvietanh.io.vn/download_file_gdrive';
-const TRIGGER_GDRIVE_FALLBACK = 'https://dangvietanh.io.vn/download_file_gdrive';
+const CHECK_FILE_11_PRIMARY = 'https://dangvietanh.io.vn/check_file';
+const CHECK_FILE_11_FALLBACK = 'https://handle.dangvietanh.com/check_file';
+const CHECK_FILE_36_PRIMARY = 'https://balancing.dangvietanh.com/check_file';
+const CHECK_FILE_36_FALLBACK = 'https://balancing.dangvietanh.com/check_file';
+const TRIGGER_GDRIVE_11_PRIMARY = 'https://download.s1dangvietanh.io.vn/download_file_gdrive';
+const TRIGGER_GDRIVE_11_FALLBACK = 'https://dangvietanh.io.vn/download_file_gdrive';
+const TRIGGER_GDRIVE_36_PRIMARY = 'https://balancing.dangvietanh.com/download_file_gdrive_remote';
+const TRIGGER_GDRIVE_36_FALLBACK = 'https://balancing.dangvietanh.com/download_file_gdrive_remote';
 const CHECK_GGDRIVER_API = 'https://api.dangvietanh.com/api/check_ggdriver';
 const PING_11_URL = 'https://dangvietanh.io.vn/delay_ms.jpg';
-const PING_36_URL = 'https://handle.dangvietanh.com/delay_ms.jpg';
+const PING_36_URL = 'https://balancing.dangvietanh.com/delay_ms.jpg';
 const QUALITY_KTCL_DEFAULT = 'https://ktcl.s1dangvietanh.io.vn/kiem_tra_chat_luong_video';
-const QUALITY_KTCL_36 = 'https://handle.dangvietanh.com/kiem_tra_chat_luong_video';
+const QUALITY_KTCL_36 = 'https://balancing.dangvietanh.com/kiem_tra_chat_luong_video';
+const STREAM_BASE_11 = 'https://dangvietanh.io.vn';
+const STREAM_BASE_36 = 'https://balancing.dangvietanh.com';
 const KOREA_WORKERS_BASE = 'https://dangvietanh.svankrlov3r2001.workers.dev/0:/movie';
 const KOREA_WORKERS_BASE_2 = 'https://dangvietanh2.svankrlov3r2001.workers.dev/0:/movie';
+
+const SERVER_CHECK_ENDPOINTS: Record<'11' | '36', readonly [string, string]> = {
+  '11': [CHECK_FILE_11_PRIMARY, CHECK_FILE_11_FALLBACK],
+  '36': [CHECK_FILE_36_PRIMARY, CHECK_FILE_36_FALLBACK],
+};
+
+const SERVER_PREPARE_ENDPOINTS: Record<'11' | '36', readonly [string, string]> = {
+  '11': [TRIGGER_GDRIVE_11_PRIMARY, TRIGGER_GDRIVE_11_FALLBACK],
+  '36': [TRIGGER_GDRIVE_36_PRIMARY, TRIGGER_GDRIVE_36_FALLBACK],
+};
 
 export const PREVIEW_10P_SAFE_LIMIT_SEC = 480; // 10 phút trừ hao 2 phút còn 8 phút
 export const PREVIEW_30P_SAFE_LIMIT_SEC = 1680; // 30 phút trừ hao 2 phút còn 28 phút
@@ -152,7 +168,15 @@ export async function checkGgdriverApi(
   }
 }
 
-export async function checkServerFileStatus(serverFileKey: string): Promise<CheckFileResult> {
+export type ServerCheckFileMap = Partial<Record<'11' | '36', CheckFileResult>>;
+
+/**
+ * Checks media availability, transcode progress, and format for Phiên 11 or Phiên 36.
+ */
+export async function checkServerFileStatus(
+  serverFileKey: string,
+  serverId: '11' | '36' = '11'
+): Promise<CheckFileResult> {
   const cleanKey = String(serverFileKey || '').trim();
   const fallback: CheckFileResult = {
     ok: false,
@@ -186,12 +210,13 @@ export async function checkServerFileStatus(serverFileKey: string): Promise<Chec
     return res.json();
   };
 
+  const [primaryUrl, fallbackUrl] = SERVER_CHECK_ENDPOINTS[serverId];
   let data: any = null;
   try {
-    data = await tryUrl(CHECK_FILE_PRIMARY);
+    data = await tryUrl(primaryUrl);
   } catch {
     try {
-      data = await tryUrl(CHECK_FILE_FALLBACK);
+      data = await tryUrl(fallbackUrl);
     } catch {
       return fallback;
     }
@@ -219,7 +244,26 @@ export async function checkServerFileStatus(serverFileKey: string): Promise<Chec
   };
 }
 
-export async function triggerServerPrepare(serverFileKey: string): Promise<boolean> {
+/**
+ * Checks Phiên 11 and Phiên 36 status independently in parallel.
+ */
+export async function checkAllBackupFileStatuses(
+  serverFileKey: string
+): Promise<{ check11: CheckFileResult; check36: CheckFileResult }> {
+  const [check11, check36] = await Promise.all([
+    checkServerFileStatus(serverFileKey, '11'),
+    checkServerFileStatus(serverFileKey, '36'),
+  ]);
+  return { check11, check36 };
+}
+
+/**
+ * Triggers server-side preparation for Phiên 11 or Phiên 36.
+ */
+export async function triggerServerPrepare(
+  serverFileKey: string,
+  serverId: '11' | '36' = '11'
+): Promise<boolean> {
   const cleanKey = String(serverFileKey || '').trim();
   if (!cleanKey) return false;
   const sendReq = async (url: string) => {
@@ -234,14 +278,31 @@ export async function triggerServerPrepare(serverFileKey: string): Promise<boole
     );
     return res.ok;
   };
+  const [primaryUrl, fallbackUrl] = SERVER_PREPARE_ENDPOINTS[serverId];
   try {
-    if (await sendReq(TRIGGER_GDRIVE_PRIMARY)) return true;
+    if (await sendReq(primaryUrl)) return true;
   } catch {}
   try {
-    return await sendReq(TRIGGER_GDRIVE_FALLBACK);
+    return await sendReq(fallbackUrl);
   } catch {
     return false;
   }
+}
+
+/**
+ * Triggers prepare requests for Phiên 11 / Phiên 36 whenever check_file indicates missing files.
+ */
+export function triggerMissingBackupPrepares(
+  serverFileKey: string,
+  checkMap: ServerCheckFileMap
+): void {
+  if (!serverFileKey) return;
+  (['11', '36'] as const).forEach((id) => {
+    const res = checkMap[id];
+    if (res && (res.status === 'error_file' || res.status === 'error_file_log')) {
+      void triggerServerPrepare(serverFileKey, id);
+    }
+  });
 }
 
 async function probeImageLatencyMs(url: string, timeoutMs = 3200): Promise<number | null> {
@@ -307,15 +368,9 @@ export function buildServer11Or36MediaUrl(
   }
 
   const fileName = `${cleanKey}${suffix}.${ext}`;
-  if (serverId === '11') {
-    return {
-      url: `https://dangvietanh.io.vn/uploads/${encodeURIComponent(cleanKey)}/${encodeURIComponent(fileName)}`,
-      format: checkRes.format,
-      previewTag,
-    };
-  }
+  const baseHost = serverId === '36' ? STREAM_BASE_36 : STREAM_BASE_11;
   return {
-    url: `https://handle.dangvietanh.com/stream_h?code=${encodeURIComponent(cleanKey)}/${encodeURIComponent(fileName)}`,
+    url: `${baseHost}/uploads/${encodeURIComponent(cleanKey)}/${encodeURIComponent(fileName)}`,
     format: checkRes.format,
     previewTag,
   };
@@ -560,11 +615,13 @@ export function buildInitialServerStates(opts: {
 export function applyCheckFileToServers(
   prev: ServerRuntimeState[],
   serverFileKey: string,
-  checkRes: CheckFileResult,
+  checkInput: CheckFileResult | ServerCheckFileMap,
   knownDurationSec = 0
 ): ServerRuntimeState[] {
   return prev.map((srv) => {
     if (srv.id !== '11' && srv.id !== '36') return srv;
+    const checkRes = 'ok' in checkInput ? checkInput : checkInput[srv.id];
+    if (!checkRes) return srv;
     if (!serverFileKey) {
       return { ...srv, status: 'unsupported', supported: false, progressLabel: 'Chưa hỗ trợ' };
     }
