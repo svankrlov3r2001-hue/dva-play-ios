@@ -45,7 +45,7 @@ export interface AppSigningInfo {
 
 let cachedPort = 0;
 let cachedRootDir = '';
-let startingPromise: Promise<number> | null = null;
+let serverOpPromise: Promise<number> | null = null;
 
 function getNativeMediaBridge(): DvaNativeMediaServerBridge | null {
   try {
@@ -347,7 +347,7 @@ export function getCachedOfflineMediaServerPort(): number {
 async function pingLocalMediaServer(port: number): Promise<boolean> {
   if (!port || port <= 0) return false;
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 500);
+  const timer = setTimeout(() => ctrl.abort(), 1200);
   try {
     const res = await fetch(`http://127.0.0.1:${port}/hls-pip/ping`, {
       method: 'GET',
@@ -361,30 +361,62 @@ async function pingLocalMediaServer(port: number): Promise<boolean> {
   }
 }
 
-export async function restartOfflineMediaServer(rootDirUri: string): Promise<number> {
+function enqueueServerOp(task: () => Promise<number>): Promise<number> {
+  const prev = serverOpPromise ?? Promise.resolve(0);
+  const next = prev.catch(() => 0).then(task);
+  serverOpPromise = next.finally(() => {
+    if (serverOpPromise === next) {
+      serverOpPromise = null;
+    }
+  });
+  return next;
+}
+
+export async function restartOfflineMediaServer(
+  rootDirUri: string,
+  forceHardRebind = false
+): Promise<number> {
   if (!rootDirUri) return 0;
   const bridge = getNativeMediaBridge();
   if (!bridge) return 0;
-  cachedPort = 0;
-  cachedRootDir = rootDirUri;
-  try {
-    let port = 0;
-    if (typeof bridge.dvaRestartOfflineMediaServer === 'function') {
-      port = await bridge.dvaRestartOfflineMediaServer(rootDirUri);
-    } else {
-      try {
-        await bridge.dvaStopOfflineMediaServer();
-      } catch {}
-      port = await bridge.dvaStartOfflineMediaServer(rootDirUri);
+  return enqueueServerOp(async () => {
+    cachedRootDir = rootDirUri;
+    try {
+      // Check native self-healed port first so concurrent callers never kill a live server
+      if (!forceHardRebind) {
+        let candidatePort = cachedPort;
+        try {
+          const nativePort = await bridge.dvaGetOfflineMediaServerPort();
+          if (typeof nativePort === 'number' && nativePort > 0 && nativePort <= 65535) {
+            candidatePort = Math.trunc(nativePort);
+          }
+        } catch {}
+        if (candidatePort > 0 && (await pingLocalMediaServer(candidatePort))) {
+          cachedPort = candidatePort;
+          return cachedPort;
+        }
+      }
+
+      let port = 0;
+      if (typeof bridge.dvaRestartOfflineMediaServer === 'function') {
+        port = await bridge.dvaRestartOfflineMediaServer(rootDirUri);
+      } else {
+        try {
+          await bridge.dvaStopOfflineMediaServer();
+        } catch {}
+        port = await bridge.dvaStartOfflineMediaServer(rootDirUri);
+      }
+      if (typeof port === 'number' && port > 0 && port <= 65535) {
+        cachedPort = Math.trunc(port);
+        return cachedPort;
+      }
+      cachedPort = 0;
+      return 0;
+    } catch {
+      cachedPort = 0;
+      return 0;
     }
-    if (typeof port === 'number' && port > 0 && port <= 65535) {
-      cachedPort = Math.trunc(port);
-      return cachedPort;
-    }
-    return 0;
-  } catch {
-    return 0;
-  }
+  });
 }
 
 export async function ensureOfflineMediaServer(rootDirUri: string): Promise<number> {
@@ -393,20 +425,25 @@ export async function ensureOfflineMediaServer(rootDirUri: string): Promise<numb
   if (!bridge) {
     return 0;
   }
-  if (startingPromise && cachedRootDir === rootDirUri) {
-    return startingPromise;
-  }
-  const previousRoot = cachedRootDir;
-  cachedRootDir = rootDirUri;
-  startingPromise = (async () => {
+  return enqueueServerOp(async () => {
+    const previousRoot = cachedRootDir;
+    cachedRootDir = rootDirUri;
     try {
-      if (cachedPort > 0 && previousRoot === rootDirUri) {
-        const alive = await pingLocalMediaServer(cachedPort);
+      let candidatePort = previousRoot === rootDirUri ? cachedPort : 0;
+      if (candidatePort <= 0 || previousRoot === rootDirUri) {
+        try {
+          const nativePort = await bridge.dvaGetOfflineMediaServerPort();
+          if (typeof nativePort === 'number' && nativePort > 0 && nativePort <= 65535) {
+            candidatePort = Math.trunc(nativePort);
+          }
+        } catch {}
+      }
+      if (candidatePort > 0 && (!previousRoot || previousRoot === rootDirUri)) {
+        const alive = await pingLocalMediaServer(candidatePort);
         if (alive) {
+          cachedPort = candidatePort;
           return cachedPort;
         }
-        // Loopback socket was reclaimed while app was backgrounded; force clean native restart
-        cachedPort = 0;
         if (typeof bridge.dvaRestartOfflineMediaServer === 'function') {
           const restartedPort = await bridge.dvaRestartOfflineMediaServer(rootDirUri);
           if (typeof restartedPort === 'number' && restartedPort > 0 && restartedPort <= 65535) {
@@ -420,14 +457,12 @@ export async function ensureOfflineMediaServer(rootDirUri: string): Promise<numb
         cachedPort = Math.trunc(port);
         return cachedPort;
       }
+      cachedPort = 0;
       return 0;
     } catch {
-      return 0;
-    } finally {
-      startingPromise = null;
+      return cachedPort > 0 ? cachedPort : 0;
     }
-  })();
-  return startingPromise;
+  });
 }
 
 export async function refreshOfflineMediaServerPort(): Promise<number> {

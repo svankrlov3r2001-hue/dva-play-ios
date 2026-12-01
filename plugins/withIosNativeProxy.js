@@ -353,32 +353,8 @@ private func dvaHandleRelayClient(
   _ = Darwin.close(upstreamFd)
 }
 
-/**
- * In-app loopback HTTP CONNECT relay on 127.0.0.1:<localPort>.
- * Automatically injects "Proxy-Authorization: Basic ..." upfront on the first CONNECT/HTTP
- * packet sent to the upstream proxy and converts any upstream 407 into 502 so iOS
- * URLSession and WKWebView NEVER pop up a system proxy password alert dialog.
- */
-private final class DvaLocalProxyRelay: @unchecked Sendable {
-  let upstreamSpec: DvaProxySpec
-  private(set) var localPort: UInt16 = 0
-  private var listenFd: Int32 = -1
-  private let lock = NSLock()
-  private var stopped = false
-  private var _sawAuthFailure = false
-
-  var sawAuthFailure: Bool {
-    lock.lock()
-    defer { lock.unlock() }
-    return _sawAuthFailure
-  }
-
-  var localProxySpec: DvaProxySpec {
-    return DvaProxySpec(host: "127.0.0.1", port: localPort, username: "", password: "")
-  }
-
-  init?(upstreamSpec: DvaProxySpec) {
-    self.upstreamSpec = upstreamSpec
+private func dvaBindLoopbackListenSocket(preferredPort: UInt16) -> (fd: Int32, port: UInt16)? {
+  let attemptBind = { (reqPort: UInt16) -> (fd: Int32, port: UInt16)? in
     let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
     if fd < 0 {
       return nil
@@ -386,11 +362,12 @@ private final class DvaLocalProxyRelay: @unchecked Sendable {
     dvaConfigureSocketNoSigPipe(fd)
     var reuse: Int32 = 1
     _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+    _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &reuse, socklen_t(MemoryLayout<Int32>.size))
 
     var addr = sockaddr_in()
     addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
     addr.sin_family = sa_family_t(AF_INET)
-    addr.sin_port = 0
+    addr.sin_port = reqPort.bigEndian
     addr.sin_addr.s_addr = inet_addr("127.0.0.1")
 
     let bindRes = withUnsafePointer(to: &addr) {
@@ -414,34 +391,181 @@ private final class DvaLocalProxyRelay: @unchecked Sendable {
       _ = Darwin.close(fd)
       return nil
     }
-    self.localPort = UInt16(bigEndian: boundAddr.sin_port)
-    if self.localPort == 0 {
+    let actualPort = UInt16(bigEndian: boundAddr.sin_port)
+    if actualPort == 0 {
       _ = Darwin.close(fd)
       return nil
     }
-    self.listenFd = fd
+    return (fd, actualPort)
+  }
+
+  if preferredPort > 0, let exact = attemptBind(preferredPort) {
+    return exact
+  }
+  return attemptBind(0)
+}
+
+/**
+ * In-app loopback HTTP CONNECT relay on 127.0.0.1:<localPort>.
+ * Automatically injects "Proxy-Authorization: Basic ..." upfront on the first CONNECT/HTTP
+ * packet sent to the upstream proxy and converts any upstream 407 into 502 so iOS
+ * URLSession and WKWebView NEVER pop up a system proxy password alert dialog.
+ */
+private final class DvaLocalProxyRelay: @unchecked Sendable {
+  private static let acceptQueue = DispatchQueue(
+    label: "com.dangvietanh.dvaplay.proxyrelay.accept",
+    qos: .userInitiated,
+    attributes: .concurrent
+  )
+  private static let clientQueue = DispatchQueue(
+    label: "com.dangvietanh.dvaplay.proxyrelay.client",
+    qos: .userInitiated,
+    attributes: .concurrent
+  )
+
+  let upstreamSpec: DvaProxySpec
+  private var _localPort: UInt16 = 0
+  private var listenFd: Int32 = -1
+  private let lock = NSLock()
+  private var stopped = false
+  private var acceptRunning = false
+  private var _sawAuthFailure = false
+  private var fgObserverTokens: [NSObjectProtocol] = []
+
+  var localPort: UInt16 {
+    lock.lock()
+    defer { lock.unlock() }
+    return _localPort
+  }
+
+  var sawAuthFailure: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return _sawAuthFailure
+  }
+
+  var localProxySpec: DvaProxySpec {
+    return DvaProxySpec(host: "127.0.0.1", port: localPort, username: "", password: "")
+  }
+
+  init?(upstreamSpec: DvaProxySpec) {
+    self.upstreamSpec = upstreamSpec
+    guard ensureListening() else {
+      return nil
+    }
+#if os(iOS) && canImport(UIKit)
+    let nc = NotificationCenter.default
+    let t1 = nc.addObserver(
+      forName: UIApplication.willEnterForegroundNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      _ = self?.ensureListening()
+    }
+    let t2 = nc.addObserver(
+      forName: UIApplication.didBecomeActiveNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      _ = self?.ensureListening()
+    }
+    self.fgObserverTokens = [t1, t2]
+#endif
+  }
+
+  @discardableResult
+  func ensureListening() -> Bool {
+    lock.lock()
+    if stopped {
+      lock.unlock()
+      return false
+    }
+    if acceptRunning && listenFd >= 0 && _localPort > 0 {
+      var soErr: Int32 = 0
+      var soLen = socklen_t(MemoryLayout<Int32>.size)
+      if Darwin.getsockopt(listenFd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) == 0 && soErr == 0 {
+        lock.unlock()
+        return true
+      }
+    }
+    let staleFd = listenFd
+    listenFd = -1
+    acceptRunning = false
+    let prevPort = _localPort
+    lock.unlock()
+
+    if staleFd >= 0 {
+      _ = Darwin.shutdown(staleFd, SHUT_RDWR)
+      _ = Darwin.close(staleFd)
+    }
+
+    guard let bound = dvaBindLoopbackListenSocket(preferredPort: prevPort) else {
+      return false
+    }
+
+    lock.lock()
+    if stopped {
+      lock.unlock()
+      _ = Darwin.close(bound.fd)
+      return false
+    }
+    listenFd = bound.fd
+    let portChanged = prevPort > 0 && bound.port != prevPort
+    _localPort = bound.port
+    acceptRunning = true
+    lock.unlock()
+
+    if portChanged {
+      let updatedSpec = DvaProxySpec(host: "127.0.0.1", port: bound.port, username: "", password: "")
+      if let curShared = dvaGetSharedProxySpec(), curShared.host == "127.0.0.1" && curShared.port == prevPort {
+        dvaSetSharedProxySpec(updatedSpec)
+      }
+    }
 
     let specCopy = upstreamSpec
-    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+    let activeFd = bound.fd
+    Self.acceptQueue.async { [weak self] in
       while true {
-        let cFd = Darwin.accept(fd, nil, nil)
+        let cFd = Darwin.accept(activeFd, nil, nil)
         if cFd < 0 {
           if errno == EINTR { continue }
           break
         }
-        guard let strongSelf = self else {
+        guard let strongSelf = self, !strongSelf.isStopped else {
           _ = Darwin.close(cFd)
           break
         }
-        if strongSelf.isStopped {
-          _ = Darwin.close(cFd)
-          break
-        }
-        DispatchQueue.global(qos: .userInitiated).async {
+        Self.clientQueue.async {
           dvaHandleRelayClient(clientFd: cFd, upstreamSpec: specCopy) {
             strongSelf.markAuthFailure()
           }
         }
+      }
+      self?.handleAcceptExited(exitedFd: activeFd)
+    }
+    return true
+  }
+
+  private func handleAcceptExited(exitedFd: Int32) {
+    lock.lock()
+    if listenFd == exitedFd {
+      listenFd = -1
+      acceptRunning = false
+      _ = Darwin.shutdown(exitedFd, SHUT_RDWR)
+      _ = Darwin.close(exitedFd)
+    }
+    let shouldHeal = !stopped
+    lock.unlock()
+
+    if shouldHeal {
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+        guard let self, !self.isStopped else { return }
+#if os(iOS) && canImport(UIKit)
+        if UIApplication.shared.applicationState == .background {
+          return
+        }
+#endif
+        _ = self.ensureListening()
       }
     }
   }
@@ -465,9 +589,15 @@ private final class DvaLocalProxyRelay: @unchecked Sendable {
       return
     }
     stopped = true
+    acceptRunning = false
     let fd = listenFd
     listenFd = -1
+    let tokens = fgObserverTokens
+    fgObserverTokens = []
     lock.unlock()
+    for t in tokens {
+      NotificationCenter.default.removeObserver(t)
+    }
     if fd >= 0 {
       _ = Darwin.shutdown(fd, SHUT_RDWR)
       _ = Darwin.close(fd)
@@ -1770,29 +1900,99 @@ private func dvaPatchMp4Hev1ToHvc1Bytes(_ bytes: inout [UInt8]) {
   }
 }
 
+private let dvaMp4DisconnectQueue = DispatchQueue(
+  label: "com.dangvietanh.dvaplay.mp4proxy.disconnect",
+  qos: .utility
+)
+
 private final class DvaMp4ProxyStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-  let clientFd: Int32
-  let isHead: Bool
-  let sem = DispatchSemaphore(value: 0)
+  private let isHead: Bool
   private let lock = NSLock()
+  private var clientFd: Int32
   private var headersSent = false
   private var aborted = false
-  private var signaled = false
+  private var closed = false
   private var carry: [UInt8] = []
+  private var activeSession: URLSession?
+  private weak var activeTask: URLSessionDataTask?
+  private var disconnectSource: DispatchSourceRead?
 
   init(clientFd: Int32, isHead: Bool) {
     self.clientFd = clientFd
     self.isHead = isHead
+    super.init()
   }
 
-  private func finishOnce() {
-    lock.lock()
-    let shouldSig = !signaled
-    signaled = true
-    lock.unlock()
-    if shouldSig {
-      sem.signal()
+  func start(session: URLSession, task: URLSessionDataTask) {
+    let closeFd = self.clientFd
+    let src = DispatchSource.makeReadSource(fileDescriptor: closeFd, queue: dvaMp4DisconnectQueue)
+    src.setEventHandler { [weak self] in
+      guard let self else { return }
+      var peekByte: UInt8 = 0
+      let flags = Int32(MSG_PEEK) | Int32(MSG_DONTWAIT)
+      let n = Darwin.recv(closeFd, &peekByte, 1, flags)
+      if n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        self.abortFromClientDisconnect()
+      }
     }
+    src.setCancelHandler {
+      _ = Darwin.shutdown(closeFd, SHUT_RDWR)
+      _ = Darwin.close(closeFd)
+    }
+
+    lock.lock()
+    self.activeSession = session
+    self.activeTask = task
+    self.disconnectSource = src
+    lock.unlock()
+
+    src.resume()
+    task.resume()
+  }
+
+  private func abortFromClientDisconnect() {
+    var taskToCancel: URLSessionDataTask? = nil
+    var fdToShutdown: Int32 = -1
+    lock.lock()
+    if !aborted && !closed {
+      aborted = true
+      taskToCancel = activeTask
+      fdToShutdown = clientFd
+    }
+    lock.unlock()
+    if fdToShutdown >= 0 {
+      _ = Darwin.shutdown(fdToShutdown, SHUT_RDWR)
+    }
+    taskToCancel?.cancel()
+  }
+
+  private func cleanupResources() {
+    var srcToCancel: DispatchSourceRead? = nil
+    var directFdToClose: Int32 = -1
+    var sessToClose: URLSession? = nil
+    lock.lock()
+    if !closed {
+      closed = true
+      srcToCancel = disconnectSource
+      disconnectSource = nil
+      if srcToCancel == nil {
+        directFdToClose = clientFd
+      }
+      clientFd = -1
+      sessToClose = activeSession
+      activeSession = nil
+      activeTask = nil
+      carry.removeAll(keepingCapacity: false)
+    }
+    lock.unlock()
+
+    if let src = srcToCancel {
+      src.cancel()
+    } else if directFdToClose >= 0 {
+      _ = Darwin.shutdown(directFdToClose, SHUT_RDWR)
+      _ = Darwin.close(directFdToClose)
+    }
+    sessToClose?.invalidateAndCancel()
   }
 
   func urlSession(
@@ -1803,7 +2003,6 @@ private final class DvaMp4ProxyStreamDelegate: NSObject, URLSessionDataDelegate,
   ) {
     guard let httpResp = response as? HTTPURLResponse else {
       completionHandler(.cancel)
-      finishOnce()
       return
     }
     let code = httpResp.statusCode
@@ -1843,8 +2042,17 @@ private final class DvaMp4ProxyStreamDelegate: NSObject, URLSessionDataDelegate,
       lines.append("Content-Type: video/mp4")
     }
 
+    lock.lock()
+    let fd = clientFd
+    let alreadyAborted = aborted || closed || fd < 0
+    lock.unlock()
+    if alreadyAborted {
+      completionHandler(.cancel)
+      return
+    }
+
     let hdrBytes = Array((lines.joined(separator: "\\r\\n") + "\\r\\n\\r\\n").utf8)
-    let ok = dvaWriteAll(clientFd, hdrBytes)
+    let ok = dvaWriteAll(fd, hdrBytes)
     lock.lock()
     headersSent = true
     if !ok {
@@ -1854,7 +2062,6 @@ private final class DvaMp4ProxyStreamDelegate: NSObject, URLSessionDataDelegate,
 
     if !ok || isHead || code >= 400 {
       completionHandler(.cancel)
-      finishOnce()
       return
     }
     completionHandler(.allow)
@@ -1863,13 +2070,14 @@ private final class DvaMp4ProxyStreamDelegate: NSObject, URLSessionDataDelegate,
   func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
     if data.isEmpty { return }
     var toWrite: [UInt8]? = nil
+    var fd: Int32 = -1
     lock.lock()
-    if aborted {
+    if aborted || closed || clientFd < 0 {
       lock.unlock()
       dataTask.cancel()
-      finishOnce()
       return
     }
+    fd = clientFd
     carry.append(contentsOf: data)
     dvaPatchMp4Hev1ToHvc1Bytes(&carry)
     let keepTail = 512
@@ -1880,13 +2088,12 @@ private final class DvaMp4ProxyStreamDelegate: NSObject, URLSessionDataDelegate,
     }
     lock.unlock()
 
-    if let slice = toWrite, !slice.isEmpty {
-      if !dvaWriteAll(clientFd, slice) {
+    if let slice = toWrite, !slice.isEmpty, fd >= 0 {
+      if !dvaWriteAll(fd, slice) {
         lock.lock()
         aborted = true
         lock.unlock()
         dataTask.cancel()
-        finishOnce()
       }
     }
   }
@@ -1894,30 +2101,36 @@ private final class DvaMp4ProxyStreamDelegate: NSObject, URLSessionDataDelegate,
   func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
     var rem: [UInt8] = []
     var needErrResp = false
+    var fd: Int32 = -1
     lock.lock()
-    if !headersSent && !aborted {
-      needErrResp = true
-    } else if !aborted && !carry.isEmpty {
-      dvaPatchMp4Hev1ToHvc1Bytes(&carry)
-      rem = carry
-      carry.removeAll(keepingCapacity: false)
+    fd = clientFd
+    if !closed && fd >= 0 {
+      if !headersSent && !aborted {
+        needErrResp = true
+      } else if !aborted && !carry.isEmpty {
+        dvaPatchMp4Hev1ToHvc1Bytes(&carry)
+        rem = carry
+        carry.removeAll(keepingCapacity: false)
+      }
     }
     lock.unlock()
 
-    if needErrResp {
-      dvaSendHttpText(clientFd: clientFd, statusLine: "502 Bad Gateway", body: "Upstream MP4 unavailable")
-    } else if !rem.isEmpty {
-      _ = dvaWriteAll(clientFd, rem)
+    if fd >= 0 {
+      if needErrResp {
+        dvaSendHttpText(clientFd: fd, statusLine: "502 Bad Gateway", body: "Upstream MP4 unavailable")
+      } else if !rem.isEmpty {
+        _ = dvaWriteAll(fd, rem)
+      }
     }
-    finishOnce()
+    cleanupResources()
   }
 }
 
-private func dvaHandleOnlineMp4Proxy(clientFd: Int32, rawTarget: String, method: String, headerLines: [String]) {
+private func dvaHandleOnlineMp4Proxy(clientFd: Int32, rawTarget: String, method: String, headerLines: [String]) -> Bool {
   let query = dvaParseQueryParams(rawTarget)
   guard let srcStr = query["src"], let srcURL = dvaMakeSafeURL(srcStr) else {
     dvaSendHttpText(clientFd: clientFd, statusLine: "400 Bad Request", body: "Missing src")
-    return
+    return false
   }
 
   var rangeHeaderValue: String? = nil
@@ -1934,7 +2147,7 @@ private func dvaHandleOnlineMp4Proxy(clientFd: Int32, rawTarget: String, method:
   let config = URLSessionConfiguration.ephemeral
   config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
   config.urlCache = nil
-  config.timeoutIntervalForRequest = 30
+  config.timeoutIntervalForRequest = 20
   config.timeoutIntervalForResource = 3600
 #if canImport(Network)
   if #available(iOS 17.0, macOS 14.0, tvOS 17.0, *) {
@@ -1946,7 +2159,7 @@ private func dvaHandleOnlineMp4Proxy(clientFd: Int32, rawTarget: String, method:
 
   var req = URLRequest(url: srcURL)
   req.httpMethod = method
-  req.timeoutInterval = 30
+  req.timeoutInterval = 20
   req.setValue("https://dangvietanh.com/", forHTTPHeaderField: "Referer")
   req.setValue("https://dangvietanh.com", forHTTPHeaderField: "Origin")
   req.setValue("*/*", forHTTPHeaderField: "Accept")
@@ -1955,13 +2168,16 @@ private func dvaHandleOnlineMp4Proxy(clientFd: Int32, rawTarget: String, method:
     req.setValue(rangeHeaderValue, forHTTPHeaderField: "Range")
   }
 
-  dvaSetSocketTimeouts(clientFd, seconds: 120)
+  dvaSetSocketTimeouts(clientFd, seconds: 15)
+  let delegateQueue = OperationQueue()
+  delegateQueue.name = "com.dangvietanh.dvaplay.mp4proxy.stream"
+  delegateQueue.maxConcurrentOperationCount = 1
+  delegateQueue.qualityOfService = .userInitiated
   let delegate = DvaMp4ProxyStreamDelegate(clientFd: clientFd, isHead: method == "HEAD")
-  let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+  let session = URLSession(configuration: config, delegate: delegate, delegateQueue: delegateQueue)
   let task = session.dataTask(with: req)
-  task.resume()
-  _ = delegate.sem.wait(timeout: .now() + 3600)
-  session.invalidateAndCancel()
+  delegate.start(session: session, task: task)
+  return true
 }
 
 private func dvaParseByteRange(_ rangeHeader: String, fileSize: Int64) -> (start: Int64, end: Int64)? {
@@ -1995,9 +2211,12 @@ private func dvaParseByteRange(_ rangeHeader: String, fileSize: Int64) -> (start
 private func dvaHandleMediaClient(clientFd: Int32, rootDirURL: URL, localPort: UInt16) {
   dvaConfigureSocketNoSigPipe(clientFd)
   dvaSetSocketTimeouts(clientFd, seconds: 15)
+  var clientOwnershipTransferred = false
   defer {
-    _ = Darwin.shutdown(clientFd, SHUT_RDWR)
-    _ = Darwin.close(clientFd)
+    if !clientOwnershipTransferred {
+      _ = Darwin.shutdown(clientFd, SHUT_RDWR)
+      _ = Darwin.close(clientFd)
+    }
   }
 
   var reqBuf = [UInt8]()
@@ -2059,8 +2278,20 @@ private func dvaHandleMediaClient(clientFd: Int32, rootDirURL: URL, localPort: U
   }
 
   let pathOnly = rawTarget.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? rawTarget
+  if pathOnly == "/ping" || pathOnly == "/hls-pip/ping" {
+    dvaSendHttpText(
+      clientFd: clientFd,
+      statusLine: "200 OK",
+      body: "ok",
+      contentType: "text/plain; charset=utf-8",
+      headOnly: method == "HEAD"
+    )
+    return
+  }
   if pathOnly == "/mp4-proxy" {
-    dvaHandleOnlineMp4Proxy(clientFd: clientFd, rawTarget: rawTarget, method: method, headerLines: headerLines)
+    if dvaHandleOnlineMp4Proxy(clientFd: clientFd, rawTarget: rawTarget, method: method, headerLines: headerLines) {
+      clientOwnershipTransferred = true
+    }
     return
   }
   if pathOnly.hasPrefix("/hls-pip/") {
@@ -2384,96 +2615,157 @@ private func dvaHandleMediaClient(clientFd: Int32, rootDirURL: URL, localPort: U
  * serving downloaded HLS (.m3u8/.ts), MP4, VTT subtitles, and posters directly from disk.
  */
 private final class DvaLocalMediaServer: @unchecked Sendable {
+  private static let acceptQueue = DispatchQueue(
+    label: "com.dangvietanh.dvaplay.mediaserver.accept",
+    qos: .userInitiated,
+    attributes: .concurrent
+  )
+  private static let clientQueue = DispatchQueue(
+    label: "com.dangvietanh.dvaplay.mediaserver.client",
+    qos: .userInitiated,
+    attributes: .concurrent
+  )
+
   let rootDirURL: URL
   var rootDirPath: String { rootDirURL.path }
-  private(set) var localPort: UInt16 = 0
+  private var _localPort: UInt16 = 0
   private var listenFd: Int32 = -1
   private let lock = NSLock()
   private var stopped = false
-  private var acceptRunning = true
+  private var acceptRunning = false
+  private var fgObserverTokens: [NSObjectProtocol] = []
+
+  var localPort: UInt16 {
+    lock.lock()
+    defer { lock.unlock() }
+    return _localPort
+  }
 
   var isHealthy: Bool {
     lock.lock()
     defer { lock.unlock() }
-    return !stopped && acceptRunning && listenFd >= 0 && localPort > 0
+    if stopped || !acceptRunning || listenFd < 0 || _localPort == 0 {
+      return false
+    }
+    var soErr: Int32 = 0
+    var soLen = socklen_t(MemoryLayout<Int32>.size)
+    return Darwin.getsockopt(listenFd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) == 0 && soErr == 0
   }
 
-  private func markAcceptStopped() {
-    lock.lock()
-    acceptRunning = false
-    lock.unlock()
-  }
-
-  init?(rootPath: String) {
+  init?(rootPath: String, preferredPort: UInt16 = 0) {
     let cleanRoot = rootPath.hasSuffix("/") && rootPath.count > 1 ? String(rootPath.dropLast()) : rootPath
     let rootURL = URL(fileURLWithPath: cleanRoot).standardizedFileURL
     self.rootDirURL = rootURL
+    self._localPort = preferredPort
 
-    let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
-    if fd < 0 {
+    guard ensureListening(forceRebind: false) else {
       return nil
     }
-    dvaConfigureSocketNoSigPipe(fd)
-    var reuse: Int32 = 1
-    _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
 
-    var addr = sockaddr_in()
-    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-    addr.sin_family = sa_family_t(AF_INET)
-    addr.sin_port = 0
-    addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+#if os(iOS) && canImport(UIKit)
+    let nc = NotificationCenter.default
+    let t1 = nc.addObserver(
+      forName: UIApplication.willEnterForegroundNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      _ = self?.ensureListening(forceRebind: false)
+    }
+    let t2 = nc.addObserver(
+      forName: UIApplication.didBecomeActiveNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      _ = self?.ensureListening(forceRebind: false)
+    }
+    self.fgObserverTokens = [t1, t2]
+#endif
+  }
 
-    let bindRes = withUnsafePointer(to: &addr) {
-      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-        Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+  @discardableResult
+  func ensureListening(forceRebind: Bool = false) -> Bool {
+    lock.lock()
+    if stopped {
+      lock.unlock()
+      return false
+    }
+    if !forceRebind && acceptRunning && listenFd >= 0 && _localPort > 0 {
+      var soErr: Int32 = 0
+      var soLen = socklen_t(MemoryLayout<Int32>.size)
+      if Darwin.getsockopt(listenFd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) == 0 && soErr == 0 {
+        lock.unlock()
+        return true
       }
     }
-    if bindRes != 0 || Darwin.listen(fd, 128) != 0 {
-      _ = Darwin.close(fd)
-      return nil
+    let staleFd = listenFd
+    listenFd = -1
+    acceptRunning = false
+    let prefPort = _localPort
+    lock.unlock()
+
+    if staleFd >= 0 {
+      _ = Darwin.shutdown(staleFd, SHUT_RDWR)
+      _ = Darwin.close(staleFd)
     }
 
-    var boundAddr = sockaddr_in()
-    var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-    let nameRes = withUnsafeMutablePointer(to: &boundAddr) {
-      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-        Darwin.getsockname(fd, $0, &boundLen)
-      }
+    guard let bound = dvaBindLoopbackListenSocket(preferredPort: prefPort) else {
+      return false
     }
-    if nameRes != 0 {
-      _ = Darwin.close(fd)
-      return nil
-    }
-    self.localPort = UInt16(bigEndian: boundAddr.sin_port)
-    if self.localPort == 0 {
-      _ = Darwin.close(fd)
-      return nil
-    }
-    self.listenFd = fd
 
-    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-      defer {
-        self?.markAcceptStopped()
-      }
+    lock.lock()
+    if stopped {
+      lock.unlock()
+      _ = Darwin.close(bound.fd)
+      return false
+    }
+    listenFd = bound.fd
+    _localPort = bound.port
+    acceptRunning = true
+    lock.unlock()
+
+    let activeFd = bound.fd
+    Self.acceptQueue.async { [weak self] in
       while true {
-        let cFd = Darwin.accept(fd, nil, nil)
+        let cFd = Darwin.accept(activeFd, nil, nil)
         if cFd < 0 {
           if errno == EINTR { continue }
           break
         }
-        guard let strongSelf = self else {
-          _ = Darwin.close(cFd)
-          break
-        }
-        if strongSelf.isStopped {
+        guard let strongSelf = self, !strongSelf.isStopped else {
           _ = Darwin.close(cFd)
           break
         }
         let targetRoot = strongSelf.rootDirURL
         let boundPort = strongSelf.localPort
-        DispatchQueue.global(qos: .userInitiated).async {
+        Self.clientQueue.async {
           dvaHandleMediaClient(clientFd: cFd, rootDirURL: targetRoot, localPort: boundPort)
         }
+      }
+      self?.handleAcceptExited(exitedFd: activeFd)
+    }
+    return true
+  }
+
+  private func handleAcceptExited(exitedFd: Int32) {
+    lock.lock()
+    if listenFd == exitedFd {
+      listenFd = -1
+      acceptRunning = false
+      _ = Darwin.shutdown(exitedFd, SHUT_RDWR)
+      _ = Darwin.close(exitedFd)
+    }
+    let shouldHeal = !stopped
+    lock.unlock()
+
+    if shouldHeal {
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) { [weak self] in
+        guard let self, !self.isStopped else { return }
+#if os(iOS) && canImport(UIKit)
+        if UIApplication.shared.applicationState == .background {
+          return
+        }
+#endif
+        _ = self.ensureListening(forceRebind: false)
       }
     }
   }
@@ -2491,9 +2783,15 @@ private final class DvaLocalMediaServer: @unchecked Sendable {
       return
     }
     stopped = true
+    acceptRunning = false
     let fd = listenFd
     listenFd = -1
+    let tokens = fgObserverTokens
+    fgObserverTokens = []
     lock.unlock()
+    for t in tokens {
+      NotificationCenter.default.removeObserver(t)
+    }
     if fd >= 0 {
       _ = Darwin.shutdown(fd, SHUT_RDWR)
       _ = Darwin.close(fd)
@@ -3651,12 +3949,15 @@ public final class ExpoFetchModule: Module {
         return 0
       }
       let stdPath = URL(fileURLWithPath: cleanPath).standardizedFileURL.path
-      if let existing = self.dvaMediaServer, existing.rootDirPath == stdPath, existing.isHealthy {
-        return Int(existing.localPort)
+      if let existing = self.dvaMediaServer, existing.rootDirPath == stdPath {
+        if existing.ensureListening(forceRebind: false) {
+          return Int(existing.localPort)
+        }
       }
+      let prevPort = self.dvaMediaServer?.localPort ?? 0
       self.dvaMediaServer?.stop()
       self.dvaMediaServer = nil
-      guard let server = DvaLocalMediaServer(rootPath: stdPath) else {
+      guard let server = DvaLocalMediaServer(rootPath: stdPath, preferredPort: prevPort) else {
         return 0
       }
       self.dvaMediaServer = server
@@ -3675,9 +3976,15 @@ public final class ExpoFetchModule: Module {
         return 0
       }
       let stdPath = URL(fileURLWithPath: cleanPath).standardizedFileURL.path
+      if let existing = self.dvaMediaServer, existing.rootDirPath == stdPath {
+        if existing.ensureListening(forceRebind: true) {
+          return Int(existing.localPort)
+        }
+      }
+      let prevPort = self.dvaMediaServer?.localPort ?? 0
       self.dvaMediaServer?.stop()
       self.dvaMediaServer = nil
-      guard let server = DvaLocalMediaServer(rootPath: stdPath) else {
+      guard let server = DvaLocalMediaServer(rootPath: stdPath, preferredPort: prevPort) else {
         return 0
       }
       self.dvaMediaServer = server
@@ -3685,10 +3992,14 @@ public final class ExpoFetchModule: Module {
     }.runOnQueue(fetchRequestQueue)
 
     AsyncFunction("dvaGetOfflineMediaServerPort") { () -> Int in
-      guard let existing = self.dvaMediaServer, existing.isHealthy else {
+      self.dvaActiveRelay?.ensureListening()
+      guard let existing = self.dvaMediaServer else {
         return 0
       }
-      return Int(existing.localPort)
+      if existing.ensureListening(forceRebind: false) {
+        return Int(existing.localPort)
+      }
+      return 0
     }.runOnQueue(fetchRequestQueue)
 
     AsyncFunction("dvaStopOfflineMediaServer") { () -> Bool in
@@ -4088,6 +4399,10 @@ function applyExpoVideoModulePatch(sourceText) {
         #else
         return ["active": false, "engineMode": "bypass", "route": "speaker", "aiScene": "balanced", "gainBoostDb": 0.0]
         #endif
+      }
+
+      Function("isDvaPlayerFailed") { (player: VideoPlayer) -> Bool in
+        return player.ref.status == .failed || player.ref.error != nil
       }`
   );
 
@@ -4255,6 +4570,56 @@ internal final class DvaFaceGimbalTracker: NSObject, @unchecked Sendable {
   private var snapTransition: String = "follow"
 
   var isSubtitleActive: Bool = false
+  private var isAppActive: Bool = true
+
+  override init() {
+    super.init()
+    let nc = NotificationCenter.default
+    nc.addObserver(
+      self,
+      selector: #selector(handleAppWillSuspend),
+      name: UIApplication.willResignActiveNotification,
+      object: nil
+    )
+    nc.addObserver(
+      self,
+      selector: #selector(handleAppWillSuspend),
+      name: UIApplication.didEnterBackgroundNotification,
+      object: nil
+    )
+    nc.addObserver(
+      self,
+      selector: #selector(handleAppDidBecomeActive),
+      name: UIApplication.didBecomeActiveNotification,
+      object: nil
+    )
+  }
+
+  @objc private func handleAppWillSuspend() {
+    if Thread.isMainThread {
+      isAppActive = false
+      updateState()
+    } else {
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        self.isAppActive = false
+        self.updateState()
+      }
+    }
+  }
+
+  @objc private func handleAppDidBecomeActive() {
+    if Thread.isMainThread {
+      isAppActive = true
+      updateState()
+    } else {
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        self.isAppActive = true
+        self.updateState()
+      }
+    }
+  }
 
   var isEnabled: Bool = false {
     didSet {
@@ -4408,16 +4773,12 @@ internal final class DvaFaceGimbalTracker: NSObject, @unchecked Sendable {
   }
 
   private func ensureOutputAttached() -> AVPlayerItemVideoOutput? {
-    guard let item = attachedItem else { return nil }
-    if let pre = (item as? VideoPlayerItem)?.dvaPreattachedVideoOutput {
-      return pre
-    }
+    guard isAppActive, let item = attachedItem else { return nil }
     if let existing = videoOutput {
       return existing
     }
     let attrs: [String: Any] = [
-      kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-      kCVPixelBufferMetalCompatibilityKey as String: true
+      kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
     ]
     let output = AVPlayerItemVideoOutput(pixelBufferAttributes: attrs)
     output.suppressesPlayerRendering = false
@@ -4448,7 +4809,7 @@ internal final class DvaFaceGimbalTracker: NSObject, @unchecked Sendable {
   }
 
   private func updateState() {
-    if isEnabled {
+    if isEnabled && isAppActive {
       _ = ensureOutputAttached()
       if sampleTimer == nil {
         let timer = Timer(timeInterval: 0.18, repeats: true) { [weak self] _ in
@@ -4467,7 +4828,7 @@ internal final class DvaFaceGimbalTracker: NSObject, @unchecked Sendable {
   }
 
   private func tickSample() {
-    guard isEnabled, !isAnalyzing else { return }
+    guard isEnabled, isAppActive, !isAnalyzing else { return }
     guard let player = observedPlayer else { return }
     if attachedItem !== player.currentItem {
       attachToItem(player.currentItem)
@@ -4940,6 +5301,7 @@ private final class DvaVideoContrastOverlayView: MTKView {
   private weak var observedPlayer: AVPlayer?
   private weak var attachedItem: AVPlayerItem?
   private var currentItemObserver: NSKeyValueObservation?
+  private var isAppActive: Bool = true
   weak var ownerPlayerViewController: AVPlayerViewController?
 
   var isEnabled: Bool = false {
@@ -4982,6 +5344,37 @@ private final class DvaVideoContrastOverlayView: MTKView {
     self.isUserInteractionEnabled = false
     self.isHidden = true
     self.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+    self.isAppActive = UIApplication.shared.applicationState == .active
+
+    let nc = NotificationCenter.default
+    nc.addObserver(
+      self,
+      selector: #selector(handleAppWillSuspend),
+      name: UIApplication.willResignActiveNotification,
+      object: nil
+    )
+    nc.addObserver(
+      self,
+      selector: #selector(handleAppWillSuspend),
+      name: UIApplication.didEnterBackgroundNotification,
+      object: nil
+    )
+    nc.addObserver(
+      self,
+      selector: #selector(handleAppDidBecomeActive),
+      name: UIApplication.didBecomeActiveNotification,
+      object: nil
+    )
+  }
+
+  @objc private func handleAppWillSuspend() {
+    isAppActive = false
+    updateActiveState()
+  }
+
+  @objc private func handleAppDidBecomeActive() {
+    isAppActive = true
+    updateActiveState()
   }
 
   @available(*, unavailable)
@@ -5040,7 +5433,7 @@ private final class DvaVideoContrastOverlayView: MTKView {
   }
 
   private func updateActiveState() {
-    let shouldRun = isEnabled && !isInPictureInPicture && attachedItem != nil
+    let shouldRun = isEnabled && isAppActive && !isInPictureInPicture && attachedItem != nil
     if shouldRun {
       ensureOutputAttached()
       if displayLink == nil {
@@ -5093,7 +5486,7 @@ private final class DvaVideoContrastOverlayView: MTKView {
   }
 
   func stepFrame() {
-    guard isEnabled && !isInPictureInPicture else {
+    guard isEnabled && isAppActive && !isInPictureInPicture && UIApplication.shared.applicationState == .active else {
       self.isHidden = true
       return
     }
@@ -5171,6 +5564,7 @@ private final class DvaVideoContrastOverlayView: MTKView {
   }
 
   func cleanup() {
+    NotificationCenter.default.removeObserver(self)
     currentItemObserver?.invalidate()
     currentItemObserver = nil
     displayLink?.invalidate()
@@ -6351,32 +6745,7 @@ private func dvaMuxSubtitlesIfNeeded(
     classPropTarget,
     `${classPropTarget}
   var dvaInjectedSubCuesCount: Int = 0
-  private var dvaTempSubAssetUrl: URL? = nil
-  #if !os(tvOS)
-  let dvaPreattachedVideoOutput: AVPlayerItemVideoOutput = {
-    let attrs: [String: Any] = [
-      kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-      kCVPixelBufferMetalCompatibilityKey as String: true
-    ]
-    let out = AVPlayerItemVideoOutput(pixelBufferAttributes: attrs)
-    out.suppressesPlayerRendering = false
-    return out
-  }()
-  #endif`
-  );
-
-  const syncInitTarget = `    super.init(asset: urlAsset, automaticallyLoadedAssetKeys: nil)
-    self.createTracksLoadingTask()`;
-  if (!updated.includes(syncInitTarget)) {
-    throw new Error('Could not find sync super.init anchor in VideoPlayerItem.swift');
-  }
-  updated = updated.replace(
-    syncInitTarget,
-    `    super.init(asset: urlAsset, automaticallyLoadedAssetKeys: nil)
-    #if !os(tvOS)
-    self.add(self.dvaPreattachedVideoOutput)
-    #endif
-    self.createTracksLoadingTask()`
+  private var dvaTempSubAssetUrl: URL? = nil`
   );
 
   updated = updated.replace(
@@ -6402,7 +6771,6 @@ private func dvaMuxSubtitlesIfNeeded(
     }
     try Task.checkCancellation()
     super.init(asset: effectiveAsset, automaticallyLoadedAssetKeys: nil)
-    self.add(self.dvaPreattachedVideoOutput)
     #else
     try Task.checkCancellation()
     super.init(asset: urlAsset, automaticallyLoadedAssetKeys: nil)

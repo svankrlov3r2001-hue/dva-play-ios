@@ -2342,6 +2342,11 @@ function ShortItemPlayerSurface({
   const onAutoAdvanceRef = useRef(onAutoAdvance);
   onAutoAdvanceRef.current = onAutoAdvance;
 
+  const directFallbackTriedRef = useRef(false);
+  useEffect(() => {
+    directFallbackTriedRef.current = false;
+  }, [item.videoUrl]);
+
   const source = useMemo(() => {
     const localPort = getCachedOfflineMediaServerPort();
     const proxied =
@@ -2482,6 +2487,18 @@ function ShortItemPlayerSurface({
           }
         } catch {}
       } else if (ev.status === 'error') {
+        if (!directFallbackTriedRef.current && item.videoUrl) {
+          directFallbackTriedRef.current = true;
+          player
+            .replaceAsync({
+              uri: item.videoUrl,
+              contentType: 'progressive',
+            })
+            .catch(() => {
+              onBufferingChangeRef.current(false);
+            });
+          return;
+        }
         onBufferingChangeRef.current(false);
       }
     });
@@ -2692,6 +2709,7 @@ function ShortItemPlayerSurface({
   useEffect(() => {
     return () => {
       try {
+        (player as any)?.setDvaFaceTracking?.(false);
         player.pause();
         player.muted = true;
       } catch {}

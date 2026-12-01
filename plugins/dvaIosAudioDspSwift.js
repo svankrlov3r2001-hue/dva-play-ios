@@ -16,6 +16,9 @@ import Accelerate
 #if canImport(CommonCrypto)
 import CommonCrypto
 #endif
+#if canImport(UIKit)
+import UIKit
+#endif
 
 internal struct DvaAudioDspParams: Equatable, Sendable {
   var enabled: Bool = false
@@ -1450,6 +1453,7 @@ private final class DvaHlsAudioEngine: @unchecked Sendable {
   private var engineVolume: Float = 1.0
   private var isPausedForRateZero: Bool = false
   private var fetchTask: URLSessionDataTask?
+  private var configChangeObserver: NSObjectProtocol?
   private let session: URLSession
 
   init(dsp: DvaAudioDspCore, ownerPlayer: VideoPlayer) {
@@ -1460,6 +1464,28 @@ private final class DvaHlsAudioEngine: @unchecked Sendable {
     cfg.timeoutIntervalForResource = 15
     cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
     self.session = URLSession(configuration: cfg)
+    self.configChangeObserver = NotificationCenter.default.addObserver(
+      forName: .AVAudioEngineConfigurationChange,
+      object: nil,
+      queue: .main
+    ) { [weak self] notif in
+      guard let self else { return }
+      self.stateLock.lock()
+      let curEng = self.audioEngine
+      self.stateLock.unlock()
+      if let curEng, (notif.object as? AVAudioEngine) === curEng {
+        self.invalidateAudioEngine()
+      }
+    }
+  }
+
+  deinit {
+    if let obs = configChangeObserver {
+      NotificationCenter.default.removeObserver(obs)
+      configChangeObserver = nil
+    }
+    stop()
+    session.invalidateAndCancel()
   }
 
   func setVolume(_ vol: Float) {
@@ -1471,10 +1497,39 @@ private final class DvaHlsAudioEngine: @unchecked Sendable {
     eng?.mainMixerNode.outputVolume = clamped
   }
 
-  func start(hlsUrl: URL) {
+  func pauseForInterruption() {
+    stateLock.lock()
+    isEngineAudible = false
+    let eng = audioEngine
+    stateLock.unlock()
+    eng?.pause()
+    releaseAvPlayerAudioOverride()
+  }
+
+  private func invalidateAudioEngine() {
+    stateLock.lock()
+    isEngineAudible = false
+    let eng = audioEngine
+    let src = sourceNode
+    let pitch = timePitchNode
+    audioEngine = nil
+    sourceNode = nil
+    timePitchNode = nil
+    stateLock.unlock()
+
+    eng?.pause()
+    eng?.stop()
+    if let eng {
+      if let src { eng.detach(src) }
+      if let pitch { eng.detach(pitch) }
+    }
+    releaseAvPlayerAudioOverride()
+  }
+
+  func start(hlsUrl: URL, forceRestart: Bool = false) {
     let urlStr = hlsUrl.absoluteString
     stateLock.lock()
-    if isRunning && currentUrlStr == urlStr {
+    if !forceRestart && isRunning && currentUrlStr == urlStr {
       stateLock.unlock()
       return
     }
@@ -1490,6 +1545,9 @@ private final class DvaHlsAudioEngine: @unchecked Sendable {
     fetchTask = nil
     stateLock.unlock()
 
+    if forceRestart {
+      invalidateAudioEngine()
+    }
     dsp.setTelemetryMode("hls_preparing", active: false)
     releaseAvPlayerAudioOverride()
     setupAudioEngineIfNeeded()
@@ -2002,6 +2060,9 @@ private final class DvaHlsAudioEngine: @unchecked Sendable {
           resyncToTime(avTime, generation: generation)
           return
         }
+        if audioEngine == nil {
+          setupAudioEngineIfNeeded()
+        }
         guard let eng = audioEngine else { return }
         timePitchNode?.rate = max(0.5, min(2.0, rate))
         eng.mainMixerNode.outputVolume = engineVolume
@@ -2009,6 +2070,7 @@ private final class DvaHlsAudioEngine: @unchecked Sendable {
           do {
             try eng.start()
           } catch {
+            invalidateAudioEngine()
             dsp.setTelemetryMode("fallback", active: false)
             return
           }
@@ -2022,13 +2084,15 @@ private final class DvaHlsAudioEngine: @unchecked Sendable {
     }
 
     // Engine is audible: ensure running after pause/interruption
+    if audioEngine == nil {
+      setupAudioEngineIfNeeded()
+    }
     if let eng = audioEngine, !eng.isRunning {
       do {
         try eng.start()
         isPausedForRateZero = false
       } catch {
-        isEngineAudible = false
-        releaseAvPlayerAudioOverride()
+        invalidateAudioEngine()
         dsp.setTelemetryMode("fallback", active: false)
         return
       }
@@ -2097,6 +2161,9 @@ internal final class DvaPlayerAudioController: @unchecked Sendable {
   private var params = DvaAudioDspParams()
   private var routeObserver: NSObjectProtocol?
   private var interruptionObserver: NSObjectProtocol?
+  private var mediaResetObserver: NSObjectProtocol?
+  private var bgObserver: NSObjectProtocol?
+  private var fgObserver: NSObjectProtocol?
   private weak var attachedTapItem: AVPlayerItem?
   private var attachTask: Task<Void, Never>?
 
@@ -2117,10 +2184,48 @@ internal final class DvaPlayerAudioController: @unchecked Sendable {
     ) { [weak self] notif in
       guard let self else { return }
       let rawType = (notif.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) ?? 0
-      if rawType == AVAudioSession.InterruptionType.ended.rawValue {
-        self.reapplyForCurrentItem()
+      if rawType == AVAudioSession.InterruptionType.began.rawValue {
+        self.hlsEngine?.pauseForInterruption()
+      } else if rawType == AVAudioSession.InterruptionType.ended.rawValue {
+        self.reapplyForCurrentItem(forceRebuild: true)
       }
     }
+    mediaResetObserver = nc.addObserver(
+      forName: AVAudioSession.mediaServicesWereResetNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      guard let self else { return }
+      self.stopAllAudioHooks()
+      self.hlsEngine = nil
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) { [weak self] in
+        guard let self, self.params.enabled else { return }
+        self.reapplyForCurrentItem(forceRebuild: true)
+      }
+    }
+    #if os(iOS) && canImport(UIKit)
+    bgObserver = nc.addObserver(
+      forName: UIApplication.didEnterBackgroundNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      guard let self, let owner = self.ownerPlayer else { return }
+      let playingInBg = owner.staysActiveInBackground && owner.ref.rate > 0.01
+      if !playingInBg {
+        self.stopAllAudioHooks()
+        self.dsp.setTelemetryMode("bypass", active: false)
+      }
+    }
+    fgObserver = nc.addObserver(
+      forName: UIApplication.didBecomeActiveNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      guard let self, self.params.enabled else { return }
+      self.dsp.updateRoute(DvaAudioOutputRoute.detectCurrent())
+      self.reapplyForCurrentItem(forceRebuild: true)
+    }
+    #endif
     dsp.updateRoute(DvaAudioOutputRoute.detectCurrent())
   }
 
@@ -2171,7 +2276,7 @@ internal final class DvaPlayerAudioController: @unchecked Sendable {
     } else {
       dsp.updateRoute(DvaAudioOutputRoute.detectCurrent())
       if params.enabled {
-        reapplyForCurrentItem()
+        reapplyForCurrentItem(forceRebuild: true)
       }
     }
   }
@@ -2201,13 +2306,26 @@ internal final class DvaPlayerAudioController: @unchecked Sendable {
   }
 
   func cleanup() {
+    let nc = NotificationCenter.default
     if let obs = routeObserver {
-      NotificationCenter.default.removeObserver(obs)
+      nc.removeObserver(obs)
       routeObserver = nil
     }
     if let obs = interruptionObserver {
-      NotificationCenter.default.removeObserver(obs)
+      nc.removeObserver(obs)
       interruptionObserver = nil
+    }
+    if let obs = mediaResetObserver {
+      nc.removeObserver(obs)
+      mediaResetObserver = nil
+    }
+    if let obs = bgObserver {
+      nc.removeObserver(obs)
+      bgObserver = nil
+    }
+    if let obs = fgObserver {
+      nc.removeObserver(obs)
+      fgObserver = nil
     }
     stopAllAudioHooks()
     hlsEngine = nil
@@ -2234,7 +2352,7 @@ internal final class DvaPlayerAudioController: @unchecked Sendable {
     return (false, nil)
   }
 
-  func reapplyForCurrentItem() {
+  func reapplyForCurrentItem(forceRebuild: Bool = false) {
     attachTask?.cancel()
     attachTask = nil
 
@@ -2265,7 +2383,7 @@ internal final class DvaPlayerAudioController: @unchecked Sendable {
         hlsEngine = DvaHlsAudioEngine(dsp: dsp, ownerPlayer: owner)
       }
       hlsEngine?.setVolume(owner.dvaUserVolume)
-      hlsEngine?.start(hlsUrl: hlsUrl)
+      hlsEngine?.start(hlsUrl: hlsUrl, forceRestart: forceRebuild)
       return
     }
 
@@ -2273,7 +2391,14 @@ internal final class DvaPlayerAudioController: @unchecked Sendable {
     hlsEngine?.stop()
     owner.dvaSetHlsAudioOverride(false)
 
-    if attachedTapItem === item && item.audioMix != nil {
+    if forceRebuild {
+      if let prev = attachedTapItem {
+        prev.audioMix = nil
+        attachedTapItem = nil
+      } else {
+        item.audioMix = nil
+      }
+    } else if attachedTapItem === item && item.audioMix != nil {
       dsp.setTelemetryMode("mp4_tap", active: true)
       return
     }

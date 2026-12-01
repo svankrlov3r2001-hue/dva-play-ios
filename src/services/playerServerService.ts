@@ -323,7 +323,8 @@ export function buildServer11Or36MediaUrl(
 
 export function buildOfflineServerUrl(
   offlineItem: OfflineDownloadItem | null | undefined,
-  localServerPort: number
+  localServerPort: number,
+  preferDirectFile = false
 ): { url: string; format: 'hls' | 'mp4' } {
   if (!offlineItem) return { url: '', format: 'mp4' };
   const isHls = Boolean(
@@ -344,7 +345,7 @@ export function buildOfflineServerUrl(
   if (isHls) {
     return { url: httpUrl || offlineItem.local_uri || '', format: 'hls' };
   }
-  if (httpUrl && isNativeMp4CodecProxySupported()) {
+  if (!preferDirectFile && httpUrl && isNativeMp4CodecProxySupported()) {
     return { url: httpUrl, format: 'mp4' };
   }
   return { url: offlineItem.local_uri || httpUrl || '', format: 'mp4' };
@@ -722,6 +723,7 @@ export function wrapUrlForIosNativePlayer(opts: {
   localServerPort: number;
   pipEnabled: boolean;
   pipProxyBroken: boolean;
+  mp4ProxyBroken?: boolean;
 }): { uri: string; contentType: 'hls' | 'progressive' } {
   const {
     rawUrl,
@@ -732,6 +734,7 @@ export function wrapUrlForIosNativePlayer(opts: {
     localServerPort,
     pipEnabled,
     pipProxyBroken,
+    mp4ProxyBroken = false,
   } = opts;
 
   if (!rawUrl) {
@@ -743,6 +746,7 @@ export function wrapUrlForIosNativePlayer(opts: {
     if (
       format !== 'hls' &&
       serverId !== '99' &&
+      !mp4ProxyBroken &&
       localServerPort > 0 &&
       isNativeMp4CodecProxySupported() &&
       !rawUrl.startsWith('http://127.0.0.1:')

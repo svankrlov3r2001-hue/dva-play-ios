@@ -196,6 +196,8 @@ export function PreviewSheetModal({
   const player = useVideoPlayer(null, (p) => {
     p.loop = true;
     p.muted = true;
+    p.staysActiveInBackground = false;
+    p.showNowPlayingNotification = false;
     p.timeUpdateEventInterval = 0.25;
   });
   const playerRef = useRef(player);

@@ -564,7 +564,54 @@ const playerSkStyles = StyleSheet.create({
   },
 });
 
-export function PlayerModal({
+interface PlayerModalSessionProps extends PlayerModalProps {
+  recoverySeekSec: number | null;
+  onConsumeRecoverySeek: () => void;
+  onRecreatePlayerEngine: (resumeSec: number) => void;
+}
+
+export function PlayerModal(props: PlayerModalProps) {
+  const [engineEpoch, setEngineEpoch] = useState(0);
+  const recoverySeekRef = useRef<number | null>(null);
+  const lastEngineRecreateAtRef = useRef(0);
+
+  useEffect(() => {
+    if (!props.visible || !props.params) {
+      recoverySeekRef.current = null;
+      lastEngineRecreateAtRef.current = 0;
+    }
+  }, [props.visible, props.params]);
+
+  const handleConsumeRecoverySeek = useCallback(() => {
+    recoverySeekRef.current = null;
+  }, []);
+
+  const handleRecreatePlayerEngine = useCallback((resumeSec: number) => {
+    const now = Date.now();
+    if (now - lastEngineRecreateAtRef.current < 3500) {
+      return;
+    }
+    lastEngineRecreateAtRef.current = now;
+    recoverySeekRef.current = resumeSec > 0 ? resumeSec : null;
+    setEngineEpoch((e) => e + 1);
+  }, []);
+
+  if (!props.visible || !props.params) {
+    return null;
+  }
+
+  return (
+    <PlayerModalSession
+      key={`dva-player-engine-${engineEpoch}`}
+      {...props}
+      recoverySeekSec={recoverySeekRef.current}
+      onConsumeRecoverySeek={handleConsumeRecoverySeek}
+      onRecreatePlayerEngine={handleRecreatePlayerEngine}
+    />
+  );
+}
+
+function PlayerModalSession({
   visible,
   params,
   onClose,
@@ -572,7 +619,10 @@ export function PlayerModal({
   onSwitchOfflineItem,
   onEnterOfflineMode,
   onWatchProgressSaved,
-}: PlayerModalProps) {
+  recoverySeekSec,
+  onConsumeRecoverySeek,
+  onRecreatePlayerEngine,
+}: PlayerModalSessionProps) {
   const insets = useSafeAreaInsets();
   const { width: winWidth, height: winHeight } = useWindowDimensions();
   const { user, isLocked, verifyBiometricsForAction } = useAuth();
@@ -700,6 +750,10 @@ export function PlayerModal({
   const lastAutoFollowUpParentIdRef = useRef<string | null>(null);
   const erroredServersRef = useRef<Set<BackupServerId>>(new Set());
   const pipProxyBrokenRef = useRef(false);
+  const mp4ProxyBrokenRef = useRef(false);
+  const engineSelfHealedOnceRef = useRef(false);
+  const recoverySeekRefLocal = useRef<number | null>(recoverySeekSec);
+  recoverySeekRefLocal.current = recoverySeekSec;
   const activeMediaUrlRef = useRef('');
   const activeRawStreamUrlRef = useRef('');
   const activeLoadedPreviewTagRef = useRef<'' | '10p' | '30p'>('');
@@ -1356,6 +1410,7 @@ export function PlayerModal({
         localServerPort: livePort,
         pipEnabled: settingsRef.current.pipEnabled,
         pipProxyBroken: pipProxyBrokenRef.current,
+        mp4ProxyBroken: mp4ProxyBrokenRef.current,
       });
 
       if (!wrapped.uri) return;
@@ -1781,6 +1836,8 @@ export function PlayerModal({
       setIsManualServerLocked(false);
       erroredServersRef.current = new Set();
       pipProxyBrokenRef.current = false;
+      mp4ProxyBrokenRef.current = false;
+      engineSelfHealedOnceRef.current = false;
       activeMediaUrlRef.current = '';
       activeRawStreamUrlRef.current = '';
       activeLoadedPreviewTagRef.current = '';
@@ -1931,8 +1988,12 @@ export function PlayerModal({
         }
         let initialPos = Math.max(
           localOffline.resume_sec || 0,
-          canUseInitialResume ? params.initialResumeSec || 0 : 0
+          canUseInitialResume ? params.initialResumeSec || 0 : 0,
+          recoverySeekRefLocal.current || 0
         );
+        if (recoverySeekRefLocal.current && recoverySeekRefLocal.current > 0) {
+          onConsumeRecoverySeek();
+        }
         if (localOffline.duration_sec && localOffline.duration_sec > 60) {
           const safe = computeSafeResumeSec(
             initialPos,
@@ -2152,8 +2213,12 @@ export function PlayerModal({
         let targetStartSec = Math.max(
           serverResumeSec,
           offlineResumeSec,
-          canUseInitialResume ? params.initialResumeSec || 0 : 0
+          canUseInitialResume ? params.initialResumeSec || 0 : 0,
+          recoverySeekRefLocal.current || 0
         );
+        if (recoverySeekRefLocal.current && recoverySeekRefLocal.current > 0) {
+          onConsumeRecoverySeek();
+        }
         if (
           targetStartSec <= 3 &&
           settingsRef.current.autoSkipIntro &&
@@ -2441,6 +2506,7 @@ export function PlayerModal({
         localServerPort: livePort,
         pipEnabled: settingsRef.current.pipEnabled,
         pipProxyBroken: pipProxyBrokenRef.current,
+        mp4ProxyBroken: mp4ProxyBrokenRef.current,
       });
 
       const pkg: PreloadedNextPackage = {
@@ -2845,13 +2911,30 @@ export function PlayerModal({
 
   // Shared failure recovery for both Player A & Player B (eliminates duplication & self-heals offline socket)
   const handleActivePlayerError = useCallback(async () => {
-    // 1. If native HLS PiP proxy failed on an online source, retry direct URL first
+    // 0. If the underlying native AVPlayer instance itself entered terminal .failed status
+    // (e.g. iOS hardware/Metal pipeline reset during screen lock), recreate AVPlayer immediately
+    // without falsely marking any playback server as errored.
+    const activeP = getActivePlayer() as any;
+    const isNativeEngineDead =
+      typeof activeP?.isDvaPlayerFailed === 'function' ? Boolean(activeP.isDvaPlayerFailed()) : false;
+    if (isNativeEngineDead && !engineSelfHealedOnceRef.current) {
+      engineSelfHealedOnceRef.current = true;
+      onRecreatePlayerEngine(currentTimeRef.current);
+      return;
+    }
+
+    // 1. If native HLS PiP proxy failed on an online source, verify local port or retry direct URL first
     if (
       activeServerIdRef.current !== '99' &&
       activeMediaUrlRef.current.includes('/hls-pip/master.m3u8') &&
       !pipProxyBrokenRef.current
     ) {
-      pipProxyBrokenRef.current = true;
+      const oldPortMatch = activeMediaUrlRef.current.match(/^https?:\/\/127\.0\.0\.1:(\d+)/i);
+      const oldPort = oldPortMatch ? parseInt(oldPortMatch[1], 10) : 0;
+      const freshPort = await ensureLiveLocalPort(false);
+      if (freshPort <= 0 || freshPort === oldPort) {
+        pipProxyBrokenRef.current = true;
+      }
       const curSrv = serversRef.current.find((s) => s.id === activeServerIdRef.current);
       if (curSrv) {
         await playServerOnActiveLayer(curSrv, {
@@ -2865,10 +2948,30 @@ export function PlayerModal({
       }
     }
 
-    // 2. If offline server ('99') errored (e.g. reclaimed loopback port), force restart socket once
+    // 1b. If online MP4 codec proxy (/mp4-proxy) failed, bypass loopback proxy and play direct HTTPS URL
+    if (
+      activeServerIdRef.current !== '99' &&
+      activeMediaUrlRef.current.includes('/mp4-proxy') &&
+      !mp4ProxyBrokenRef.current
+    ) {
+      mp4ProxyBrokenRef.current = true;
+      const curSrv = serversRef.current.find((s) => s.id === activeServerIdRef.current);
+      if (curSrv) {
+        await playServerOnActiveLayer(curSrv, {
+          seekToSec: currentTimeRef.current,
+          serverFileKey: resolvedRef.current?.server_file_key || '',
+          vnUrl: vnSubUrl,
+          enUrl: enSubUrl,
+          title: params?.title || '',
+        });
+        return;
+      }
+    }
+
+    // 2. If offline server ('99') errored, heal local socket and fall back to direct file:// URI for MP4
     if (activeServerIdRef.current === '99' && !offlineRetryAttemptedRef.current) {
       offlineRetryAttemptedRef.current = true;
-      const freshPort = await ensureLiveLocalPort(true);
+      const freshPort = await ensureLiveLocalPort(false);
       const offlineTarget =
         matchedOfflineItem ||
         findCompletedOfflineItem({
@@ -2877,14 +2980,17 @@ export function PlayerModal({
           episodeId: params?.episodeId,
         });
       const curSrv = serversRef.current.find((s) => s.id === '99');
-      if (curSrv && freshPort > 0) {
+      if (curSrv && (freshPort > 0 || offlineTarget?.local_uri)) {
         const rebuilt = offlineTarget
-          ? buildOfflineServerUrl(offlineTarget, freshPort)
+          ? buildOfflineServerUrl(offlineTarget, freshPort, true)
           : {
-              url: curSrv.streamUrl.replace(
-                /^https?:\/\/127\.0\.0\.1:\d+/i,
-                `http://127.0.0.1:${freshPort}`
-              ),
+              url:
+                freshPort > 0
+                  ? curSrv.streamUrl.replace(
+                      /^https?:\/\/127\.0\.0\.1:\d+/i,
+                      `http://127.0.0.1:${freshPort}`
+                    )
+                  : curSrv.streamUrl,
               format: curSrv.format,
             };
         const healedSrv: ServerRuntimeState = {
@@ -2912,6 +3018,7 @@ export function PlayerModal({
       const nextServers = serversRef.current.map((s) =>
         s.id === activeServerIdRef.current ? { ...s, errored: true, status: 'error' as const } : s
       );
+      serversRef.current = nextServers;
       setServers(nextServers);
       const failover = selectOptimalServer(nextServers, {
         preferOffline: settingsRef.current.preferOfflineWhenOnline,
@@ -2938,13 +3045,21 @@ export function PlayerModal({
         });
         return;
       }
+      // If every server failed simultaneously (e.g. transient AVPlayer engine invalidation), recreate engine once
+      if (!engineSelfHealedOnceRef.current) {
+        engineSelfHealedOnceRef.current = true;
+        onRecreatePlayerEngine(currentTimeRef.current);
+        return;
+      }
     }
     setIsBuffering(false);
     setFirstFrameReady(true);
   }, [
     activeStreamCode,
     ensureLiveLocalPort,
+    getActivePlayer,
     matchedOfflineItem,
+    onRecreatePlayerEngine,
     params?.episodeId,
     params?.title,
     params?.videosId,
@@ -3297,65 +3412,36 @@ export function PlayerModal({
     return () => clearInterval(iv);
   }, [sleepTimerValue, sleepSecondsLeft, getActivePlayer]);
 
-  // Pause & resume cleanly across Face ID lock and App backgrounding (keeping PiP alive)
-  useEffect(() => {
-    const wasLocked = prevLockedRef.current;
-    prevLockedRef.current = isLocked;
-    if (!visible) return;
-    const p = getActivePlayer();
-
-    if (isLocked) {
-      if (!wasLocked) {
-        wasPlayingBeforeLockRef.current = Boolean(p.playing);
-      }
-      if (!isInPipRef.current) {
-        try {
-          p.pause();
-        } catch {}
-      }
-    } else if (wasLocked && wasPlayingBeforeLockRef.current) {
-      wasPlayingBeforeLockRef.current = false;
-      try {
-        p.play();
-      } catch {}
-    }
-  }, [visible, isLocked, getActivePlayer]);
-
   // Background -> Foreground loopback socket health check & stall recovery watchdog
   const recoverForegroundPlaybackIfNeeded = useCallback(
     async (forceReload = false) => {
       if (!visible || isLockedRef.current || isInPipRef.current) return;
       const p = getActivePlayer();
+      const pAny = p as any;
+      if (
+        typeof pAny?.isDvaPlayerFailed === 'function' &&
+        Boolean(pAny.isDvaPlayerFailed()) &&
+        !engineSelfHealedOnceRef.current
+      ) {
+        engineSelfHealedOnceRef.current = true;
+        onRecreatePlayerEngine(currentTimeRef.current);
+        return;
+      }
+
       const curId = activeServerIdRef.current;
       const curUrl = activeMediaUrlRef.current;
+      const playerErrored = p.status === 'error';
       const usesLoopback =
         curId === '99' || /^https?:\/\/127\.0\.0\.1:\d+/i.test(curUrl);
 
       if (usesLoopback) {
-        let portOk = !forceReload;
         const oldPortMatch = curUrl.match(/^https?:\/\/127\.0\.0\.1:(\d+)/i);
         const oldPort = oldPortMatch ? parseInt(oldPortMatch[1], 10) : 0;
-        let freshPort = await ensureLiveLocalPort(forceReload);
-        if (portOk && oldPort > 0 && freshPort !== oldPort) {
-          portOk = false;
-        }
-        if (portOk && freshPort > 0) {
-          try {
-            const ctrl = new AbortController();
-            const t = setTimeout(() => ctrl.abort(), 900);
-            const pingRes = await fetch(`http://127.0.0.1:${freshPort}/hls-pip/ping`, {
-              signal: ctrl.signal,
-            });
-            clearTimeout(t);
-            if (!pingRes.ok) portOk = false;
-          } catch {
-            portOk = false;
-          }
-        }
-        if (!portOk || forceReload) {
-          if (portOk === false && !forceReload) {
-            freshPort = await ensureLiveLocalPort(true);
-          }
+        const freshPort = await ensureLiveLocalPort(false);
+        const portChanged = oldPort > 0 && freshPort > 0 && freshPort !== oldPort;
+        const needsReload = forceReload || playerErrored || portChanged || (oldPort > 0 && freshPort <= 0);
+
+        if (needsReload) {
           const curSrv = serversRef.current.find((s) => s.id === curId);
           if (curSrv) {
             const offlineTarget =
@@ -3368,13 +3454,16 @@ export function PlayerModal({
                   })
                 : null;
             const rebuilt =
-              curId === '99' && offlineTarget && freshPort > 0
-                ? buildOfflineServerUrl(offlineTarget, freshPort)
+              curId === '99' && offlineTarget
+                ? buildOfflineServerUrl(offlineTarget, freshPort, freshPort <= 0)
                 : {
-                    url: curSrv.streamUrl.replace(
-                      /^https?:\/\/127\.0\.0\.1:\d+/i,
-                      `http://127.0.0.1:${freshPort}`
-                    ),
+                    url:
+                      freshPort > 0
+                        ? curSrv.streamUrl.replace(
+                            /^https?:\/\/127\.0\.0\.1:\d+/i,
+                            `http://127.0.0.1:${freshPort}`
+                          )
+                        : curSrv.streamUrl,
                     format: curSrv.format,
                   };
             const healedSrv: ServerRuntimeState = {
@@ -3384,6 +3473,7 @@ export function PlayerModal({
               status: 'ready',
               errored: false,
             };
+            erroredServersRef.current.delete(healedSrv.id);
             setServers((prev) => prev.map((s) => (s.id === healedSrv.id ? healedSrv : s)));
             await playServerOnActiveLayer(healedSrv, {
               seekToSec: currentTimeRef.current,
@@ -3395,9 +3485,10 @@ export function PlayerModal({
             return;
           }
         }
-      } else if (forceReload && curId) {
+      } else if ((forceReload || playerErrored) && curId) {
         const curSrv = serversRef.current.find((s) => s.id === curId);
         if (curSrv) {
+          erroredServersRef.current.delete(curSrv.id);
           await playServerOnActiveLayer(curSrv, {
             seekToSec: currentTimeRef.current,
             serverFileKey: resolvedRef.current?.server_file_key || '',
@@ -3418,6 +3509,7 @@ export function PlayerModal({
     [
       visible,
       getActivePlayer,
+      onRecreatePlayerEngine,
       ensureLiveLocalPort,
       matchedOfflineItem,
       params?.videosId,
@@ -3426,6 +3518,31 @@ export function PlayerModal({
       playServerOnActiveLayer,
     ]
   );
+
+  // Pause & resume cleanly across Face ID lock and App backgrounding (keeping PiP alive)
+  useEffect(() => {
+    const wasLocked = prevLockedRef.current;
+    prevLockedRef.current = isLocked;
+    if (!visible) return;
+    const p = getActivePlayer();
+
+    if (isLocked) {
+      if (!wasLocked) {
+        wasPlayingBeforeLockRef.current = Boolean(p.playing) && !userExplicitlyPausedRef.current;
+      }
+      if (!isInPipRef.current) {
+        try {
+          p.pause();
+        } catch {}
+      }
+    } else if (wasLocked) {
+      const shouldResume = wasPlayingBeforeLockRef.current;
+      wasPlayingBeforeLockRef.current = false;
+      if (shouldResume || !userExplicitlyPausedRef.current) {
+        void recoverForegroundPlaybackIfNeeded(false);
+      }
+    }
+  }, [visible, isLocked, getActivePlayer, recoverForegroundPlaybackIfNeeded]);
 
   useEffect(() => {
     if (!visible) return;
@@ -3587,6 +3704,8 @@ export function PlayerModal({
       setIsManualServerLocked(false);
       erroredServersRef.current = new Set();
       pipProxyBrokenRef.current = false;
+      mp4ProxyBrokenRef.current = false;
+      engineSelfHealedOnceRef.current = false;
       activeMediaUrlRef.current = '';
       activeRawStreamUrlRef.current = '';
       activeLoadedPreviewTagRef.current = '';
@@ -4228,10 +4347,7 @@ export function PlayerModal({
           { family: 'ionicons', name: 'lock-open-outline', color: '#30D158' }
         );
         if (wasPlaying && !userExplicitlyPausedRef.current && !isLockedRef.current) {
-          try {
-            const p = getActivePlayer();
-            if (!p.playing) p.play();
-          } catch {}
+          void recoverForegroundPlaybackIfNeeded(false);
         }
       } else if (res.notConfigured) {
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
@@ -4245,6 +4361,9 @@ export function PlayerModal({
           'warning',
           { family: 'ionicons', name: 'lock-open-outline', color: '#FBBF24' }
         );
+        if (wasPlaying && !userExplicitlyPausedRef.current && !isLockedRef.current) {
+          void recoverForegroundPlaybackIfNeeded(false);
+        }
       } else {
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
         showLockHintWithTimer(3500);
@@ -4255,10 +4374,7 @@ export function PlayerModal({
           { family: 'ionicons', name: 'lock-closed-outline', color: '#F59E0B' }
         );
         if (wasPlaying && !userExplicitlyPausedRef.current && !isLockedRef.current) {
-          try {
-            const p = getActivePlayer();
-            if (!p.playing) p.play();
-          } catch {}
+          void recoverForegroundPlaybackIfNeeded(false);
         }
       }
     } finally {
@@ -4268,6 +4384,7 @@ export function PlayerModal({
   }, [
     clearLockHintTimer,
     getActivePlayer,
+    recoverForegroundPlaybackIfNeeded,
     showHudWithTimer,
     showLockHintWithTimer,
     showToast,
@@ -4571,6 +4688,30 @@ export function PlayerModal({
 
   useEffect(() => {
     return () => {
+      if (checkFilePollRef.current) {
+        clearInterval(checkFilePollRef.current);
+        checkFilePollRef.current = null;
+      }
+      if (hudHideTimerRef.current) {
+        clearTimeout(hudHideTimerRef.current);
+        hudHideTimerRef.current = null;
+      }
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+      if (seekReturnTimerRef.current) {
+        clearTimeout(seekReturnTimerRef.current);
+        seekReturnTimerRef.current = null;
+      }
+      if (holdTimerRef.current) {
+        clearTimeout(holdTimerRef.current);
+        holdTimerRef.current = null;
+      }
+      if (pipRestoreTimerRef.current) {
+        clearTimeout(pipRestoreTimerRef.current);
+        pipRestoreTimerRef.current = null;
+      }
       try {
         (playerA as any)?.stopDvaAudioEngine?.();
         (playerB as any)?.stopDvaAudioEngine?.();
@@ -5884,7 +6025,7 @@ export function PlayerModal({
 
               if (id === '99') {
                 offlineRetryAttemptedRef.current = false;
-                const freshPort = await ensureLiveLocalPort(true);
+                const freshPort = await ensureLiveLocalPort(false);
                 const offlineTarget =
                   matchedOfflineItem ||
                   findCompletedOfflineItem({
