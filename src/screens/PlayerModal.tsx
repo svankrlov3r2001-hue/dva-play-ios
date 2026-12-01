@@ -39,11 +39,7 @@ import {
   PreloadVisualState,
   SleepTimerSettingValue,
 } from '../components/PlayerGeneralSettingsModal';
-import {
-  AUDIO_PRESET_META,
-  DEFAULT_AUDIO_PROFILES,
-  DEFAULT_VIDEO_COLOR_PROFILES,
-} from '../constants/mediaEnhancePresets';
+import { DEFAULT_AUDIO_PROFILES } from '../constants/mediaEnhancePresets';
 import { PlayerOverlayPanels, PlayerPanelType } from '../components/PlayerOverlayPanels';
 import { PlayerProxyModal } from '../components/PlayerProxyModal';
 import { PlayerServerPanelModal } from '../components/PlayerServerPanelModal';
@@ -4530,36 +4526,25 @@ export function PlayerModal({
     };
   }, []);
 
-  const activeVideoColorProfile =
-    settings.videoColorProfiles?.[settings.contrastLevel] ??
-    DEFAULT_VIDEO_COLOR_PROFILES[settings.contrastLevel || 'Mặc định'];
-  const videoColorProfileJson = useMemo(
-    () => JSON.stringify(activeVideoColorProfile),
-    [activeVideoColorProfile]
-  );
-
-  const activeAudioPresetId = settings.audioPreset || 'tiktok';
-  const activeAudioProfile =
-    settings.audioProfiles?.[activeAudioPresetId] ??
-    DEFAULT_AUDIO_PROFILES[activeAudioPresetId];
+  const baseAudioProfile = DEFAULT_AUDIO_PROFILES.tiktok;
   const audioDspConfigJson = useMemo(
     () =>
       JSON.stringify({
         enabled: Boolean(settings.audioEnhanceEnabled),
         aiEnabled: Boolean(settings.audioAiEnabled),
         aiStrength: settings.audioAiStrength || 'medium',
-        clarity: activeAudioProfile.clarity,
-        ambience: activeAudioProfile.ambience,
-        surround: activeAudioProfile.surround,
-        dynamicBoost: activeAudioProfile.dynamicBoost,
-        bassBoost: activeAudioProfile.bassBoost,
-        eq: activeAudioProfile.eq,
+        clarity: baseAudioProfile.clarity,
+        ambience: baseAudioProfile.ambience,
+        surround: baseAudioProfile.surround,
+        dynamicBoost: baseAudioProfile.dynamicBoost,
+        bassBoost: baseAudioProfile.bassBoost,
+        eq: baseAudioProfile.eq,
       }),
     [
       settings.audioEnhanceEnabled,
       settings.audioAiEnabled,
       settings.audioAiStrength,
-      activeAudioProfile,
+      baseAudioProfile,
     ]
   );
 
@@ -4774,7 +4759,6 @@ export function PlayerModal({
             startsPictureInPictureAutomatically={activeLayer === 'A' && settings.pipEnabled}
             {...({
               contrastEnhance: isContrastActive,
-              videoColorProfileJson,
               pipSubLang: pipSubLangProp,
               pipSubCuesJson,
             } as any)}
@@ -4813,7 +4797,6 @@ export function PlayerModal({
             startsPictureInPictureAutomatically={activeLayer === 'B' && settings.pipEnabled}
             {...({
               contrastEnhance: isContrastActive,
-              videoColorProfileJson,
               pipSubLang: pipSubLangProp,
               pipSubCuesJson,
             } as any)}
@@ -4843,7 +4826,10 @@ export function PlayerModal({
           ]}
         />
 
-        {/* Real-time GPU color filters handle Thấp -> Rất cao directly inside Metal overlay */}
+        {/* Low contrast softening scrim when contrastLevel === 'Thấp' */}
+        {settings.contrastLevel === 'Thấp' ? (
+          <View pointerEvents="none" style={styles.lowContrastScrim} />
+        ) : null}
 
         {/* Interactive video touch surface (tap toggle HUD, double-tap seek, press & hold fast forward) */}
         <Pressable
@@ -5227,11 +5213,8 @@ export function PlayerModal({
                   Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
                   const next = !settings.audioEnhanceEnabled;
                   void updateSetting('audioEnhanceEnabled', next);
-                  const presetLbl =
-                    AUDIO_PRESET_META.find((p) => p.id === (settings.audioPreset || 'tiktok'))
-                      ?.label ?? 'TikTok Sôi Động';
                   showToast(
-                    next ? `Đã bật Âm thanh · ${presetLbl}` : 'Đã tắt Hiệu ứng âm thanh',
+                    next ? 'Đã bật Hiệu ứng âm thanh' : 'Đã tắt Hiệu ứng âm thanh',
                     undefined,
                     'info',
                     { family: 'ionicons', name: 'musical-notes', color: '#FF3B4E' }

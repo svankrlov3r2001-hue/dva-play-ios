@@ -4102,12 +4102,6 @@ function applyExpoVideoModulePatch(sourceText) {
         #endif
       }
 
-      Prop("videoColorProfileJson") { (view, json: String?) in
-        #if !os(tvOS)
-        view.videoColorProfileJson = json ?? ""
-        #endif
-      }
-
       Prop("pipSubLang") { (view, lang: String?) in
         #if !os(tvOS)
         view.pipSubLang = lang ?? "vi"
@@ -4927,57 +4921,6 @@ internal final class DvaFaceGimbalTracker: NSObject, @unchecked Sendable {
 #endif
 
 #if !os(tvOS) && canImport(MetalKit)
-private struct DvaColorGradeParams: Equatable, Sendable {
-  var brightness: Double = 0.0 // -50..+50
-  var shadows: Double = 0.0    // -50..+50
-  var contrast: Double = 0.0   // -50..+50
-  var vibrance: Double = 0.0   // -50..+50
-  var warmth: Double = 0.0     // -50..+50
-  var sharpness: Double = 0.0  // 0..100
-
-  var isNeutral: Bool {
-    return abs(brightness) < 0.05 &&
-      abs(shadows) < 0.05 &&
-      abs(contrast) < 0.05 &&
-      abs(vibrance) < 0.05 &&
-      abs(warmth) < 0.05 &&
-      sharpness < 0.05
-  }
-
-  static let legacyEnhance = DvaColorGradeParams(
-    brightness: 3.0,
-    shadows: -4.0,
-    contrast: 16.0,
-    vibrance: 10.0,
-    warmth: 0.0,
-    sharpness: 32.0
-  )
-
-  static func parse(json: String) -> DvaColorGradeParams? {
-    let trimmed = json.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty,
-          let data = trimmed.data(using: .utf8),
-          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-      return nil
-    }
-    func num(_ key: String, _ lo: Double, _ hi: Double) -> Double {
-      let v: Double
-      if let n = obj[key] as? NSNumber { v = n.doubleValue }
-      else if let s = obj[key] as? String, let d = Double(s) { v = d }
-      else { return 0.0 }
-      return v.isFinite ? max(lo, min(hi, v)) : 0.0
-    }
-    return DvaColorGradeParams(
-      brightness: num("brightness", -50.0, 50.0),
-      shadows: num("shadows", -50.0, 50.0),
-      contrast: num("contrast", -50.0, 50.0),
-      vibrance: num("vibrance", -50.0, 50.0),
-      warmth: num("warmth", -50.0, 50.0),
-      sharpness: num("sharpness", 0.0, 100.0)
-    )
-  }
-}
-
 private final class DvaDisplayLinkProxy: NSObject {
   weak var target: DvaVideoContrastOverlayView?
   init(target: DvaVideoContrastOverlayView) {
@@ -4997,20 +4940,7 @@ private final class DvaVideoContrastOverlayView: MTKView {
   private weak var observedPlayer: AVPlayer?
   private weak var attachedItem: AVPlayerItem?
   private var currentItemObserver: NSKeyValueObservation?
-  private var lastPixelBuffer: CVPixelBuffer? = nil
-  private var needsForceRedraw: Bool = false
   weak var ownerPlayerViewController: AVPlayerViewController?
-
-  var colorGrade: DvaColorGradeParams = .legacyEnhance {
-    didSet {
-      if oldValue != colorGrade {
-        needsForceRedraw = true
-        if isEnabled && !isInPictureInPicture {
-          stepFrame()
-        }
-      }
-    }
-  }
 
   var isEnabled: Bool = false {
     didSet {
@@ -5107,7 +5037,6 @@ private final class DvaVideoContrastOverlayView: MTKView {
       item.remove(output)
     }
     videoOutput = nil
-    lastPixelBuffer = nil
   }
 
   private func updateActiveState() {
@@ -5121,7 +5050,6 @@ private final class DvaVideoContrastOverlayView: MTKView {
         displayLinkProxy = proxy
         displayLink = dl
       }
-      needsForceRedraw = true
       stepFrame()
     } else {
       displayLink?.invalidate()
@@ -5134,63 +5062,30 @@ private final class DvaVideoContrastOverlayView: MTKView {
 
   private func applyContrastFilters(to input: CIImage) -> CIImage {
     let extent = input.extent
-    let g = colorGrade
-    if g.isNeutral {
-      return input
-    }
     var working = input.clampedToExtent()
 
-    // 1. Warmth / Color Temperature (positive = warm amber, negative = cool blue)
-    if abs(g.warmth) >= 0.1, let temp = CIFilter(name: "CITemperatureAndTint") {
-      temp.setValue(working, forKey: kCIInputImageKey)
-      temp.setValue(CIVector(x: 6500.0 + g.warmth * 44.0, y: g.warmth * 0.25), forKey: "inputNeutral")
-      temp.setValue(CIVector(x: 6500.0, y: 0.0), forKey: "inputTargetNeutral")
-      if let out = temp.outputImage { working = out }
-    }
-
-    // 2. Shadows detail recovery / deepening
-    if abs(g.shadows) >= 0.1, let hs = CIFilter(name: "CIHighlightShadowAdjust") {
-      hs.setValue(working, forKey: kCIInputImageKey)
-      hs.setValue(max(-1.0, min(1.0, g.shadows / 50.0)), forKey: "inputShadowAmount")
-      hs.setValue(1.0, forKey: "inputHighlightAmount")
-      if let out = hs.outputImage { working = out }
-    }
-
-    // 3. Cinematic S-curve reinforcement for positive contrast
-    if g.contrast > 6.0, let tone = CIFilter(name: "CIToneCurve") {
-      let k = min(1.0, (g.contrast - 6.0) / 44.0)
+    if let tone = CIFilter(name: "CIToneCurve") {
       tone.setValue(working, forKey: kCIInputImageKey)
       tone.setValue(CIVector(x: 0.0, y: 0.0), forKey: "inputPoint0")
-      tone.setValue(CIVector(x: 0.25, y: 0.25 - 0.036 * k), forKey: "inputPoint1")
-      tone.setValue(CIVector(x: 0.5, y: 0.5 + 0.012 * k), forKey: "inputPoint2")
-      tone.setValue(CIVector(x: 0.75, y: 0.75 + 0.036 * k), forKey: "inputPoint3")
+      tone.setValue(CIVector(x: 0.25, y: 0.22), forKey: "inputPoint1")
+      tone.setValue(CIVector(x: 0.5, y: 0.51), forKey: "inputPoint2")
+      tone.setValue(CIVector(x: 0.75, y: 0.78), forKey: "inputPoint3")
       tone.setValue(CIVector(x: 1.0, y: 1.0), forKey: "inputPoint4")
       if let out = tone.outputImage { working = out }
     }
 
-    // 4. Brightness, Contrast & gentle saturation balance
-    if abs(g.brightness) >= 0.1 || abs(g.contrast) >= 0.1 || abs(g.vibrance) >= 0.1 {
-      if let color = CIFilter(name: "CIColorControls") {
-        color.setValue(working, forKey: kCIInputImageKey)
-        color.setValue(max(0.45, min(1.65, 1.0 + g.contrast / 115.0)), forKey: kCIInputContrastKey)
-        color.setValue(max(0.45, min(1.45, 1.0 + g.vibrance / 220.0)), forKey: kCIInputSaturationKey)
-        color.setValue(max(-0.28, min(0.28, g.brightness / 210.0)), forKey: kCIInputBrightnessKey)
-        if let out = color.outputImage { working = out }
-      }
+    if let color = CIFilter(name: "CIColorControls") {
+      color.setValue(working, forKey: kCIInputImageKey)
+      color.setValue(1.09, forKey: kCIInputContrastKey)
+      color.setValue(1.07, forKey: kCIInputSaturationKey)
+      color.setValue(0.012, forKey: kCIInputBrightnessKey)
+      if let out = color.outputImage { working = out }
     }
 
-    // 5. Vibrance (skin-tone preserving vividness)
-    if abs(g.vibrance) >= 0.1, let vib = CIFilter(name: "CIVibrance") {
-      vib.setValue(working, forKey: kCIInputImageKey)
-      vib.setValue(max(-1.0, min(1.0, g.vibrance / 55.0)), forKey: "inputAmount")
-      if let out = vib.outputImage { working = out }
-    }
-
-    // 6. Luminance Sharpness
-    if g.sharpness >= 0.5, let sharpen = CIFilter(name: "CISharpenLuminance") {
+    if let sharpen = CIFilter(name: "CISharpenLuminance") {
       sharpen.setValue(working, forKey: kCIInputImageKey)
-      sharpen.setValue(min(1.6, g.sharpness * 0.0145), forKey: kCIInputSharpnessKey)
-      sharpen.setValue(1.35, forKey: kCIInputRadiusKey)
+      sharpen.setValue(0.45, forKey: kCIInputSharpnessKey)
+      sharpen.setValue(1.4, forKey: kCIInputRadiusKey)
       if let out = sharpen.outputImage { working = out }
     }
 
@@ -5205,23 +5100,13 @@ private final class DvaVideoContrastOverlayView: MTKView {
     ensureOutputAttached()
     guard let output = videoOutput else { return }
     let itemTime = output.itemTime(forHostTime: CACurrentMediaTime())
-    let hasNew = itemTime.isValid && output.hasNewPixelBuffer(forItemTime: itemTime)
-    guard hasNew || needsForceRedraw || self.isHidden else {
+    guard itemTime.isValid else { return }
+    guard output.hasNewPixelBuffer(forItemTime: itemTime) || self.isHidden else {
       return
     }
-    var pixelBuffer: CVPixelBuffer? = nil
-    if itemTime.isValid {
-      pixelBuffer = output.copyPixelBuffer(forItemTime: itemTime, itemTimeForDisplay: nil)
-    }
-    if let fresh = pixelBuffer {
-      lastPixelBuffer = fresh
-    } else {
-      pixelBuffer = lastPixelBuffer
-    }
-    guard let activeBuffer = pixelBuffer else {
+    guard let pixelBuffer = output.copyPixelBuffer(forItemTime: itemTime, itemTimeForDisplay: nil) else {
       return
     }
-    needsForceRedraw = false
     let dSize = self.drawableSize
     guard dSize.width > 0, dSize.height > 0,
           let drawable = self.currentDrawable,
@@ -5229,7 +5114,7 @@ private final class DvaVideoContrastOverlayView: MTKView {
       return
     }
 
-    let rawImage = CIImage(cvPixelBuffer: activeBuffer)
+    let rawImage = CIImage(cvPixelBuffer: pixelBuffer)
     let filtered = applyContrastFilters(to: rawImage)
     let srcExtent = filtered.extent
     guard srcExtent.width > 0, srcExtent.height > 0 else { return }
@@ -5412,43 +5297,20 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
 
   var contrastEnhance: Bool = false {
     didSet {
-      dvaSyncColorOverlay()
-    }
-  }
-
-  var videoColorProfileJson: String = "" {
-    didSet {
-      if oldValue != videoColorProfileJson {
-        dvaSyncColorOverlay()
+      if contrastEnhance, _contrastOverlayView == nil {
+        if let overlay = DvaVideoContrastOverlayView.makeOverlay() {
+          overlay.ownerPlayerViewController = self.playerViewController
+          overlay.frame = self.bounds
+          self.addSubview(overlay)
+          _contrastOverlayView = overlay
+        }
       }
+      _contrastOverlayView?.setAVPlayer(self.player?.ref)
+      _contrastOverlayView?.isEnabled = contrastEnhance
     }
-  }
-
-  private func dvaSyncColorOverlay() {
-    let grade: DvaColorGradeParams
-    let shouldEnable: Bool
-    if let parsed = DvaColorGradeParams.parse(json: videoColorProfileJson) {
-      grade = parsed
-      shouldEnable = !parsed.isNeutral
-    } else {
-      grade = .legacyEnhance
-      shouldEnable = contrastEnhance
-    }
-    if shouldEnable, _contrastOverlayView == nil {
-      if let overlay = DvaVideoContrastOverlayView.makeOverlay() {
-        overlay.ownerPlayerViewController = self.playerViewController
-        overlay.frame = self.bounds
-        self.addSubview(overlay)
-        _contrastOverlayView = overlay
-      }
-    }
-    _contrastOverlayView?.colorGrade = grade
-    _contrastOverlayView?.setAVPlayer(self.player?.ref)
-    _contrastOverlayView?.isEnabled = shouldEnable
   }
   #elseif !os(tvOS)
   var contrastEnhance: Bool = false
-  var videoColorProfileJson: String = ""
   #endif
 
   #if !os(tvOS)
