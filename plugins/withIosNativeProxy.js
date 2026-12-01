@@ -4417,6 +4417,12 @@ function applyExpoVideoModulePatch(sourceText) {
         #endif
       }
 
+      Prop("contrastPreset") { (view, preset: String?) in
+        #if !os(tvOS)
+        view.contrastPreset = preset ?? ""
+        #endif
+      }
+
       Prop("pipSubLang") { (view, lang: String?) in
         #if !os(tvOS)
         view.pipSubLang = lang ?? "vi"
@@ -4506,8 +4512,9 @@ import CoreMedia
 import CoreText
 import ExpoModulesCore
 import UIKit
-#if canImport(MetalKit)
-import MetalKit
+#if !os(tvOS) && canImport(Metal)
+import Metal
+import QuartzCore
 #endif
 #if !os(tvOS) && canImport(Vision)
 import Vision
@@ -4516,13 +4523,16 @@ import Vision
 
   updated = updated.replace(
     'public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {',
-    `#if !os(tvOS) && canImport(Vision)
+    `#if !os(tvOS)
 private final class DvaSendableBox<T>: @unchecked Sendable {
   let value: T
   init(_ value: T) {
     self.value = value
   }
 }
+#endif
+
+#if !os(tvOS) && canImport(Vision)
 
 internal final class DvaFaceGimbalTracker: NSObject, @unchecked Sendable {
   static let shared = DvaFaceGimbalTracker()
@@ -5281,28 +5291,474 @@ internal final class DvaFaceGimbalTracker: NSObject, @unchecked Sendable {
 }
 #endif
 
-#if !os(tvOS) && canImport(MetalKit)
+#if !os(tvOS) && canImport(Metal)
+private struct DvaContrastUniforms {
+  var quadScale: SIMD4<Float>   // (scaleX, scaleY, saturate, contrast)
+  var colorParams: SIMD4<Float> // (brightness, hueCos, hueSin, 0)
+}
+
+private struct DvaContrastPresetValues: Equatable, Sendable {
+  let saturate: Float
+  let contrast: Float
+  let brightness: Float
+  let hueDeg: Float
+
+  static let off = DvaContrastPresetValues(saturate: 1.0, contrast: 1.0, brightness: 1.0, hueDeg: 0.0)
+  // Calibrated 1:1 with web player filter presets
+  static let low = DvaContrastPresetValues(saturate: 1.02, contrast: 1.04, brightness: 1.00, hueDeg: -2.0)
+  static let high = DvaContrastPresetValues(saturate: 1.06, contrast: 1.08, brightness: 1.04, hueDeg: -2.0)
+  static let veryHigh = DvaContrastPresetValues(saturate: 1.08, contrast: 1.10, brightness: 1.06, hueDeg: -2.0)
+
+  static func resolve(_ raw: String) -> DvaContrastPresetValues {
+    switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "low", "thap":
+      return .low
+    case "very_high", "rat_cao", "veryhigh":
+      return .veryHigh
+    case "high", "cao", "on":
+      return .high
+    default:
+      return .off
+    }
+  }
+}
+
+private let dvaContrastMetalShaderSource = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct DvaVertexOut {
+  float4 position [[position]];
+  float2 texCoord;
+};
+
+struct DvaContrastUniforms {
+  float4 quadScale;
+  float4 colorParams;
+};
+
+vertex DvaVertexOut dvaContrastVertex(uint vid [[vertex_id]],
+                                      constant DvaContrastUniforms &u [[buffer(0)]]) {
+  float2 pos = float2((vid & 1u) != 0u ? 1.0 : -1.0, (vid & 2u) != 0u ? 1.0 : -1.0);
+  float2 uv  = float2((vid & 1u) != 0u ? 1.0 :  0.0, (vid & 2u) != 0u ? 0.0 :  1.0);
+  DvaVertexOut out;
+  out.position = float4(pos * u.quadScale.xy, 0.0, 1.0);
+  out.texCoord = uv;
+  return out;
+}
+
+fragment float4 dvaContrastFragment(DvaVertexOut in [[stage_in]],
+                                    texture2d<float> srcTex [[texture(0)]],
+                                    constant DvaContrastUniforms &u [[buffer(0)]]) {
+  constexpr sampler linearSampler(coord::normalized,
+                                  address::clamp_to_edge,
+                                  filter::linear);
+  float3 rgb = srcTex.sample(linearSampler, in.texCoord).rgb;
+
+  // W3C CSS Filter Effects Level 1 in display-referred sRGB [0..1]:
+  // sepia(0) saturate(S) contrast(C) brightness(B) hue-rotate(deg)
+  float sat = u.quadScale.z;
+  float lum = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+  rgb = mix(float3(lum), rgb, sat);
+
+  float con = u.quadScale.w;
+  rgb = clamp((rgb - 0.5) * con + 0.5, 0.0, 1.0);
+
+  float bri = u.colorParams.x;
+  rgb = clamp(rgb * bri, 0.0, 1.0);
+
+  float ca = u.colorParams.y;
+  float sa = u.colorParams.z;
+  float3 rRow = float3(0.213 + ca * 0.787 - sa * 0.213,
+                       0.715 - ca * 0.715 - sa * 0.715,
+                       0.072 - ca * 0.072 + sa * 0.928);
+  float3 gRow = float3(0.213 - ca * 0.213 + sa * 0.143,
+                       0.715 + ca * 0.285 + sa * 0.140,
+                       0.072 - ca * 0.072 - sa * 0.283);
+  float3 bRow = float3(0.213 - ca * 0.213 - sa * 0.787,
+                       0.715 - ca * 0.715 + sa * 0.715,
+                       0.072 + ca * 0.928 + sa * 0.072);
+  rgb = clamp(float3(dot(rgb, rRow), dot(rgb, gRow), dot(rgb, bRow)), 0.0, 1.0);
+
+  return float4(rgb, 1.0);
+}
+"""
+
+private final class DvaMetalContrastRenderer: @unchecked Sendable {
+  private let mtlDevice: MTLDevice
+  private let mtlCommandQueue: MTLCommandQueue
+  private let pipelineState: MTLRenderPipelineState
+  private var textureCache: CVMetalTextureCache?
+  private weak var metalLayer: CAMetalLayer?
+  private let renderQueue = DispatchQueue(label: "com.dangvietanh.dvaplay.contrastmetal", qos: .userInteractive)
+  private let stateLock = NSLock()
+
+  private var drawableSize: CGSize = .zero
+  private var gravityRaw: String = AVLayerVideoGravity.resizeAspect.rawValue
+  private var preset: DvaContrastPresetValues = .high
+  private var isActiveFlag: Bool = true
+  private var isEnabledFlag: Bool = false
+  private var inFlight: Bool = false
+  private var needsForceRedraw: Bool = false
+  private var hasPresentedFirstFrame: Bool = false
+  private var lastPixelBuffer: CVPixelBuffer? = nil
+
+  init?(mtlDevice: MTLDevice, commandQueue: MTLCommandQueue, metalLayer: CAMetalLayer) {
+    guard let lib = try? mtlDevice.makeLibrary(source: dvaContrastMetalShaderSource, options: nil),
+          let vFn = lib.makeFunction(name: "dvaContrastVertex"),
+          let fFn = lib.makeFunction(name: "dvaContrastFragment") else {
+      return nil
+    }
+    let desc = MTLRenderPipelineDescriptor()
+    desc.vertexFunction = vFn
+    desc.fragmentFunction = fFn
+    desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+    guard let pso = try? mtlDevice.makeRenderPipelineState(descriptor: desc) else {
+      return nil
+    }
+    var cache: CVMetalTextureCache? = nil
+    guard CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, mtlDevice, nil, &cache) == kCVReturnSuccess,
+          let validCache = cache else {
+      return nil
+    }
+    self.mtlDevice = mtlDevice
+    self.mtlCommandQueue = commandQueue
+    self.pipelineState = pso
+    self.textureCache = validCache
+    self.metalLayer = metalLayer
+  }
+
+  func setActive(_ active: Bool) {
+    stateLock.lock()
+    isActiveFlag = active
+    if !active {
+      lastPixelBuffer = nil
+      hasPresentedFirstFrame = false
+      needsForceRedraw = false
+    } else {
+      needsForceRedraw = true
+    }
+    let cache = textureCache
+    stateLock.unlock()
+    if !active, let cache {
+      CVMetalTextureCacheFlush(cache, 0)
+    }
+  }
+
+  func setEnabled(_ enabled: Bool) {
+    stateLock.lock()
+    if isEnabledFlag != enabled {
+      isEnabledFlag = enabled
+      if !enabled {
+        lastPixelBuffer = nil
+        hasPresentedFirstFrame = false
+        needsForceRedraw = false
+      } else {
+        needsForceRedraw = true
+      }
+    }
+    stateLock.unlock()
+  }
+
+  func setDrawableSize(_ size: CGSize) {
+    stateLock.lock()
+    if drawableSize != size {
+      drawableSize = size
+      needsForceRedraw = true
+    }
+    stateLock.unlock()
+  }
+
+  func setGravity(_ raw: String) {
+    stateLock.lock()
+    if gravityRaw != raw {
+      gravityRaw = raw
+      needsForceRedraw = true
+    }
+    stateLock.unlock()
+  }
+
+  func setPreset(_ next: DvaContrastPresetValues) {
+    stateLock.lock()
+    if preset != next {
+      preset = next
+      needsForceRedraw = true
+    }
+    stateLock.unlock()
+  }
+
+  func resetSessionState() {
+    stateLock.lock()
+    lastPixelBuffer = nil
+    hasPresentedFirstFrame = false
+    needsForceRedraw = true
+    let cache = textureCache
+    stateLock.unlock()
+    if let cache {
+      CVMetalTextureCacheFlush(cache, 0)
+    }
+  }
+
+  func tick(
+    output: AVPlayerItemVideoOutput,
+    fallbackItemTime: CMTime?,
+    isPausedPlayback: Bool,
+    onFirstFramePresented: @escaping @Sendable () -> Void
+  ) {
+    let hostTime = output.itemTime(forHostTime: CACurrentMediaTime())
+    let hasHostNew = hostTime.isValid && output.hasNewPixelBuffer(forItemTime: hostTime)
+
+    stateLock.lock()
+    let activeNow = isActiveFlag && isEnabledFlag
+    let forceNow = needsForceRedraw
+    let dSize = drawableSize
+    let busy = inFlight
+    let firstDone = hasPresentedFirstFrame
+    if !activeNow || busy || dSize.width <= 0 || dSize.height <= 0 {
+      stateLock.unlock()
+      return
+    }
+    if isPausedPlayback && firstDone && !forceNow && !hasHostNew {
+      stateLock.unlock()
+      return
+    }
+    if !hasHostNew && firstDone && !forceNow {
+      stateLock.unlock()
+      return
+    }
+    inFlight = true
+    stateLock.unlock()
+
+    let outBox = DvaSendableBox(output)
+    let fallbackT = fallbackItemTime
+    renderQueue.async { [weak self] in
+      guard let self else { return }
+      self.renderFrameOnQueue(
+        outputBox: outBox,
+        hostTime: hostTime,
+        hasHostNew: hasHostNew,
+        fallbackTime: fallbackT,
+        onFirstFramePresented: onFirstFramePresented
+      )
+    }
+  }
+
+  private func renderFrameOnQueue(
+    outputBox: DvaSendableBox<AVPlayerItemVideoOutput>,
+    hostTime: CMTime,
+    hasHostNew: Bool,
+    fallbackTime: CMTime?,
+    onFirstFramePresented: @escaping @Sendable () -> Void
+  ) {
+    defer {
+      stateLock.lock()
+      inFlight = false
+      stateLock.unlock()
+    }
+
+    stateLock.lock()
+    let canDraw = isActiveFlag && isEnabledFlag
+    let dSize = drawableSize
+    let grav = gravityRaw
+    let curPreset = preset
+    let cachedBuf = lastPixelBuffer
+    let firstDone = hasPresentedFirstFrame
+    let layer = metalLayer
+    let texCache = textureCache
+    stateLock.unlock()
+
+    guard canDraw, let layer, let texCache, dSize.width > 0, dSize.height > 0 else {
+      return
+    }
+
+    let output = outputBox.value
+    var freshBuf: CVPixelBuffer? = nil
+    if hasHostNew || !firstDone {
+      if hostTime.isValid {
+        freshBuf = output.copyPixelBuffer(forItemTime: hostTime, itemTimeForDisplay: nil)
+      }
+      if freshBuf == nil, let fb = fallbackTime, fb.isValid, fb.isNumeric {
+        freshBuf = output.copyPixelBuffer(forItemTime: fb, itemTimeForDisplay: nil)
+      }
+    }
+
+    let activeBuf: CVPixelBuffer
+    if let fresh = freshBuf {
+      stateLock.lock()
+      lastPixelBuffer = fresh
+      needsForceRedraw = false
+      stateLock.unlock()
+      activeBuf = fresh
+    } else if let prev = cachedBuf {
+      stateLock.lock()
+      needsForceRedraw = false
+      stateLock.unlock()
+      activeBuf = prev
+    } else {
+      return
+    }
+
+    let bufW = CVPixelBufferGetWidth(activeBuf)
+    let bufH = CVPixelBufferGetHeight(activeBuf)
+    guard bufW > 0, bufH > 0 else { return }
+
+    var cvTex: CVMetalTexture? = nil
+    let texRes = CVMetalTextureCacheCreateTextureFromImage(
+      kCFAllocatorDefault,
+      texCache,
+      activeBuf,
+      nil,
+      .bgra8Unorm,
+      bufW,
+      bufH,
+      0,
+      &cvTex
+    )
+    guard texRes == kCVReturnSuccess,
+          let validCvTex = cvTex,
+          let srcTexture = CVMetalTextureGetTexture(validCvTex) else {
+      return
+    }
+
+    let viewW = Double(dSize.width)
+    let viewH = Double(dSize.height)
+    let srcW = Double(bufW)
+    let srcH = Double(bufH)
+    let viewAspect = viewW / max(1.0, viewH)
+    let srcAspect = srcW / max(1.0, srcH)
+
+    let scaleX: Float
+    let scaleY: Float
+    if grav == AVLayerVideoGravity.resize.rawValue {
+      scaleX = 1.0
+      scaleY = 1.0
+    } else if grav == AVLayerVideoGravity.resizeAspectFill.rawValue {
+      if srcAspect >= viewAspect {
+        scaleX = Float(srcAspect / viewAspect)
+        scaleY = 1.0
+      } else {
+        scaleX = 1.0
+        scaleY = Float(viewAspect / srcAspect)
+      }
+    } else {
+      if srcAspect >= viewAspect {
+        scaleX = 1.0
+        scaleY = Float(viewAspect / srcAspect)
+      } else {
+        scaleX = Float(srcAspect / viewAspect)
+        scaleY = 1.0
+      }
+    }
+
+    let hueRad = curPreset.hueDeg * Float.pi / 180.0
+    var uniforms = DvaContrastUniforms(
+      quadScale: SIMD4<Float>(scaleX, scaleY, curPreset.saturate, curPreset.contrast),
+      colorParams: SIMD4<Float>(curPreset.brightness, cos(hueRad), sin(hueRad), 0.0)
+    )
+
+    stateLock.lock()
+    let stillActive = isActiveFlag && isEnabledFlag
+    stateLock.unlock()
+    guard stillActive, let drawable = layer.nextDrawable() else {
+      return
+    }
+
+    let passDesc = MTLRenderPassDescriptor()
+    passDesc.colorAttachments[0].texture = drawable.texture
+    passDesc.colorAttachments[0].loadAction = .clear
+    passDesc.colorAttachments[0].storeAction = .store
+    passDesc.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+
+    guard let commandBuffer = mtlCommandQueue.makeCommandBuffer(),
+          let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDesc) else {
+      return
+    }
+
+    encoder.setRenderPipelineState(pipelineState)
+    encoder.setVertexBytes(&uniforms, length: MemoryLayout<DvaContrastUniforms>.stride, index: 0)
+    encoder.setFragmentBytes(&uniforms, length: MemoryLayout<DvaContrastUniforms>.stride, index: 0)
+    encoder.setFragmentTexture(srcTexture, index: 0)
+    encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+    encoder.endEncoding()
+
+    stateLock.lock()
+    let safeToCommit = isActiveFlag && isEnabledFlag
+    let needFirstNotify = !hasPresentedFirstFrame && safeToCommit
+    if needFirstNotify {
+      hasPresentedFirstFrame = true
+    }
+    stateLock.unlock()
+
+    guard safeToCommit else {
+      return
+    }
+
+    commandBuffer.present(drawable)
+    commandBuffer.commit()
+    CVMetalTextureCacheFlush(texCache, 0)
+
+    if needFirstNotify {
+      DispatchQueue.main.async {
+        onFirstFramePresented()
+      }
+    }
+  }
+
+  func cleanup() {
+    stateLock.lock()
+    isActiveFlag = false
+    isEnabledFlag = false
+    lastPixelBuffer = nil
+    let cache = textureCache
+    textureCache = nil
+    metalLayer = nil
+    stateLock.unlock()
+    if let cache {
+      CVMetalTextureCacheFlush(cache, 0)
+    }
+  }
+}
+
+@MainActor
 private final class DvaDisplayLinkProxy: NSObject {
   weak var target: DvaVideoContrastOverlayView?
   init(target: DvaVideoContrastOverlayView) {
     self.target = target
   }
-  @objc func onTick() {
+  @objc func onTick(_ link: CADisplayLink) {
     target?.stepFrame()
   }
 }
 
-private final class DvaVideoContrastOverlayView: MTKView {
-  private let mtlCommandQueue: MTLCommandQueue
-  private let ciContext: CIContext
+private final class DvaVideoContrastOverlayView: UIView {
+  override class var layerClass: AnyClass {
+    return CAMetalLayer.self
+  }
+
+  private var renderer: DvaMetalContrastRenderer?
   private var displayLink: CADisplayLink?
   private var displayLinkProxy: DvaDisplayLinkProxy?
   private var videoOutput: AVPlayerItemVideoOutput?
   private weak var observedPlayer: AVPlayer?
   private weak var attachedItem: AVPlayerItem?
   private var currentItemObserver: NSKeyValueObservation?
+  private var externalPlaybackObserver: NSKeyValueObservation?
+  private var videoGravityObserver: NSKeyValueObservation?
   private var isAppActive: Bool = true
-  weak var ownerPlayerViewController: AVPlayerViewController?
+
+  weak var ownerPlayerViewController: AVPlayerViewController? {
+    didSet {
+      observeVideoGravity()
+    }
+  }
+
+  var contrastPreset: String = "high" {
+    didSet {
+      let resolved = DvaContrastPresetValues.resolve(contrastPreset)
+      renderer?.setPreset(resolved)
+      stepFrame()
+    }
+  }
 
   var isEnabled: Bool = false {
     didSet {
@@ -5329,22 +5785,27 @@ private final class DvaVideoContrastOverlayView: MTKView {
   }
 
   private init(mtlDevice: MTLDevice, commandQueue: MTLCommandQueue) {
-    self.mtlCommandQueue = commandQueue
-    self.ciContext = CIContext(mtlDevice: mtlDevice, options: [
-      .cacheIntermediates: false,
-      .priorityRequestLow: false
-    ])
-    super.init(frame: .zero, device: mtlDevice)
-    self.framebufferOnly = false
-    self.isPaused = true
-    self.enableSetNeedsDisplay = false
-    self.autoResizeDrawable = true
-    self.isOpaque = false
-    self.backgroundColor = .clear
+    super.init(frame: .zero)
+    self.isOpaque = true
+    self.backgroundColor = .black
     self.isUserInteractionEnabled = false
     self.isHidden = true
-    self.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+
+    if let mLayer = self.layer as? CAMetalLayer {
+      mLayer.device = mtlDevice
+      mLayer.pixelFormat = .bgra8Unorm
+      mLayer.framebufferOnly = true
+      mLayer.isOpaque = true
+      mLayer.maximumDrawableCount = 3
+      mLayer.allowsNextDrawableTimeout = true
+      if let srgb = CGColorSpace(name: CGColorSpace.sRGB) {
+        mLayer.colorspace = srgb
+      }
+      self.renderer = DvaMetalContrastRenderer(mtlDevice: mtlDevice, commandQueue: commandQueue, metalLayer: mLayer)
+    }
+
     self.isAppActive = UIApplication.shared.applicationState == .active
+    renderer?.setActive(self.isAppActive)
 
     let nc = NotificationCenter.default
     nc.addObserver(
@@ -5367,19 +5828,59 @@ private final class DvaVideoContrastOverlayView: MTKView {
     )
   }
 
+  @available(*, unavailable)
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    syncMetalLayerGeometry()
+  }
+
+  private func syncMetalLayerGeometry() {
+    guard let mLayer = self.layer as? CAMetalLayer else { return }
+    let scale = (self.traitCollection.displayScale > 0)
+      ? self.traitCollection.displayScale
+      : (self.window?.screen.scale ?? UIScreen.main.scale)
+    mLayer.contentsScale = scale
+    let wPx = Int((bounds.width * scale).rounded())
+    let hPx = Int((bounds.height * scale).rounded())
+    if wPx > 0 && hPx > 0 {
+      let nextSize = CGSize(width: wPx, height: hPx)
+      if mLayer.drawableSize != nextSize {
+        mLayer.drawableSize = nextSize
+      }
+      renderer?.setDrawableSize(nextSize)
+    }
+  }
+
+  private func observeVideoGravity() {
+    videoGravityObserver?.invalidate()
+    videoGravityObserver = nil
+    guard let pvc = ownerPlayerViewController else { return }
+    renderer?.setGravity(pvc.videoGravity.rawValue)
+    videoGravityObserver = pvc.observe(\\.videoGravity, options: [.new]) { [weak self] _, _ in
+      DispatchQueue.main.async {
+        guard let self else { return }
+        if let grav = self.ownerPlayerViewController?.videoGravity.rawValue {
+          self.renderer?.setGravity(grav)
+        }
+        self.stepFrame()
+      }
+    }
+  }
+
   @objc private func handleAppWillSuspend() {
     isAppActive = false
+    renderer?.setActive(false)
     updateActiveState()
   }
 
   @objc private func handleAppDidBecomeActive() {
     isAppActive = true
+    renderer?.setActive(true)
     updateActiveState()
-  }
-
-  @available(*, unavailable)
-  required init(coder: NSCoder) {
-    fatalError("init(coder:) has not been implemented")
   }
 
   func setAVPlayer(_ player: AVPlayer?) {
@@ -5389,6 +5890,8 @@ private final class DvaVideoContrastOverlayView: MTKView {
     }
     currentItemObserver?.invalidate()
     currentItemObserver = nil
+    externalPlaybackObserver?.invalidate()
+    externalPlaybackObserver = nil
     detachOutput()
     observedPlayer = player
     guard let player else {
@@ -5401,6 +5904,11 @@ private final class DvaVideoContrastOverlayView: MTKView {
         self?.attachToItem(avPlayer.currentItem)
       }
     }
+    externalPlaybackObserver = player.observe(\\.isExternalPlaybackActive, options: [.new]) { [weak self] _, _ in
+      DispatchQueue.main.async {
+        self?.updateActiveState()
+      }
+    }
     updateActiveState()
   }
 
@@ -5410,6 +5918,8 @@ private final class DvaVideoContrastOverlayView: MTKView {
     }
     detachOutput()
     attachedItem = item
+    renderer?.resetSessionState()
+    self.isHidden = true
     updateActiveState()
   }
 
@@ -5426,19 +5936,31 @@ private final class DvaVideoContrastOverlayView: MTKView {
   }
 
   private func detachOutput() {
-    if let output = videoOutput, let item = attachedItem {
-      item.remove(output)
+    if let output = videoOutput {
+      output.suppressesPlayerRendering = false
+      if let item = attachedItem {
+        item.remove(output)
+      }
     }
     videoOutput = nil
   }
 
   private func updateActiveState() {
-    let shouldRun = isEnabled && isAppActive && !isInPictureInPicture && attachedItem != nil
+    let isAirPlay = observedPlayer?.isExternalPlaybackActive == true
+    let shouldRun = isEnabled && isAppActive && !isInPictureInPicture && !isAirPlay && attachedItem != nil
+    renderer?.setEnabled(shouldRun)
     if shouldRun {
+      syncMetalLayerGeometry()
+      if let grav = ownerPlayerViewController?.videoGravity.rawValue {
+        renderer?.setGravity(grav)
+      }
       ensureOutputAttached()
       if displayLink == nil {
         let proxy = DvaDisplayLinkProxy(target: self)
-        let dl = CADisplayLink(target: proxy, selector: #selector(DvaDisplayLinkProxy.onTick))
+        let dl = CADisplayLink(target: proxy, selector: #selector(DvaDisplayLinkProxy.onTick(_:)))
+        if #available(iOS 15.0, *) {
+          dl.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 60, preferred: 60)
+        }
         dl.add(to: .main, forMode: .common)
         displayLinkProxy = proxy
         displayLink = dl
@@ -5453,124 +5975,48 @@ private final class DvaVideoContrastOverlayView: MTKView {
     }
   }
 
-  private func applyContrastFilters(to input: CIImage) -> CIImage {
-    let extent = input.extent
-    var working = input.clampedToExtent()
-
-    if let tone = CIFilter(name: "CIToneCurve") {
-      tone.setValue(working, forKey: kCIInputImageKey)
-      tone.setValue(CIVector(x: 0.0, y: 0.0), forKey: "inputPoint0")
-      tone.setValue(CIVector(x: 0.25, y: 0.22), forKey: "inputPoint1")
-      tone.setValue(CIVector(x: 0.5, y: 0.51), forKey: "inputPoint2")
-      tone.setValue(CIVector(x: 0.75, y: 0.78), forKey: "inputPoint3")
-      tone.setValue(CIVector(x: 1.0, y: 1.0), forKey: "inputPoint4")
-      if let out = tone.outputImage { working = out }
-    }
-
-    if let color = CIFilter(name: "CIColorControls") {
-      color.setValue(working, forKey: kCIInputImageKey)
-      color.setValue(1.09, forKey: kCIInputContrastKey)
-      color.setValue(1.07, forKey: kCIInputSaturationKey)
-      color.setValue(0.012, forKey: kCIInputBrightnessKey)
-      if let out = color.outputImage { working = out }
-    }
-
-    if let sharpen = CIFilter(name: "CISharpenLuminance") {
-      sharpen.setValue(working, forKey: kCIInputImageKey)
-      sharpen.setValue(0.45, forKey: kCIInputSharpnessKey)
-      sharpen.setValue(1.4, forKey: kCIInputRadiusKey)
-      if let out = sharpen.outputImage { working = out }
-    }
-
-    return working.cropped(to: extent)
-  }
-
   func stepFrame() {
-    guard isEnabled && isAppActive && !isInPictureInPicture && UIApplication.shared.applicationState == .active else {
+    let isAirPlay = observedPlayer?.isExternalPlaybackActive == true
+    guard isEnabled && isAppActive && !isInPictureInPicture && !isAirPlay && UIApplication.shared.applicationState == .active else {
       self.isHidden = true
+      videoOutput?.suppressesPlayerRendering = false
       return
     }
+    syncMetalLayerGeometry()
     ensureOutputAttached()
-    guard let output = videoOutput else { return }
-    let itemTime = output.itemTime(forHostTime: CACurrentMediaTime())
-    guard itemTime.isValid else { return }
-    guard output.hasNewPixelBuffer(forItemTime: itemTime) || self.isHidden else {
-      return
-    }
-    guard let pixelBuffer = output.copyPixelBuffer(forItemTime: itemTime, itemTimeForDisplay: nil) else {
-      return
-    }
-    let dSize = self.drawableSize
-    guard dSize.width > 0, dSize.height > 0,
-          let drawable = self.currentDrawable,
-          let commandBuffer = mtlCommandQueue.makeCommandBuffer() else {
-      return
-    }
-
-    let rawImage = CIImage(cvPixelBuffer: pixelBuffer)
-    let filtered = applyContrastFilters(to: rawImage)
-    let srcExtent = filtered.extent
-    guard srcExtent.width > 0, srcExtent.height > 0 else { return }
-
-    let gravity = ownerPlayerViewController?.videoGravity ?? .resizeAspect
-    let scaleX: CGFloat
-    let scaleY: CGFloat
-    if gravity == .resize {
-      scaleX = dSize.width / srcExtent.width
-      scaleY = dSize.height / srcExtent.height
-    } else if gravity == .resizeAspectFill {
-      let s = max(dSize.width / srcExtent.width, dSize.height / srcExtent.height)
-      scaleX = s
-      scaleY = s
-    } else {
-      let s = min(dSize.width / srcExtent.width, dSize.height / srcExtent.height)
-      scaleX = s
-      scaleY = s
-    }
-
-    let shiftedToZero = (srcExtent.origin.x != 0 || srcExtent.origin.y != 0)
-      ? filtered.transformed(by: CGAffineTransform(translationX: -srcExtent.origin.x, y: -srcExtent.origin.y))
-      : filtered
-    let scaledImg = shiftedToZero.transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
-    let scaledW = srcExtent.width * scaleX
-    let scaledH = srcExtent.height * scaleY
-    let centeredImg = scaledImg.transformed(by: CGAffineTransform(
-      translationX: (dSize.width - scaledW) * 0.5,
-      y: (dSize.height - scaledH) * 0.5
-    ))
-
-    let destRect = CGRect(origin: .zero, size: dSize)
-    let bg = CIImage(color: .black).cropped(to: destRect)
-    let composited = centeredImg.composited(over: bg).cropped(to: destRect)
-
-    let destination = CIRenderDestination(
-      width: Int(dSize.width),
-      height: Int(dSize.height),
-      pixelFormat: self.colorPixelFormat,
-      commandBuffer: commandBuffer
-    ) {
-      return drawable.texture
-    }
-    destination.isFlipped = true
-
-    do {
-      _ = try ciContext.startTask(toRender: composited, to: destination)
-      commandBuffer.present(drawable)
-      commandBuffer.commit()
+    guard let output = videoOutput, let renderer else { return }
+    let isPausedNow = (observedPlayer?.rate ?? 0) <= 0.01
+    let curTime = attachedItem?.currentTime()
+    renderer.tick(
+      output: output,
+      fallbackItemTime: curTime,
+      isPausedPlayback: isPausedNow
+    ) { [weak self] in
+      guard let self else { return }
+      guard self.isEnabled && self.isAppActive && !self.isInPictureInPicture && self.observedPlayer?.isExternalPlaybackActive != true else {
+        return
+      }
       if self.isHidden {
         self.isHidden = false
       }
-    } catch {}
+      self.videoOutput?.suppressesPlayerRendering = true
+    }
   }
 
   func cleanup() {
     NotificationCenter.default.removeObserver(self)
     currentItemObserver?.invalidate()
     currentItemObserver = nil
+    externalPlaybackObserver?.invalidate()
+    externalPlaybackObserver = nil
+    videoGravityObserver?.invalidate()
+    videoGravityObserver = nil
     displayLink?.invalidate()
     displayLink = nil
     displayLinkProxy = nil
     detachOutput()
+    renderer?.cleanup()
+    renderer = nil
     observedPlayer = nil
     attachedItem = nil
   }
@@ -5686,25 +6132,43 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     playerPropTarget,
     `${playerPropTarget}
 
-  #if !os(tvOS) && canImport(MetalKit)
+  #if !os(tvOS) && canImport(Metal)
   private var _contrastOverlayView: DvaVideoContrastOverlayView? = nil
 
   var contrastEnhance: Bool = false {
     didSet {
-      if contrastEnhance, _contrastOverlayView == nil {
-        if let overlay = DvaVideoContrastOverlayView.makeOverlay() {
-          overlay.ownerPlayerViewController = self.playerViewController
-          overlay.frame = self.bounds
-          self.addSubview(overlay)
-          _contrastOverlayView = overlay
-        }
-      }
-      _contrastOverlayView?.setAVPlayer(self.player?.ref)
-      _contrastOverlayView?.isEnabled = contrastEnhance
+      dvaSyncContrastOverlay()
     }
+  }
+
+  var contrastPreset: String = "" {
+    didSet {
+      if oldValue != contrastPreset {
+        dvaSyncContrastOverlay()
+      }
+    }
+  }
+
+  private func dvaSyncContrastOverlay() {
+    let trimmed = contrastPreset.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let shouldEnable = contrastEnhance && trimmed != "off" && trimmed != "default"
+    let resolvedPreset = trimmed.isEmpty ? "high" : trimmed
+    if shouldEnable, _contrastOverlayView == nil {
+      if let overlay = DvaVideoContrastOverlayView.makeOverlay() {
+        overlay.ownerPlayerViewController = self.playerViewController
+        overlay.frame = self.bounds
+        self.addSubview(overlay)
+        overlay.layoutIfNeeded()
+        _contrastOverlayView = overlay
+      }
+    }
+    _contrastOverlayView?.setAVPlayer(self.player?.ref)
+    _contrastOverlayView?.contrastPreset = shouldEnable ? resolvedPreset : "off"
+    _contrastOverlayView?.isEnabled = shouldEnable
   }
   #elseif !os(tvOS)
   var contrastEnhance: Bool = false
+  var contrastPreset: String = ""
   #endif
 
   #if !os(tvOS)
@@ -6052,7 +6516,7 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
       #if !os(tvOS)
       dvaAttachPipObservers(to: player?.ref)
       #endif
-      #if !os(tvOS) && canImport(MetalKit)
+      #if !os(tvOS) && canImport(Metal)
       _contrastOverlayView?.setAVPlayer(player?.ref)
       #endif
     }
@@ -6065,7 +6529,7 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     didSet {
       playerViewControllerWrapper.view.frame = bounds
       playerViewControllerWrapper.layoutControllerView()
-      #if !os(tvOS) && canImport(MetalKit)
+      #if !os(tvOS) && canImport(Metal)
       _contrastOverlayView?.frame = bounds
       #endif
     }
@@ -6089,7 +6553,7 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     dvaRemovePipLifecycleObservers()
     dvaDetachPipObservers()
     #endif
-    #if !os(tvOS) && canImport(MetalKit)
+    #if !os(tvOS) && canImport(Metal)
     let overlay = _contrastOverlayView
     overlay?.cleanup()
     #endif
@@ -6112,7 +6576,7 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
   public func playerViewControllerWillStartPictureInPicture(_ playerViewController: AVPlayerViewController) {
     dvaIsPreparingPip = true
     dvaIsInPip = true
-    #if canImport(MetalKit)
+    #if canImport(Metal)
     _contrastOverlayView?.isInPictureInPicture = true
     #endif
     dvaApplyPipSubtitleSelection(enable: true)
@@ -6121,7 +6585,7 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
   public func playerViewController(_ playerViewController: AVPlayerViewController, failedToStartPictureInPictureWithError error: Error) {
     dvaIsInPip = false
     dvaIsPreparingPip = false
-    #if canImport(MetalKit)
+    #if canImport(Metal)
     _contrastOverlayView?.isInPictureInPicture = false
     #endif
     dvaApplyPipSubtitleSelection(enable: false)
@@ -6132,7 +6596,7 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     #if !os(tvOS)
     dvaIsInPip = true
     dvaIsPreparingPip = false
-    #if canImport(MetalKit)
+    #if canImport(Metal)
     _contrastOverlayView?.isInPictureInPicture = true
     #endif
     dvaApplyPipSubtitleSelection(enable: true)
@@ -6148,7 +6612,7 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     #if !os(tvOS)
     dvaIsInPip = false
     dvaIsPreparingPip = false
-    #if canImport(MetalKit)
+    #if canImport(Metal)
     _contrastOverlayView?.isInPictureInPicture = false
     #endif
     dvaApplyPipSubtitleSelection(enable: false)

@@ -4774,6 +4774,12 @@ function PlayerModalSession({
 
   const isContrastActive =
     settings.contrastLevel === 'Cao' || settings.contrastLevel === 'Rất cao';
+  const contrastPresetProp =
+    settings.contrastLevel === 'Rất cao'
+      ? 'very_high'
+      : settings.contrastLevel === 'Cao'
+        ? 'high'
+        : 'off';
 
   const isDownloadedNow = Boolean(
     matchedOfflineItem?.status === 'completed' || downloadingOfflineItem?.status === 'completed'
@@ -4899,7 +4905,8 @@ function PlayerModalSession({
             allowsPictureInPicture={activeLayer === 'A' && settings.pipEnabled}
             startsPictureInPictureAutomatically={activeLayer === 'A' && settings.pipEnabled}
             {...({
-              contrastEnhance: isContrastActive,
+              contrastEnhance: isContrastActive && (activeLayer === 'A' || transitionTopLayer !== null),
+              contrastPreset: contrastPresetProp,
               pipSubLang: pipSubLangProp,
               pipSubCuesJson,
             } as any)}
@@ -4937,7 +4944,8 @@ function PlayerModalSession({
             allowsPictureInPicture={activeLayer === 'B' && settings.pipEnabled}
             startsPictureInPictureAutomatically={activeLayer === 'B' && settings.pipEnabled}
             {...({
-              contrastEnhance: isContrastActive,
+              contrastEnhance: isContrastActive && (activeLayer === 'B' || transitionTopLayer !== null),
+              contrastPreset: contrastPresetProp,
               pipSubLang: pipSubLangProp,
               pipSubCuesJson,
             } as any)}
