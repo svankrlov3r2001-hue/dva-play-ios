@@ -928,19 +928,19 @@ private func dvaCreateAudioMix(for audioTrack: AVAssetTrack, dsp: DvaAudioDspCor
     unprepare: dvaTapUnprepare,
     process: dvaTapProcess
   )
-  var tapOut: Unmanaged<MTAudioProcessingTap>?
+  var tapOut: MTAudioProcessingTap?
   let status = MTAudioProcessingTapCreate(
     kCFAllocatorDefault,
     &callbacks,
     kMTAudioProcessingTapCreationFlag_PostEffects,
     &tapOut
   )
-  guard status == noErr, let unmanagedTap = tapOut else {
+  guard status == noErr, let tap = tapOut else {
     Unmanaged<DvaAudioTapContext>.fromOpaque(retainedPtr).release()
     return nil
   }
   let inputParams = AVMutableAudioMixInputParameters(track: audioTrack)
-  inputParams.audioTapProcessor = unmanagedTap.takeRetainedValue()
+  inputParams.audioTapProcessor = tap
   let mix = AVMutableAudioMix()
   mix.inputParameters = [inputParams]
   return mix
