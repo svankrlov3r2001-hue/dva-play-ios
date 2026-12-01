@@ -35,7 +35,7 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { useSettings } from '../context/SettingsContext';
 import {
-  checkOtaUpdateApi,
+  fetchChangelogHistoryApi,
   fetchPasskeyStatusApi,
   fetchProxyPresetsApi,
   requestPasskeyLinkTicketApi,
@@ -82,7 +82,7 @@ import {
   sendTestMovieNotification,
   syncMovieNotificationsConfig,
 } from '../services/notificationService';
-import { OfflineDownloadItem, VersionManifest } from '../types/models';
+import { OfflineDownloadItem, VersionHistoryEntry, VersionManifest } from '../types/models';
 
 const QUALITY_OPTIONS: ('auto' | '1080p' | '720p' | '360p')[] = [
   'auto',
@@ -134,6 +134,9 @@ export function AccountSettingsScreen({
   const [freeDiskBytes, setFreeDiskBytes] = useState<number | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [manifest, setManifest] = useState<VersionManifest | null>(null);
+  const [changelogHistory, setChangelogHistory] = useState<VersionHistoryEntry[] | null>(null);
+  const [loadingChangelog, setLoadingChangelog] = useState(false);
+  const loadingChangelogRef = useRef(false);
   const [directUpdateOpen, setDirectUpdateOpen] = useState(false);
   const [directPageUrl, setDirectPageUrl] = useState<string | null>(null);
   const [changelogOpen, setChangelogOpen] = useState(false);
@@ -234,11 +237,27 @@ export function AccountSettingsScreen({
     } catch {}
   }, []);
 
+  const preloadChangelogHistory = useCallback(async () => {
+    if (loadingChangelogRef.current) return;
+    loadingChangelogRef.current = true;
+    setLoadingChangelog(true);
+    try {
+      const res = await fetchChangelogHistoryApi();
+      if (Array.isArray(res?.history) && res.history.length > 0) {
+        setChangelogHistory(res.history);
+      }
+    } catch {} finally {
+      loadingChangelogRef.current = false;
+      setLoadingChangelog(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (visible) {
       void refreshPasskeyStatus();
+      void preloadChangelogHistory();
     }
-  }, [visible, refreshPasskeyStatus]);
+  }, [visible, refreshPasskeyStatus, preloadChangelogHistory]);
 
   const handleLinkPasskey = async () => {
     if (passkeyBusy) return;
@@ -1720,15 +1739,12 @@ export function AccountSettingsScreen({
             bounciness="gentle"
             activeOpacity={0.78}
             style={styles.navRow}
-            onPress={async () => {
+            onPress={() => {
               Haptics.selectionAsync();
               const next = !changelogOpen;
               setChangelogOpen(next);
-              if (next) {
-                try {
-                  const m = await checkOtaUpdateApi();
-                  setManifest(m);
-                } catch {}
+              if (next && (!changelogHistory || changelogHistory.length === 0)) {
+                void preloadChangelogHistory();
               }
             }}
           >
@@ -1748,154 +1764,50 @@ export function AccountSettingsScreen({
 
           {changelogOpen ? (
             <View style={styles.changelogWrap}>
-              {(Array.isArray(manifest?.history) && manifest.history.length > 0
-                ? manifest.history
-                : [
-                    {
-                      versionCode: APP_VERSION_CODE,
-                      versionName: APP_VERSION,
-                      date: APP_RELEASE_DATE,
-                      title: 'Khắc Phục Lỗi Thoát Ứng Dụng Khi Khởi Động',
-                      changes: [
-                        'Khắc phục triệt để sự cố thoát ứng dụng ngay khi mở ở bản trước do thời điểm đăng ký tác vụ nền thông báo trên iOS',
-                        'Đảm bảo tính năng Thông báo tải xong ngoại tuyến và Thông báo Phim mới & Tập mới khởi động ổn định ngay từ lúc mở ứng dụng',
-                      ],
-                    },
-                    {
-                      versionCode: 57,
-                      versionName: '1.0.56',
-                      date: '29/11/2026',
-                      title: 'Thông Báo Tải Ngoại Tuyến & Phim Mới, Tập Mới',
-                      changes: [
-                        'Tự động gửi thông báo ngay lên màn hình khóa khi tải xong tập phim ngoại tuyến trong lúc bạn đang ở ngoài ứng dụng hoặc khóa máy',
-                        'Bổ sung mục Thông báo Phim mới & Tập mới kèm nút gửi thử trong Cài đặt để nhận tin khi hệ thống cập nhật phim chiếu rạp và tập phim mới',
-                        'Hỗ trợ chạm trực tiếp vào thông báo kèm ảnh bìa phim để mở nhanh trang Chi tiết phim hoặc tập phim đã tải',
-                      ],
-                    },
-                    {
-                      versionCode: 56,
-                      versionName: '1.0.55',
-                      date: '29/11/2026',
-                      title: 'Tinh Chỉnh Cài Đặt Ngoại Tuyến, Passkey & Thông Báo Sắp Công Chiếu',
-                      changes: [
-                        'Đặt mặc định Tải thêm tập tiếp theo là 2 tập khi người dùng chưa tùy chỉnh trước đó (vẫn giữ nguyên mức đã chọn nếu bạn đã tự thiết lập)',
-                        'Đổi biểu tượng hộp thoại thông báo Sắp công chiếu sang biểu tượng đồng hồ cát trực quan và phù hợp hơn',
-                        'Loại bỏ dòng Liên kết Passkey / Face ID bị trùng lặp trong mục Ứng dụng & Cập nhật ở màn hình Cài đặt',
-                      ],
-                    },
-                    {
-                      versionCode: 55,
-                      versionName: '1.0.54',
-                      date: '29/11/2026',
-                      title: 'Khắc Phục Hiển Thị Phụ Đề Khi Thu Nhỏ Khung Hình',
-                      changes: [
-                        'Khắc phục triệt để lỗi lớp phụ đề bị ẩn khi chuyển sang chế độ Thu nhỏ khung hình (cả khi bấm nút thu nhỏ trong trình phát lẫn khi vuốt ra màn hình chính)',
-                        'Đồng bộ kích hoạt phụ đề rõ nét với nền mờ dễ đọc cho tất cả máy chủ phát trực tuyến và các tập phim Xem ngoại tuyến',
-                        'Loại bỏ xung đột làm mất dữ liệu phụ đề tạm thời khi trình phát cập nhật thời lượng tập phim',
-                      ],
-                    },
-                    {
-                      versionCode: 54,
-                      versionName: '1.0.53',
-                      date: '29/11/2026',
-                      title: 'Thuyết Minh Bắt Nhịp Chuẩn, Khung Tải Dịu Mắt & Phụ Đề Ổn Định',
-                      changes: [
-                        'Nâng cấp tốc độ Giọng thuyết minh tự động điều chỉnh linh hoạt theo độ dài từng câu phụ đề ngay trên máy, đọc nhanh bắt kịp nhịp phim mà vẫn giữ giọng nói tự nhiên, không bị méo tiếng',
-                        'Hiển thị rõ trạng thái Sắp công chiếu và Dừng công chiếu trên thẻ phim cùng thông báo thân thiện khi chọn xem phim chưa mở chiếu',
-                        'Bổ sung thao tác kéo thanh trên bảng xem trước lên hết màn hình để mở mượt trang Chi tiết phim, giữ kiểu đóng gọn gàng và làm dịu nền khung tải gợi ý trên Trang chủ',
-                        'Tối ưu tải phụ đề trực tiếp nhanh và sạch hơn, tăng độ ổn định khi xem phim cũng như khi Thu nhỏ khung hình',
-                      ],
-                    },
-                    {
-                      versionCode: 53,
-                      versionName: '1.0.52',
-                      date: '28/11/2026',
-                      title: 'Đồng Bộ Khung Tải Gợi Ý & Chuyển Cảnh Trình Phát Mượt Mà',
-                      changes: [
-                        'Kéo ảnh bìa và đoạn giới thiệu trong bảng xem trước thông tin phim tràn đều sát mép bo tròn trên cùng với thanh kéo gọn gàng bên trong',
-                        'Khắc phục triệt để tình trạng kẹt ở khung tải gợi ý khi mở trang Chi tiết phim và đồng bộ vị trí khung tải trùng khớp từng phần nội dung',
-                        'Căn chỉnh đồng bộ hoàn toàn vị trí khung tải gợi ý trên Trang chủ khớp với bộ thẻ phim nổi bật và danh sách phim bên dưới',
-                        'Tối ưu trình tự mở trình phát phim: chuyển nền đen, xoay ngang hoàn chỉnh rồi mới hiện khung tải gợi ý và mờ dần nhẹ nhàng vào giao diện xem phim',
-                      ],
-                    },
-                    {
-                      versionCode: 50,
-                      versionName: '1.0.49',
-                      date: '28/11/2026',
-                      title: 'Hiệu Ứng Nảy Mượt Khi Chỉnh Thước Phụ Đề',
-                      changes: [
-                        'Khắc phục triệt để lỗi mất thanh chỉnh Kích cỡ chữ hoặc thanh Vị trí sau khi thả tay khỏi thanh kéo còn lại',
-                        'Bổ sung hiệu ứng nảy đàn hồi mượt mà khi các thanh công cụ và nền kính hiện trở lại lúc kết thúc thao tác chỉnh phụ đề',
-                      ],
-                    },
-                    {
-                      versionCode: 49,
-                      versionName: '1.0.48',
-                      date: '27/11/2026',
-                      title: 'Phụ Đề Thu Nhỏ Khung Hình Chuẩn Xác & Hiệu Ứng Kéo Thước Trong Suốt',
-                      changes: [
-                        'Khắc phục triệt để lỗi mất phụ đề khi chuyển sang chế độ Thu nhỏ khung hình cho cả nguồn trực tuyến lẫn phim đã tải về máy ở mọi định dạng, kể cả lúc đang tạm dừng',
-                        'Giữ nguyên đầy đủ các mốc phụ đề thương hiệu ở cạnh trên và tự động dàn đều hợp lý theo đúng thời lượng thực tế của từng bộ phim',
-                        'Bổ sung hiệu ứng tự động ẩn nền tối và các mục xung quanh khi kéo thước chỉnh Kích cỡ chữ, Vị trí, Độ trễ hoặc Kéo dài để quan sát phụ đề trực tiếp trên khung hình',
-                      ],
-                    },
-                    {
-                      versionCode: 48,
-                      versionName: '1.0.47',
-                      date: '27/11/2026',
-                      title: 'Thuyết Minh Tức Thì Không Độ Trễ & Thanh Âm Lượng Dễ Nhìn',
-                      changes: [
-                        'Nâng cấp cơ chế Giọng thuyết minh đọc tức thì theo phụ đề, loại bỏ hoàn toàn độ trễ khi bắt đầu câu thoại bằng cách nạp sẵn câu kế tiếp vào trình phát dự phòng',
-                        'Tự động nạp trước các lời thuyết minh sắp tới vào bộ nhớ máy và làm ấm trước dữ liệu âm thanh trên máy chủ giúp phát mượt mà ngay cả khi vừa mở tập hoặc tua nhanh',
-                        'Sắp xếp mục Chọn giọng đọc lên đầu bảng Giọng Thuyết Minh, đưa thanh Âm lượng thuyết minh xuống dưới cùng và chia xen kẽ các mốc phần trăm chẵn lên trên, lẻ xuống dưới tránh dính chữ',
-                      ],
-                    },
-                    {
-                      versionCode: 47,
-                      versionName: '1.0.46',
-                      date: '27/11/2026',
-                      title: 'Phụ Đề Thu Nhỏ Khung Hình, Gọn Nhãn Lưu Ý Tải Ngầm & Chi Tiết Bản Cập Nhật',
-                      changes: [
-                        'Khắc phục triệt để lỗi không hiện phụ đề khi xem ở chế độ Thu nhỏ khung hình cho cả luồng phát trực tuyến lẫn phim Phát từ máy',
-                        'Thu gọn cảnh báo lưu ý tải ngầm và bố trí gọn lên góc phải tiêu đề bảng Tải & Xem Ngoại Tuyến giúp danh sách tập rộng thoáng hơn',
-                        'Bổ sung đầy đủ nội dung chi tiết tính năng cho từng phiên bản trong mục Cài đặt → Có gì mới',
-                      ],
-                    },
-                    {
-                      versionCode: 46,
-                      versionName: '1.0.45',
-                      date: '27/11/2026',
-                      title: 'Đồng Bộ Chuyển Tập, Tự Động Tải Lại Ngoại Tuyến & Khung Hình Dọc Ổn Định',
-                      changes: [
-                        'Khắc phục lỗi chọn lại tập trước sau khi tự động chuyển tập bị phát nhầm hình ảnh của tập sau và sửa trạng thái danh sách máy chủ phát phim',
-                        'Giữ nguyên biểu tượng và tính năng Tải xuống khi mở lại ứng dụng và khôi phục phiên xem dở',
-                        'Tự động kích hoạt tiếp tục tải các tập Xem ngoại tuyến bị gián đoạn ngay khi có kết nối mạng trở lại hoặc khi quay lại ứng dụng',
-                        'Cố định khung hình dọc ổn định ngay từ lúc khởi động ứng dụng kể cả khi mở khóa xoay ngang điện thoại',
-                      ],
-                    },
-                  ]
-              ).map((h: any, hIdx: number) => {
-                const changeLines: string[] = Array.isArray(h?.changes)
-                  ? h.changes.filter((c: unknown) => typeof c === 'string' && c.trim().length > 0)
-                  : typeof h?.changelog === 'string' && h.changelog.trim()
-                    ? [h.changelog.trim()]
-                    : typeof h?.notes === 'string' && h.notes.trim()
-                      ? [h.notes.trim()]
-                      : [];
-                const verTitle = h?.title || h?.date || h?.releaseDate || 'Bản cập nhật';
-                return (
-                  <View key={`${h?.versionCode ?? hIdx}_${hIdx}`} style={styles.historyBox}>
-                    <Text style={styles.historyTitle}>
-                      v{h?.versionName || APP_VERSION} — {verTitle}
-                    </Text>
-                    {changeLines.map((c, idx) => (
-                      <Text key={idx} style={styles.historyLine}>
-                        • {c}
+              {loadingChangelog && (!changelogHistory || changelogHistory.length === 0) ? (
+                <View style={styles.changelogLoadingRow}>
+                  <ActivityIndicator size="small" color="rgba(255,255,255,0.72)" />
+                  <Text style={styles.historyLine}>Đang tải thông tin cập nhật...</Text>
+                </View>
+              ) : (
+                (changelogHistory && changelogHistory.length > 0
+                  ? changelogHistory
+                  : Array.isArray(manifest?.history) && manifest.history.length > 0
+                    ? manifest.history
+                    : [
+                        {
+                          versionCode: APP_VERSION_CODE,
+                          versionName: APP_VERSION,
+                          date: APP_RELEASE_DATE,
+                          title: 'Phiên bản hiện tại',
+                          changes: [
+                            'Không thể tải đầy đủ lịch sử bản cập nhật từ máy chủ. Vui lòng kiểm tra kết nối mạng và mở lại mục này.',
+                          ],
+                        },
+                      ]
+                ).map((h: any, hIdx: number) => {
+                  const changeLines: string[] = Array.isArray(h?.changes)
+                    ? h.changes.filter((c: unknown) => typeof c === 'string' && c.trim().length > 0)
+                    : typeof h?.changelog === 'string' && h.changelog.trim()
+                      ? [h.changelog.trim()]
+                      : typeof h?.notes === 'string' && h.notes.trim()
+                        ? [h.notes.trim()]
+                        : [];
+                  const verTitle = h?.title || h?.date || h?.releaseDate || 'Bản cập nhật';
+                  return (
+                    <View key={`${h?.versionCode ?? hIdx}_${hIdx}`} style={styles.historyBox}>
+                      <Text style={styles.historyTitle}>
+                        v{h?.versionName || APP_VERSION} — {verTitle}
                       </Text>
-                    ))}
-                  </View>
-                );
-              })}
+                      {changeLines.map((c, idx) => (
+                        <Text key={idx} style={styles.historyLine}>
+                          • {c}
+                        </Text>
+                      ))}
+                    </View>
+                  );
+                })
+              )}
             </View>
           ) : null}
         </GlassSurface>
@@ -2490,6 +2402,13 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     paddingBottom: 14,
     gap: 8,
+  },
+  changelogLoadingRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingVertical: 10,
+    paddingHorizontal: 6,
   },
   historyBox: {
     backgroundColor: 'rgba(255,255,255,0.05)',

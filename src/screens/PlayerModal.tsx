@@ -34,10 +34,16 @@ import { NativeSubtitleOverlay } from '../components/NativeSubtitleOverlay';
 import { OfflineDownloadSheet } from '../components/OfflineDownloadSheet';
 import { PlayerEpisodeListModal } from '../components/PlayerEpisodeListModal';
 import {
+  GeneralSubView,
   PlayerGeneralSettingsModal,
   PreloadVisualState,
   SleepTimerSettingValue,
 } from '../components/PlayerGeneralSettingsModal';
+import {
+  AUDIO_PRESET_META,
+  DEFAULT_AUDIO_PROFILES,
+  DEFAULT_VIDEO_COLOR_PROFILES,
+} from '../constants/mediaEnhancePresets';
 import { PlayerOverlayPanels, PlayerPanelType } from '../components/PlayerOverlayPanels';
 import { PlayerProxyModal } from '../components/PlayerProxyModal';
 import { PlayerServerPanelModal } from '../components/PlayerServerPanelModal';
@@ -127,6 +133,7 @@ import {
 } from '../services/subtitleService';
 import {
   EpisodeItem,
+  NativeAudioLiveState,
   OfflineDownloadItem,
   StreamResolvedData,
 } from '../types/models';
@@ -768,6 +775,15 @@ export function PlayerModal({
   const [subSettingsOpen, setSubSettingsOpen] = useState(false);
   const [subLivePreviewMode, setSubLivePreviewMode] = useState<'layout' | 'timing' | null>(null);
   const [generalSettingsOpen, setGeneralSettingsOpen] = useState(false);
+  const [generalSettingsInitialSubView, setGeneralSettingsInitialSubView] =
+    useState<GeneralSubView>('main');
+  const [liveAudioState, setLiveAudioState] = useState<NativeAudioLiveState>({
+    active: false,
+    engineMode: 'bypass',
+    route: 'speaker',
+    aiScene: 'balanced',
+    gainBoostDb: 0,
+  });
   const [offlineSheetOpen, setOfflineSheetOpen] = useState(false);
   const [castPopupOpen, setCastPopupOpen] = useState(false);
   const [infoPanel, setInfoPanel] = useState<PlayerPanelType>(null);
@@ -3561,6 +3577,8 @@ export function PlayerModal({
         fgStallTimerRef.current = null;
       }
       try {
+        (playerA as any)?.stopDvaAudioEngine?.();
+        (playerB as any)?.stopDvaAudioEngine?.();
         playerA.volume = 1;
         playerB.volume = 1;
         playerA.pause();
@@ -4543,6 +4561,94 @@ export function PlayerModal({
   const isContrastActive =
     settings.contrastLevel === 'Cao' || settings.contrastLevel === 'Rất cao';
 
+  const activeVideoColorProfile =
+    settings.videoColorProfiles?.[settings.contrastLevel] ??
+    DEFAULT_VIDEO_COLOR_PROFILES[settings.contrastLevel || 'Mặc định'];
+  const videoColorProfileJson = useMemo(
+    () => JSON.stringify(activeVideoColorProfile),
+    [activeVideoColorProfile]
+  );
+
+  const activeAudioPresetId = settings.audioPreset || 'tiktok';
+  const activeAudioProfile =
+    settings.audioProfiles?.[activeAudioPresetId] ??
+    DEFAULT_AUDIO_PROFILES[activeAudioPresetId];
+  const audioDspConfigJson = useMemo(
+    () =>
+      JSON.stringify({
+        enabled: Boolean(settings.audioEnhanceEnabled),
+        aiEnabled: Boolean(settings.audioAiEnabled),
+        aiStrength: settings.audioAiStrength || 'medium',
+        clarity: activeAudioProfile.clarity,
+        ambience: activeAudioProfile.ambience,
+        surround: activeAudioProfile.surround,
+        dynamicBoost: activeAudioProfile.dynamicBoost,
+        bassBoost: activeAudioProfile.bassBoost,
+        eq: activeAudioProfile.eq,
+      }),
+    [
+      settings.audioEnhanceEnabled,
+      settings.audioAiEnabled,
+      settings.audioAiStrength,
+      activeAudioProfile,
+    ]
+  );
+
+  // Sync native Audio DSP & AI Auto-Balance exclusively to the currently active player layer
+  useEffect(() => {
+    const activeP = (activeLayer === 'A' ? playerA : playerB) as any;
+    const inactiveP = (activeLayer === 'A' ? playerB : playerA) as any;
+    const offJson = '{"enabled":false}';
+    try {
+      if (typeof inactiveP?.setDvaAudioConfig === 'function') {
+        inactiveP.setDvaAudioConfig(offJson);
+      }
+      if (!visible) {
+        if (typeof activeP?.stopDvaAudioEngine === 'function') {
+          activeP.stopDvaAudioEngine();
+        }
+        return;
+      }
+      if (typeof activeP?.setDvaAudioConfig === 'function') {
+        activeP.setDvaAudioConfig(audioDspConfigJson);
+      }
+    } catch {}
+  }, [visible, activeLayer, audioDspConfigJson, playerA, playerB]);
+
+  useEffect(() => {
+    return () => {
+      try {
+        (playerA as any)?.stopDvaAudioEngine?.();
+        (playerB as any)?.stopDvaAudioEngine?.();
+      } catch {}
+    };
+  }, [playerA, playerB]);
+
+  // Poll live native Audio AI/Route telemetry ONLY while settings sheet is open
+  useEffect(() => {
+    if (!visible || !generalSettingsOpen) return;
+    const readTelemetry = () => {
+      try {
+        const activeP = (activeLayerRef.current === 'A' ? playerA : playerB) as any;
+        if (typeof activeP?.getDvaAudioState === 'function') {
+          const st = activeP.getDvaAudioState();
+          if (st && typeof st === 'object') {
+            setLiveAudioState({
+              active: Boolean(st.active),
+              engineMode: (st.engineMode || 'bypass') as NativeAudioLiveState['engineMode'],
+              route: (st.route || 'speaker') as NativeAudioLiveState['route'],
+              aiScene: (st.aiScene || 'balanced') as NativeAudioLiveState['aiScene'],
+              gainBoostDb: Number(st.gainBoostDb) || 0,
+            });
+          }
+        }
+      } catch {}
+    };
+    readTelemetry();
+    const iv = setInterval(readTelemetry, 450);
+    return () => clearInterval(iv);
+  }, [visible, generalSettingsOpen, playerA, playerB]);
+
   const isDownloadedNow = Boolean(
     matchedOfflineItem?.status === 'completed' || downloadingOfflineItem?.status === 'completed'
   );
@@ -4668,6 +4774,7 @@ export function PlayerModal({
             startsPictureInPictureAutomatically={activeLayer === 'A' && settings.pipEnabled}
             {...({
               contrastEnhance: isContrastActive,
+              videoColorProfileJson,
               pipSubLang: pipSubLangProp,
               pipSubCuesJson,
             } as any)}
@@ -4706,6 +4813,7 @@ export function PlayerModal({
             startsPictureInPictureAutomatically={activeLayer === 'B' && settings.pipEnabled}
             {...({
               contrastEnhance: isContrastActive,
+              videoColorProfileJson,
               pipSubLang: pipSubLangProp,
               pipSubCuesJson,
             } as any)}
@@ -4735,10 +4843,7 @@ export function PlayerModal({
           ]}
         />
 
-        {/* Low contrast softening scrim when contrastLevel === 'Thấp' */}
-        {settings.contrastLevel === 'Thấp' ? (
-          <View pointerEvents="none" style={styles.lowContrastScrim} />
-        ) : null}
+        {/* Real-time GPU color filters handle Thấp -> Rất cao directly inside Metal overlay */}
 
         {/* Interactive video touch surface (tap toggle HUD, double-tap seek, press & hold fast forward) */}
         <Pressable
@@ -5069,6 +5174,7 @@ export function PlayerModal({
                     onPress={() => {
                       Haptics.selectionAsync();
                       clearHudTimer();
+                      setGeneralSettingsInitialSubView('main');
                       setGeneralSettingsOpen(true);
                     }}
                   >
@@ -5105,6 +5211,38 @@ export function PlayerModal({
                   name="contrast"
                   size={20}
                   color={isContrastActive ? '#FF3B4E' : '#FFFFFF'}
+                />
+              </BouncyButton>
+
+              <BouncyButton
+                pressScale={0.86}
+                style={styles.sideBtn}
+                onPress={() => {
+                  Haptics.selectionAsync();
+                  clearHudTimer();
+                  setGeneralSettingsInitialSubView('audio');
+                  setGeneralSettingsOpen(true);
+                }}
+                onLongPress={() => {
+                  Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+                  const next = !settings.audioEnhanceEnabled;
+                  void updateSetting('audioEnhanceEnabled', next);
+                  const presetLbl =
+                    AUDIO_PRESET_META.find((p) => p.id === (settings.audioPreset || 'tiktok'))
+                      ?.label ?? 'TikTok Sôi Động';
+                  showToast(
+                    next ? `Đã bật Âm thanh · ${presetLbl}` : 'Đã tắt Hiệu ứng âm thanh',
+                    undefined,
+                    'info',
+                    { family: 'ionicons', name: 'musical-notes', color: '#FF3B4E' }
+                  );
+                  showHudWithTimer();
+                }}
+              >
+                <Ionicons
+                  name="musical-notes"
+                  size={19}
+                  color={settings.audioEnhanceEnabled ? '#FF3B4E' : '#FFFFFF'}
                 />
               </BouncyButton>
 
@@ -5978,13 +6116,16 @@ export function PlayerModal({
 
         <PlayerGeneralSettingsModal
           visible={generalSettingsOpen}
+          initialSubView={generalSettingsInitialSubView}
           onClose={() => {
             setGeneralSettingsOpen(false);
+            setGeneralSettingsInitialSubView('main');
             showHudWithTimer();
           }}
           preloadState={currentNextEpisode ? preloadState : 'no_data'}
           sleepTimerValue={sleepTimerValue}
           sleepSecondsLeft={sleepSecondsLeft}
+          liveAudioState={liveAudioState}
           onSelectSleepTimer={(val) => {
             setSleepTimerValue(val);
             const sleepIcon: WaterDropToastIcon = {
@@ -6283,7 +6424,7 @@ const styles = StyleSheet.create({
   },
   rightSideCapsule: {
     position: 'absolute',
-    top: '29%',
+    top: '24%',
     paddingVertical: 6,
     paddingHorizontal: 5,
     gap: 6,

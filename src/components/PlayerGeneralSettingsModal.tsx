@@ -1,5 +1,7 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Animated,
+  Easing,
   Modal,
   Pressable,
   ScrollView,
@@ -16,33 +18,58 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AppAlertInlineHost, showAppAlert } from './AppAlertModal';
 import { BouncyButton } from './BouncyButton';
 import { GlassSurface, WaterDropPopupView } from './GlassSurface';
+import { IosRulerSlider } from './IosRulerSlider';
+import { PlayerAudioSettingsView } from './PlayerAudioSettingsView';
 import { COLORS } from '../constants/config';
+import {
+  AUDIO_PRESET_META,
+  CONTRAST_PRESET_META,
+  DEFAULT_AUDIO_PROFILES,
+  DEFAULT_VIDEO_COLOR_PROFILES,
+  isAudioProfileModified,
+  isVideoColorProfileModified,
+  VIDEO_COLOR_SLIDERS,
+} from '../constants/mediaEnhancePresets';
 import { useSettings } from '../context/SettingsContext';
-import { ContrastLevelOption, HoldSeekSpeedOption } from '../types/models';
+import {
+  ContrastLevelOption,
+  HoldSeekSpeedOption,
+  NativeAudioLiveState,
+  VideoColorProfile,
+} from '../types/models';
 
 export type PreloadVisualState = 'idle' | 'loading' | 'ready' | 'failed' | 'no_data';
 
 export type SleepTimerSettingValue = number | 'end_of_episode' | null;
 
+export type GeneralSubView =
+  | 'main'
+  | 'contrast'
+  | 'audio'
+  | 'hold_speed'
+  | 'sleep_timer'
+  | 'next_delay';
+
 interface PlayerGeneralSettingsModalProps {
   visible: boolean;
+  initialSubView?: GeneralSubView;
   onClose: () => void;
   preloadState: PreloadVisualState;
   sleepTimerValue: SleepTimerSettingValue;
   sleepSecondsLeft: number | null;
+  liveAudioState?: NativeAudioLiveState;
   onSelectSleepTimer: (val: SleepTimerSettingValue) => void;
   onReloadPlayer: () => void;
   onOpenCast: () => void;
 }
 
-type GeneralSubView = 'main' | 'contrast' | 'hold_speed' | 'sleep_timer' | 'next_delay';
-
-const CONTRAST_OPTIONS: { value: ContrastLevelOption; desc: string }[] = [
-  { value: 'Thấp', desc: 'Dịu mắt khi xem ban đêm trong phòng tối' },
-  { value: 'Mặc định', desc: 'Cân bằng màu sắc nguyên bản của bộ phim' },
-  { value: 'Cao', desc: 'Tăng độ sắc nét và chiều sâu khung hình' },
-  { value: 'Rất cao', desc: 'Tối đa độ nổi khối và chi tiết vùng tối' },
-];
+const DEFAULT_LIVE_AUDIO_STATE: NativeAudioLiveState = {
+  active: false,
+  engineMode: 'bypass',
+  route: 'speaker',
+  aiScene: 'balanced',
+  gainBoostDb: 0,
+};
 
 const HOLD_SPEED_OPTIONS: HoldSeekSpeedOption[] = [0.5, 1, 1.25, 1.5, 2];
 
@@ -93,10 +120,12 @@ function formatViDateTime(now: Date): { time: string; date: string } {
  */
 export function PlayerGeneralSettingsModal({
   visible,
+  initialSubView = 'main',
   onClose,
   preloadState,
   sleepTimerValue,
   sleepSecondsLeft,
+  liveAudioState = DEFAULT_LIVE_AUDIO_STATE,
   onSelectSleepTimer,
   onReloadPlayer,
   onOpenCast,
@@ -104,22 +133,66 @@ export function PlayerGeneralSettingsModal({
   const insets = useSafeAreaInsets();
   const { width: winWidth, height: winHeight } = useWindowDimensions();
   const isLandscape = winWidth > winHeight;
-  const { settings, updateSetting } = useSettings();
+  const {
+    settings,
+    updateSetting,
+    updateVideoColorParam,
+    resetVideoColorPreset,
+    resetAudioPreset,
+  } = useSettings();
 
-  const [subView, setSubView] = useState<GeneralSubView>('main');
+  const [subView, setSubView] = useState<GeneralSubView>(initialSubView);
   const [searchQuery, setSearchQuery] = useState('');
   const [clockNow, setClockNow] = useState(() => new Date());
+  const [activeColorScrubKey, setActiveColorScrubKey] = useState<keyof VideoColorProfile | null>(
+    null
+  );
+  const chromeAnim = useRef(new Animated.Value(1)).current;
 
   useEffect(() => {
     if (!visible) {
       setSubView('main');
       setSearchQuery('');
+      setActiveColorScrubKey(null);
+      chromeAnim.setValue(1);
       return;
     }
+    setSubView(initialSubView);
+    setActiveColorScrubKey(null);
+    chromeAnim.setValue(1);
     setClockNow(new Date());
     const iv = setInterval(() => setClockNow(new Date()), 1000);
     return () => clearInterval(iv);
-  }, [visible]);
+  }, [visible, initialSubView, chromeAnim]);
+
+  useEffect(() => {
+    const isScrubbingColor = subView === 'contrast' && activeColorScrubKey !== null;
+    Animated.timing(chromeAnim, {
+      toValue: isScrubbingColor ? 0 : 1,
+      duration: isScrubbingColor ? 150 : 210,
+      easing: isScrubbingColor ? Easing.out(Easing.cubic) : Easing.inOut(Easing.cubic),
+      useNativeDriver: false,
+    }).start();
+  }, [subView, activeColorScrubKey, chromeAnim]);
+
+  const activeColorLevel: ContrastLevelOption = settings.contrastLevel || 'Mặc định';
+  const activeColorProfile: VideoColorProfile =
+    settings.videoColorProfiles?.[activeColorLevel] ??
+    DEFAULT_VIDEO_COLOR_PROFILES[activeColorLevel];
+  const activeColorDefaults: VideoColorProfile = DEFAULT_VIDEO_COLOR_PROFILES[activeColorLevel];
+  const isColorPresetModified = isVideoColorProfileModified(activeColorLevel, activeColorProfile);
+
+  const activeAudioPresetId = settings.audioPreset || 'tiktok';
+  const activeAudioProfile =
+    settings.audioProfiles?.[activeAudioPresetId] ?? DEFAULT_AUDIO_PROFILES[activeAudioPresetId];
+  const isAudioPresetModified = isAudioProfileModified(activeAudioPresetId, activeAudioProfile);
+  const audioPresetLabel =
+    AUDIO_PRESET_META.find((p) => p.id === activeAudioPresetId)?.label ?? 'TikTok Sôi Động';
+  const audioSummaryValue = !settings.audioEnhanceEnabled
+    ? 'Tắt'
+    : settings.audioAiEnabled
+      ? `${audioPresetLabel} · AI`
+      : audioPresetLabel;
 
   const dt = formatViDateTime(clockNow);
 
@@ -154,20 +227,36 @@ export function PlayerGeneralSettingsModal({
   const sections = useMemo<{ header: string; rows: GroupedRowItem[] }[]>(
     () => [
       {
-        header: 'HÌNH ẢNH & HIỂN THỊ',
+        header: 'HÌNH ẢNH & ÂM THANH',
         rows: [
           {
             id: 'contrast',
             icon: 'contrast-outline',
             badgeColor: '#5E5CE6',
             title: 'Độ tương phản hình ảnh',
-            subtitle: 'Tinh chỉnh sắc nét & dải tối sáng',
-            keywords: 'tuong phan sac net mau hinh anh',
+            subtitle: 'Chỉnh 6 dải màu: sáng, tối, tương phản, ấm, nét',
+            keywords: 'tuong phan sac net mau hinh anh do sang vung toi do tuoi do am',
             kind: 'nav',
-            valueText: settings.contrastLevel,
+            valueText: isColorPresetModified
+              ? `${settings.contrastLevel} · Tùy chỉnh`
+              : settings.contrastLevel,
             onPress: () => {
               Haptics.selectionAsync();
               setSubView('contrast');
+            },
+          },
+          {
+            id: 'audio',
+            icon: 'musical-notes-outline',
+            badgeColor: '#FF2D55',
+            title: 'Âm thanh & Hiệu ứng',
+            subtitle: 'Trong trẻo, vòm 3D, bass mạnh, EQ 9 dải & AI',
+            keywords: 'am thanh hieu ung bass eq ai tiktok trong treo am thanh vom tang dong',
+            kind: 'nav',
+            valueText: audioSummaryValue,
+            onPress: () => {
+              Haptics.selectionAsync();
+              setSubView('audio');
             },
           },
           {
@@ -352,6 +441,8 @@ export function PlayerGeneralSettingsModal({
       settings,
       preloadBadge,
       sleepStatusLabel,
+      isColorPresetModified,
+      audioSummaryValue,
       updateSetting,
       onClose,
       onOpenCast,
@@ -411,6 +502,7 @@ export function PlayerGeneralSettingsModal({
     const map: Record<GeneralSubView, string> = {
       main: 'Cài đặt trình phát',
       contrast: 'Độ Tương Phản',
+      audio: 'Âm Thanh & Hiệu Ứng',
       hold_speed: 'Tốc Độ Giữ Tua',
       sleep_timer: 'Hẹn Giờ Tắt Phim',
       next_delay: 'Chờ Chuyển Tập',
@@ -420,40 +512,118 @@ export function PlayerGeneralSettingsModal({
 
   const renderContent = () => {
     if (subView === 'contrast') {
+      const activeMeta =
+        CONTRAST_PRESET_META.find((m) => m.value === activeColorLevel) ?? CONTRAST_PRESET_META[1];
       return (
         <ScrollView
           style={styles.scrollBleed}
           showsVerticalScrollIndicator={false}
-          contentContainerStyle={{ paddingHorizontal: 18, paddingTop: 6, paddingBottom: 10 }}
+          contentContainerStyle={{ paddingHorizontal: 18, paddingTop: 4, paddingBottom: 14 }}
         >
-          <View style={styles.insetGroup}>
-            {CONTRAST_OPTIONS.map((opt, idx) => {
-              const selected = settings.contrastLevel === opt.value;
-              return (
-                <React.Fragment key={opt.value}>
-                  {idx > 0 ? <View style={styles.rowDividerPlain} /> : null}
+          {/* Top 4 Preset Modes Bar (fades out while scrubbing any slider for live video preview) */}
+          <Animated.View style={[styles.colorPresetHeaderBlock, { opacity: chromeAnim }]}>
+            <View style={styles.colorPresetSegmentRow}>
+              {CONTRAST_PRESET_META.map((opt) => {
+                const selected = activeColorLevel === opt.value;
+                return (
                   <BouncyButton
+                    key={opt.value}
                     bounciness="gentle"
-                    activeOpacity={0.78}
-                    style={styles.subOptionRow}
+                    style={[styles.colorPresetPill, selected && styles.colorPresetPillActive]}
                     onPress={() => {
                       Haptics.selectionAsync();
                       void updateSetting('contrastLevel', opt.value);
                     }}
                   >
-                    <View style={{ flex: 1 }}>
-                      <Text style={styles.rowTitle}>{opt.value}</Text>
-                      <Text style={styles.rowSubtitle}>{opt.desc}</Text>
-                    </View>
-                    {selected ? (
-                      <Ionicons name="checkmark" size={20} color={COLORS.accent} />
-                    ) : null}
+                    <Text
+                      style={[
+                        styles.colorPresetPillTxt,
+                        selected && styles.colorPresetPillTxtActive,
+                      ]}
+                      numberOfLines={1}
+                    >
+                      {opt.shortLabel}
+                    </Text>
                   </BouncyButton>
-                </React.Fragment>
-              );
-            })}
-          </View>
+                );
+              })}
+            </View>
+            <View style={styles.colorPresetDescRow}>
+              <Text style={styles.colorPresetDescTxt} numberOfLines={1}>
+                {activeMeta.desc}
+              </Text>
+              {isColorPresetModified ? (
+                <BouncyButton
+                  style={styles.colorInlineResetPill}
+                  onPress={() => {
+                    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                    void resetVideoColorPreset(activeColorLevel);
+                  }}
+                >
+                  <Feather name="rotate-ccw" size={11} color="#FFFFFF" />
+                  <Text style={styles.colorInlineResetTxt}>Mặc định</Text>
+                </BouncyButton>
+              ) : null}
+            </View>
+          </Animated.View>
+
+          {/* 6 Live GPU Color Rulers */}
+          {VIDEO_COLOR_SLIDERS.map((slider) => {
+            const val = activeColorProfile[slider.key];
+            const defVal = activeColorDefaults[slider.key];
+            const isThisActive = activeColorScrubKey === slider.key;
+            const formattedVal =
+              slider.key === 'sharpness'
+                ? `${val}`
+                : `${val > 0 ? '+' : ''}${val}`;
+            return (
+              <Animated.View
+                key={`${activeColorLevel}_${slider.key}`}
+                style={{
+                  opacity: isThisActive ? 1 : chromeAnim,
+                }}
+              >
+                <IosRulerSlider
+                  label={slider.label}
+                  value={val}
+                  min={slider.min}
+                  max={slider.max}
+                  step={slider.step}
+                  majorStep={slider.majorStep}
+                  defaultValue={defVal}
+                  valueText={formattedVal}
+                  formatTickLabel={(v) =>
+                    slider.key === 'sharpness' ? `${v}` : v > 0 ? `+${v}` : `${v}`
+                  }
+                  accentColor={slider.accentColor}
+                  tickSpacing={12}
+                  onChange={(nextVal) =>
+                    updateVideoColorParam(activeColorLevel, slider.key, nextVal)
+                  }
+                  onReset={() => {
+                    Haptics.selectionAsync();
+                    updateVideoColorParam(activeColorLevel, slider.key, defVal);
+                  }}
+                  onInteractionStart={() => setActiveColorScrubKey(slider.key)}
+                  onInteractionEnd={() =>
+                    setActiveColorScrubKey((cur) => (cur === slider.key ? null : cur))
+                  }
+                />
+              </Animated.View>
+            );
+          })}
         </ScrollView>
+      );
+    }
+
+    if (subView === 'audio') {
+      return (
+        <PlayerAudioSettingsView
+          liveAudioState={liveAudioState}
+          onResetCurrentPreset={() => {
+            void resetAudioPreset(activeAudioPresetId);
+          }}
+        />
       );
     }
 
@@ -645,6 +815,20 @@ export function PlayerGeneralSettingsModal({
     );
   };
 
+  const showHeaderResetBtn = subView === 'contrast' || subView === 'audio';
+  const isHeaderResetHighlighted =
+    (subView === 'contrast' && isColorPresetModified) ||
+    (subView === 'audio' && isAudioPresetModified);
+
+  const handleHeaderResetPress = () => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    if (subView === 'contrast') {
+      void resetVideoColorPreset(activeColorLevel);
+    } else if (subView === 'audio') {
+      void resetAudioPreset(activeAudioPresetId);
+    }
+  };
+
   return (
     <Modal
       visible={visible}
@@ -655,6 +839,13 @@ export function PlayerGeneralSettingsModal({
       onRequestClose={onClose}
     >
       <View style={styles.backdrop}>
+        <Animated.View
+          pointerEvents="none"
+          style={[
+            StyleSheet.absoluteFill,
+            { backgroundColor: 'rgba(0, 0, 0, 0.42)', opacity: chromeAnim },
+          ]}
+        />
         <Pressable style={StyleSheet.absoluteFill} onPress={onClose} />
 
         <WaterDropPopupView visible={visible} from="center">
@@ -662,15 +853,17 @@ export function PlayerGeneralSettingsModal({
             variant="liquid"
             radius={40}
             intensity={28}
+            backgroundOpacity={chromeAnim}
             style={[styles.sheetCard, { width: cardWidth, height: cardHeight }]}
           >
             <View style={styles.inner}>
-              <View style={styles.header}>
+              <Animated.View style={[styles.header, { opacity: chromeAnim }]}>
                 {subView !== 'main' ? (
                   <BouncyButton
                     style={styles.iconCircleBtn}
                     onPress={() => {
                       Haptics.selectionAsync();
+                      setActiveColorScrubKey(null);
                       setSubView('main');
                     }}
                   >
@@ -684,16 +877,33 @@ export function PlayerGeneralSettingsModal({
 
                 <Text style={styles.headerTitle}>{renderSubViewTitle()}</Text>
 
-                <BouncyButton
-                  style={styles.iconCircleBtn}
-                  onPress={() => {
-                    Haptics.selectionAsync();
-                    onClose();
-                  }}
-                >
-                  <Ionicons name="close" size={19} color="#FFFFFF" />
-                </BouncyButton>
-              </View>
+                <View style={styles.headerRightGroup}>
+                  {showHeaderResetBtn ? (
+                    <BouncyButton
+                      style={[
+                        styles.iconCircleBtn,
+                        isHeaderResetHighlighted && styles.iconCircleBtnAccent,
+                      ]}
+                      onPress={handleHeaderResetPress}
+                    >
+                      <Feather
+                        name="rotate-ccw"
+                        size={15}
+                        color={isHeaderResetHighlighted ? '#FFFFFF' : 'rgba(255,255,255,0.68)'}
+                      />
+                    </BouncyButton>
+                  ) : null}
+                  <BouncyButton
+                    style={styles.iconCircleBtn}
+                    onPress={() => {
+                      Haptics.selectionAsync();
+                      onClose();
+                    }}
+                  >
+                    <Ionicons name="close" size={19} color="#FFFFFF" />
+                  </BouncyButton>
+                </View>
+              </Animated.View>
 
               {renderContent()}
             </View>
@@ -708,7 +918,7 @@ export function PlayerGeneralSettingsModal({
 const styles = StyleSheet.create({
   backdrop: {
     flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.42)',
+    backgroundColor: 'transparent',
     alignItems: 'center',
     justifyContent: 'center',
     padding: 12,
@@ -892,6 +1102,77 @@ const styles = StyleSheet.create({
   choiceChipTxt: {
     color: '#FFFFFF',
     fontSize: 13.5,
+    fontWeight: '700',
+  },
+  headerRightGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  iconCircleBtnAccent: {
+    backgroundColor: 'rgba(229, 9, 20, 0.38)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 59, 78, 0.65)',
+  },
+  colorPresetHeaderBlock: {
+    marginBottom: 12,
+    gap: 7,
+  },
+  colorPresetSegmentRow: {
+    flexDirection: 'row',
+    padding: 3.5,
+    borderRadius: 18,
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+    gap: 4,
+  },
+  colorPresetPill: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 8,
+    paddingHorizontal: 4,
+    borderRadius: 14,
+  },
+  colorPresetPillActive: {
+    backgroundColor: 'rgba(229, 9, 20, 0.34)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 59, 78, 0.72)',
+  },
+  colorPresetPillTxt: {
+    color: 'rgba(255, 255, 255, 0.64)',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  colorPresetPillTxtActive: {
+    color: '#FFFFFF',
+    fontWeight: '800',
+  },
+  colorPresetDescRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingHorizontal: 4,
+  },
+  colorPresetDescTxt: {
+    flex: 1,
+    color: 'rgba(255, 255, 255, 0.56)',
+    fontSize: 11.5,
+  },
+  colorInlineResetPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 9,
+    paddingVertical: 3.5,
+    borderRadius: 99,
+    backgroundColor: 'rgba(229, 9, 20, 0.25)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 59, 78, 0.55)',
+  },
+  colorInlineResetTxt: {
+    color: '#FFFFFF',
+    fontSize: 10.5,
     fontWeight: '700',
   },
 });

@@ -1,12 +1,14 @@
 const fs = require('fs');
 const path = require('path');
 const { withDangerousMod } = require('expo/config-plugins');
+const { DVA_AUDIO_DSP_SWIFT } = require('./dvaIosAudioDspSwift');
 
 const SWIFT_PATCH_MARKER = 'DVA_NATIVE_PROXY_PATCHED';
 const OBJC_PATCH_MARKER = 'DVA_NATIVE_PROXY_WEBVIEW_PATCHED';
-const VIDEO_MODULE_PATCH_MARKER = 'DVA_IOS_VIDEO_CONTRAST_MODULE_V1';
-const VIDEO_VIEW_PATCH_MARKER = 'DVA_IOS_VIDEO_CONTRAST_VIEW_V1';
+const VIDEO_MODULE_PATCH_MARKER = 'DVA_IOS_VIDEO_CONTRAST_MODULE_V2';
+const VIDEO_VIEW_PATCH_MARKER = 'DVA_IOS_VIDEO_CONTRAST_VIEW_V2';
 const VIDEO_PLAYER_ITEM_PATCH_MARKER = 'DVA_IOS_VIDEO_ITEM_TX3G_V1';
+const VIDEO_PLAYER_AUDIO_PATCH_MARKER = 'DVA_IOS_VIDEO_PLAYER_AUDIO_V2';
 const ORIENTATION_CONTROLLER_PATCH_MARKER = 'DVA_IOS_PIP_DELEGATE_FORWARD_V1';
 
 function applyExpoFetchModulePatch(sourceText) {
@@ -4054,6 +4056,38 @@ function applyExpoVideoModulePatch(sourceText) {
         #else
         return ["x": 0.5, "mode": "none", "count": 0, "seq": 0, "ts": 0.0, "stage": "unsupported", "aspect": 0.0, "transition": "follow"]
         #endif
+      }
+
+      Function("setDvaAudioConfig") { (player: VideoPlayer, configJson: String) in
+        #if !os(tvOS)
+        if Thread.isMainThread {
+          player.setDvaAudioConfig(configJson)
+        } else {
+          DispatchQueue.main.async {
+            player.setDvaAudioConfig(configJson)
+          }
+        }
+        #endif
+      }
+
+      Function("stopDvaAudioEngine") { (player: VideoPlayer) in
+        #if !os(tvOS)
+        if Thread.isMainThread {
+          player.stopDvaAudioEngine()
+        } else {
+          DispatchQueue.main.async {
+            player.stopDvaAudioEngine()
+          }
+        }
+        #endif
+      }
+
+      Function("getDvaAudioState") { (player: VideoPlayer) -> [String: Any] in
+        #if !os(tvOS)
+        return player.getDvaAudioState()
+        #else
+        return ["active": false, "engineMode": "bypass", "route": "speaker", "aiScene": "balanced", "gainBoostDb": 0.0]
+        #endif
       }`
   );
 
@@ -4065,6 +4099,12 @@ function applyExpoVideoModulePatch(sourceText) {
       Prop("contrastEnhance") { (view, enabled: Bool?) in
         #if !os(tvOS)
         view.contrastEnhance = enabled ?? false
+        #endif
+      }
+
+      Prop("videoColorProfileJson") { (view, json: String?) in
+        #if !os(tvOS)
+        view.videoColorProfileJson = json ?? ""
         #endif
       }
 
@@ -4887,6 +4927,57 @@ internal final class DvaFaceGimbalTracker: NSObject, @unchecked Sendable {
 #endif
 
 #if !os(tvOS) && canImport(MetalKit)
+private struct DvaColorGradeParams: Equatable, Sendable {
+  var brightness: Double = 0.0 // -50..+50
+  var shadows: Double = 0.0    // -50..+50
+  var contrast: Double = 0.0   // -50..+50
+  var vibrance: Double = 0.0   // -50..+50
+  var warmth: Double = 0.0     // -50..+50
+  var sharpness: Double = 0.0  // 0..100
+
+  var isNeutral: Bool {
+    return abs(brightness) < 0.05 &&
+      abs(shadows) < 0.05 &&
+      abs(contrast) < 0.05 &&
+      abs(vibrance) < 0.05 &&
+      abs(warmth) < 0.05 &&
+      sharpness < 0.05
+  }
+
+  static let legacyEnhance = DvaColorGradeParams(
+    brightness: 3.0,
+    shadows: -4.0,
+    contrast: 16.0,
+    vibrance: 10.0,
+    warmth: 0.0,
+    sharpness: 32.0
+  )
+
+  static func parse(json: String) -> DvaColorGradeParams? {
+    let trimmed = json.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty,
+          let data = trimmed.data(using: .utf8),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+      return nil
+    }
+    func num(_ key: String, _ lo: Double, _ hi: Double) -> Double {
+      let v: Double
+      if let n = obj[key] as? NSNumber { v = n.doubleValue }
+      else if let s = obj[key] as? String, let d = Double(s) { v = d }
+      else { return 0.0 }
+      return v.isFinite ? max(lo, min(hi, v)) : 0.0
+    }
+    return DvaColorGradeParams(
+      brightness: num("brightness", -50.0, 50.0),
+      shadows: num("shadows", -50.0, 50.0),
+      contrast: num("contrast", -50.0, 50.0),
+      vibrance: num("vibrance", -50.0, 50.0),
+      warmth: num("warmth", -50.0, 50.0),
+      sharpness: num("sharpness", 0.0, 100.0)
+    )
+  }
+}
+
 private final class DvaDisplayLinkProxy: NSObject {
   weak var target: DvaVideoContrastOverlayView?
   init(target: DvaVideoContrastOverlayView) {
@@ -4906,7 +4997,20 @@ private final class DvaVideoContrastOverlayView: MTKView {
   private weak var observedPlayer: AVPlayer?
   private weak var attachedItem: AVPlayerItem?
   private var currentItemObserver: NSKeyValueObservation?
+  private var lastPixelBuffer: CVPixelBuffer? = nil
+  private var needsForceRedraw: Bool = false
   weak var ownerPlayerViewController: AVPlayerViewController?
+
+  var colorGrade: DvaColorGradeParams = .legacyEnhance {
+    didSet {
+      if oldValue != colorGrade {
+        needsForceRedraw = true
+        if isEnabled && !isInPictureInPicture {
+          stepFrame()
+        }
+      }
+    }
+  }
 
   var isEnabled: Bool = false {
     didSet {
@@ -5003,6 +5107,7 @@ private final class DvaVideoContrastOverlayView: MTKView {
       item.remove(output)
     }
     videoOutput = nil
+    lastPixelBuffer = nil
   }
 
   private func updateActiveState() {
@@ -5016,6 +5121,7 @@ private final class DvaVideoContrastOverlayView: MTKView {
         displayLinkProxy = proxy
         displayLink = dl
       }
+      needsForceRedraw = true
       stepFrame()
     } else {
       displayLink?.invalidate()
@@ -5028,30 +5134,63 @@ private final class DvaVideoContrastOverlayView: MTKView {
 
   private func applyContrastFilters(to input: CIImage) -> CIImage {
     let extent = input.extent
+    let g = colorGrade
+    if g.isNeutral {
+      return input
+    }
     var working = input.clampedToExtent()
 
-    if let tone = CIFilter(name: "CIToneCurve") {
+    // 1. Warmth / Color Temperature (positive = warm amber, negative = cool blue)
+    if abs(g.warmth) >= 0.1, let temp = CIFilter(name: "CITemperatureAndTint") {
+      temp.setValue(working, forKey: kCIInputImageKey)
+      temp.setValue(CIVector(x: 6500.0 + g.warmth * 44.0, y: g.warmth * 0.25), forKey: "inputNeutral")
+      temp.setValue(CIVector(x: 6500.0, y: 0.0), forKey: "inputTargetNeutral")
+      if let out = temp.outputImage { working = out }
+    }
+
+    // 2. Shadows detail recovery / deepening
+    if abs(g.shadows) >= 0.1, let hs = CIFilter(name: "CIHighlightShadowAdjust") {
+      hs.setValue(working, forKey: kCIInputImageKey)
+      hs.setValue(max(-1.0, min(1.0, g.shadows / 50.0)), forKey: "inputShadowAmount")
+      hs.setValue(1.0, forKey: "inputHighlightAmount")
+      if let out = hs.outputImage { working = out }
+    }
+
+    // 3. Cinematic S-curve reinforcement for positive contrast
+    if g.contrast > 6.0, let tone = CIFilter(name: "CIToneCurve") {
+      let k = min(1.0, (g.contrast - 6.0) / 44.0)
       tone.setValue(working, forKey: kCIInputImageKey)
       tone.setValue(CIVector(x: 0.0, y: 0.0), forKey: "inputPoint0")
-      tone.setValue(CIVector(x: 0.25, y: 0.22), forKey: "inputPoint1")
-      tone.setValue(CIVector(x: 0.5, y: 0.51), forKey: "inputPoint2")
-      tone.setValue(CIVector(x: 0.75, y: 0.78), forKey: "inputPoint3")
+      tone.setValue(CIVector(x: 0.25, y: 0.25 - 0.036 * k), forKey: "inputPoint1")
+      tone.setValue(CIVector(x: 0.5, y: 0.5 + 0.012 * k), forKey: "inputPoint2")
+      tone.setValue(CIVector(x: 0.75, y: 0.75 + 0.036 * k), forKey: "inputPoint3")
       tone.setValue(CIVector(x: 1.0, y: 1.0), forKey: "inputPoint4")
       if let out = tone.outputImage { working = out }
     }
 
-    if let color = CIFilter(name: "CIColorControls") {
-      color.setValue(working, forKey: kCIInputImageKey)
-      color.setValue(1.09, forKey: kCIInputContrastKey)
-      color.setValue(1.07, forKey: kCIInputSaturationKey)
-      color.setValue(0.012, forKey: kCIInputBrightnessKey)
-      if let out = color.outputImage { working = out }
+    // 4. Brightness, Contrast & gentle saturation balance
+    if abs(g.brightness) >= 0.1 || abs(g.contrast) >= 0.1 || abs(g.vibrance) >= 0.1 {
+      if let color = CIFilter(name: "CIColorControls") {
+        color.setValue(working, forKey: kCIInputImageKey)
+        color.setValue(max(0.45, min(1.65, 1.0 + g.contrast / 115.0)), forKey: kCIInputContrastKey)
+        color.setValue(max(0.45, min(1.45, 1.0 + g.vibrance / 220.0)), forKey: kCIInputSaturationKey)
+        color.setValue(max(-0.28, min(0.28, g.brightness / 210.0)), forKey: kCIInputBrightnessKey)
+        if let out = color.outputImage { working = out }
+      }
     }
 
-    if let sharpen = CIFilter(name: "CISharpenLuminance") {
+    // 5. Vibrance (skin-tone preserving vividness)
+    if abs(g.vibrance) >= 0.1, let vib = CIFilter(name: "CIVibrance") {
+      vib.setValue(working, forKey: kCIInputImageKey)
+      vib.setValue(max(-1.0, min(1.0, g.vibrance / 55.0)), forKey: "inputAmount")
+      if let out = vib.outputImage { working = out }
+    }
+
+    // 6. Luminance Sharpness
+    if g.sharpness >= 0.5, let sharpen = CIFilter(name: "CISharpenLuminance") {
       sharpen.setValue(working, forKey: kCIInputImageKey)
-      sharpen.setValue(0.45, forKey: kCIInputSharpnessKey)
-      sharpen.setValue(1.4, forKey: kCIInputRadiusKey)
+      sharpen.setValue(min(1.6, g.sharpness * 0.0145), forKey: kCIInputSharpnessKey)
+      sharpen.setValue(1.35, forKey: kCIInputRadiusKey)
       if let out = sharpen.outputImage { working = out }
     }
 
@@ -5066,13 +5205,23 @@ private final class DvaVideoContrastOverlayView: MTKView {
     ensureOutputAttached()
     guard let output = videoOutput else { return }
     let itemTime = output.itemTime(forHostTime: CACurrentMediaTime())
-    guard itemTime.isValid else { return }
-    guard output.hasNewPixelBuffer(forItemTime: itemTime) || self.isHidden else {
+    let hasNew = itemTime.isValid && output.hasNewPixelBuffer(forItemTime: itemTime)
+    guard hasNew || needsForceRedraw || self.isHidden else {
       return
     }
-    guard let pixelBuffer = output.copyPixelBuffer(forItemTime: itemTime, itemTimeForDisplay: nil) else {
+    var pixelBuffer: CVPixelBuffer? = nil
+    if itemTime.isValid {
+      pixelBuffer = output.copyPixelBuffer(forItemTime: itemTime, itemTimeForDisplay: nil)
+    }
+    if let fresh = pixelBuffer {
+      lastPixelBuffer = fresh
+    } else {
+      pixelBuffer = lastPixelBuffer
+    }
+    guard let activeBuffer = pixelBuffer else {
       return
     }
+    needsForceRedraw = false
     let dSize = self.drawableSize
     guard dSize.width > 0, dSize.height > 0,
           let drawable = self.currentDrawable,
@@ -5080,7 +5229,7 @@ private final class DvaVideoContrastOverlayView: MTKView {
       return
     }
 
-    let rawImage = CIImage(cvPixelBuffer: pixelBuffer)
+    let rawImage = CIImage(cvPixelBuffer: activeBuffer)
     let filtered = applyContrastFilters(to: rawImage)
     let srcExtent = filtered.extent
     guard srcExtent.width > 0, srcExtent.height > 0 else { return }
@@ -5263,20 +5412,43 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
 
   var contrastEnhance: Bool = false {
     didSet {
-      if contrastEnhance, _contrastOverlayView == nil {
-        if let overlay = DvaVideoContrastOverlayView.makeOverlay() {
-          overlay.ownerPlayerViewController = self.playerViewController
-          overlay.frame = self.bounds
-          self.addSubview(overlay)
-          _contrastOverlayView = overlay
-        }
-      }
-      _contrastOverlayView?.setAVPlayer(self.player?.ref)
-      _contrastOverlayView?.isEnabled = contrastEnhance
+      dvaSyncColorOverlay()
     }
+  }
+
+  var videoColorProfileJson: String = "" {
+    didSet {
+      if oldValue != videoColorProfileJson {
+        dvaSyncColorOverlay()
+      }
+    }
+  }
+
+  private func dvaSyncColorOverlay() {
+    let grade: DvaColorGradeParams
+    let shouldEnable: Bool
+    if let parsed = DvaColorGradeParams.parse(json: videoColorProfileJson) {
+      grade = parsed
+      shouldEnable = !parsed.isNeutral
+    } else {
+      grade = .legacyEnhance
+      shouldEnable = contrastEnhance
+    }
+    if shouldEnable, _contrastOverlayView == nil {
+      if let overlay = DvaVideoContrastOverlayView.makeOverlay() {
+        overlay.ownerPlayerViewController = self.playerViewController
+        overlay.frame = self.bounds
+        self.addSubview(overlay)
+        _contrastOverlayView = overlay
+      }
+    }
+    _contrastOverlayView?.colorGrade = grade
+    _contrastOverlayView?.setAVPlayer(self.player?.ref)
+    _contrastOverlayView?.isEnabled = shouldEnable
   }
   #elseif !os(tvOS)
   var contrastEnhance: Bool = false
+  var videoColorProfileJson: String = ""
   #endif
 
   #if !os(tvOS)
@@ -6572,8 +6744,13 @@ function applyExpoAppDelegatePatch(source) {
 
 function applyExpoVideoPlayerPatch(source) {
   let content = source.replace(/\r\n/g, '\n');
-  if (content.includes('dvaPreferredPitchAlgorithm')) {
+  if (content.includes(VIDEO_PLAYER_AUDIO_PATCH_MARKER)) {
     return content;
+  }
+
+  const importAnchor = 'import AVFoundation\nimport MediaPlayer\nimport ExpoModulesCore';
+  if (!content.includes(importAnchor)) {
+    throw new Error('Could not find import anchor in VideoPlayer.swift');
   }
 
   const preservesAnchor = `  var preservesPitch = true {
@@ -6585,7 +6762,103 @@ function applyExpoVideoPlayerPatch(source) {
     throw new Error('Could not find preservesPitch anchor in VideoPlayer.swift');
   }
 
-  const preservesReplacement = `  private func dvaPreferredPitchAlgorithm(for item: AVPlayerItem?) -> AVAudioTimePitchAlgorithm {
+  const volumeAnchor = `  var volume: Float = 1.0 {
+    didSet {
+      if oldValue != volume {
+        let payload = VolumeChangedEventPayload(volume: volume, oldVolume: oldValue)
+        safeEmit(event: "volumeChange", payload: payload)
+      }
+      ref.volume = volume
+    }
+  }`;
+  if (!content.includes(volumeAnchor)) {
+    throw new Error('Could not find volume anchor in VideoPlayer.swift');
+  }
+
+  const onVolumeAnchor = `  func onVolumeChanged(player: AVPlayer, oldVolume: Float?, newVolume: Float) {
+    volume = newVolume
+  }`;
+  if (!content.includes(onVolumeAnchor)) {
+    throw new Error('Could not find onVolumeChanged anchor in VideoPlayer.swift');
+  }
+
+  const onItemChangedAnchor = `  func onItemChanged(player: AVPlayer, oldVideoPlayerItem: VideoPlayerItem?, newVideoPlayerItem: VideoPlayerItem?) {
+    let payload = SourceChangedEventPayload(
+      source: newVideoPlayerItem?.videoSource,
+      oldSource: oldVideoPlayerItem?.videoSource
+    )
+    safeEmit(event: "sourceChange", payload: payload)
+    newVideoPlayerItem?.preferredForwardBufferDuration = bufferOptions.preferredForwardBufferDuration
+    newVideoPlayerItem?.preferredMaximumResolution = maxResolution?.toCGSize() ?? .zero
+  }`;
+  if (!content.includes(onItemChangedAnchor)) {
+    throw new Error('Could not find onItemChanged anchor in VideoPlayer.swift');
+  }
+
+  const onExternalAnchor = `  func onIsExternalPlaybackActiveChanged(player: AVPlayer, oldIsExternalPlaybackActive: Bool?, newIsExternalPlaybackActive: Bool) {
+    let payload = IsExternalPlaybackActiveEventPayload(
+      isExternalPlaybackActive: newIsExternalPlaybackActive,
+      oldIsExternalPlaybackActive: oldIsExternalPlaybackActive
+    )
+    safeEmit(event: "isExternalPlaybackActiveChange", payload: payload)
+  }`;
+  if (!content.includes(onExternalAnchor)) {
+    throw new Error('Could not find onIsExternalPlaybackActiveChanged anchor in VideoPlayer.swift');
+  }
+
+  const clearItemAnchor = `  private func clearCurrentItem() {
+    videoSourceLoader.cancelCurrentTask()`;
+  if (!content.includes(clearItemAnchor)) {
+    throw new Error('Could not find clearCurrentItem anchor in VideoPlayer.swift');
+  }
+
+  const releasePlayerAnchor = `    observer?.notifyPlayerDeinit(player: self)
+    observer?.cleanup()`;
+  if (!content.includes(releasePlayerAnchor)) {
+    throw new Error('Could not find releasePlayer anchor in VideoPlayer.swift');
+  }
+
+  content = content.replace(
+    importAnchor,
+    () => `// ${VIDEO_PLAYER_AUDIO_PATCH_MARKER}
+import Foundation
+${importAnchor}
+${DVA_AUDIO_DSP_SWIFT}`
+  );
+
+  const preservesReplacement = `  internal var dvaUserVolume: Float = 1.0
+  private var dvaHlsAudioOverride: Bool = false
+  #if !os(tvOS)
+  private var _dvaAudioController: DvaPlayerAudioController? = nil
+
+  internal func dvaSetHlsAudioOverride(_ active: Bool) {
+    if dvaHlsAudioOverride == active { return }
+    dvaHlsAudioOverride = active
+    ref.volume = active ? 0.0 : dvaUserVolume
+  }
+
+  func setDvaAudioConfig(_ configJson: String) {
+    if _dvaAudioController == nil {
+      let parsed = DvaAudioDspParams.parse(json: configJson)
+      if !parsed.enabled { return }
+      _dvaAudioController = DvaPlayerAudioController(owner: self)
+    }
+    _dvaAudioController?.updateConfigJson(configJson)
+  }
+
+  func stopDvaAudioEngine() {
+    _dvaAudioController?.stopAllAudioHooks()
+  }
+
+  func getDvaAudioState() -> [String: Any] {
+    if let ctrl = _dvaAudioController {
+      return ctrl.snapshotState()
+    }
+    return ["active": false, "engineMode": "bypass", "route": DvaAudioOutputRoute.detectCurrent().rawValue, "aiScene": "balanced", "gainBoostDb": 0.0]
+  }
+  #endif
+
+  private func dvaPreferredPitchAlgorithm(for item: AVPlayerItem?) -> AVAudioTimePitchAlgorithm {
     guard preservesPitch else {
       return .varispeed
     }
@@ -6604,7 +6877,63 @@ function applyExpoVideoPlayerPatch(source) {
     }
   }`;
 
-  content = content.replace(preservesAnchor, preservesReplacement);
+  content = content.replace(preservesAnchor, () => preservesReplacement);
+  content = content.replace(
+    volumeAnchor,
+    () => `  var volume: Float = 1.0 {
+    didSet {
+      if oldValue != volume {
+        let payload = VolumeChangedEventPayload(volume: volume, oldVolume: oldValue)
+        safeEmit(event: "volumeChange", payload: payload)
+      }
+      dvaUserVolume = volume
+      #if !os(tvOS)
+      _dvaAudioController?.syncUserVolume(volume)
+      #endif
+      ref.volume = dvaHlsAudioOverride ? 0.0 : volume
+    }
+  }`
+  );
+  content = content.replace(
+    onVolumeAnchor,
+    () => `  func onVolumeChanged(player: AVPlayer, oldVolume: Float?, newVolume: Float) {
+    if dvaHlsAudioOverride && newVolume <= 0.0001 {
+      return
+    }
+    volume = newVolume
+  }`
+  );
+  content = content.replace(
+    onItemChangedAnchor,
+    () => `${onItemChangedAnchor.slice(0, -3)}
+    #if !os(tvOS)
+    _dvaAudioController?.onItemChanged(newVideoPlayerItem)
+    #endif
+  }`
+  );
+  content = content.replace(
+    onExternalAnchor,
+    () => `${onExternalAnchor.slice(0, -3)}
+    #if !os(tvOS)
+    _dvaAudioController?.onExternalPlaybackChanged(newIsExternalPlaybackActive)
+    #endif
+  }`
+  );
+  content = content.replace(
+    clearItemAnchor,
+    () => `${clearItemAnchor}
+    #if !os(tvOS)
+    _dvaAudioController?.stopAllAudioHooks()
+    #endif`
+  );
+  content = content.replace(
+    releasePlayerAnchor,
+    () => `#if !os(tvOS)
+    _dvaAudioController?.cleanup()
+    _dvaAudioController = nil
+    #endif
+${releasePlayerAnchor}`
+  );
   content = content.replace(
     'playerItem.audioTimePitchAlgorithm = preservesPitch ? .spectral : .varispeed',
     'playerItem.audioTimePitchAlgorithm = dvaPreferredPitchAlgorithm(for: playerItem)'

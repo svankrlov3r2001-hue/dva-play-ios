@@ -1,6 +1,7 @@
 import { API_BASE_URL, OTA_MANIFEST_URL } from '../constants/config';
 import {
   AuthCookies,
+  ChangelogResponse,
   FilterOption,
   HomeSection,
   MovieDetail,
@@ -354,6 +355,24 @@ export async function castStopApi(senderToken: string): Promise<any> {
 
 export async function checkOtaUpdateApi(): Promise<VersionManifest> {
   return apiRequest<VersionManifest>('', {}, `${OTA_MANIFEST_URL}?t=${Date.now()}`);
+}
+
+export async function fetchChangelogHistoryApi(): Promise<ChangelogResponse> {
+  try {
+    const res = await apiRequest<ChangelogResponse>(`changelog.php?_t=${Date.now()}`);
+    if (res && Array.isArray(res.history) && res.history.length > 0) {
+      return res;
+    }
+  } catch {}
+  const manifest = await checkOtaUpdateApi();
+  return {
+    success: true,
+    versionCode: manifest.versionCode,
+    versionName: manifest.versionName,
+    releaseDate: manifest.releaseDate,
+    changelog: manifest.changelog,
+    history: Array.isArray(manifest.history) ? manifest.history : [],
+  };
 }
 
 export interface DirectInstallStatusResponse {

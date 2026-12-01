@@ -404,6 +404,36 @@ export type SubtitleColorOption = 'white' | 'beige' | 'lightblue' | 'red' | 'yel
 export type SubtitleOutlineOption = 'raise' | 'lower' | 'uniform' | 'uniform2' | 'shadow' | 'none';
 export type SubtitleAiVoiceMode = 'adaptive' | 'hoaimy' | 'namminh' | 'google';
 
+export interface VideoColorProfile {
+  brightness: number; // -50..+50
+  shadows: number;    // -50..+50
+  contrast: number;   // -50..+50
+  vibrance: number;   // -50..+50
+  warmth: number;     // -50..+50
+  sharpness: number;  // 0..100
+}
+
+export type AudioPresetId = 'default' | 'tiktok' | 'cinema' | 'vocal' | 'bass' | 'night';
+export type AudioAiStrength = 'light' | 'medium' | 'strong';
+export type AudioEqBands = [number, number, number, number, number, number, number, number, number];
+
+export interface AudioProfile {
+  clarity: number;
+  ambience: number;
+  surround: number;
+  dynamicBoost: number;
+  bassBoost: number;
+  eq: AudioEqBands;
+}
+
+export interface NativeAudioLiveState {
+  active: boolean;
+  engineMode: 'mp4_tap' | 'hls_engine' | 'hls_preparing' | 'fallback' | 'bypass';
+  route: 'speaker' | 'headphones' | 'airplay';
+  aiScene: 'dialogue' | 'action' | 'quiet' | 'balanced';
+  gainBoostDb: number;
+}
+
 export interface AppSettings {
   preferredQuality: 'auto' | '1080p' | '720p' | '360p';
   autoPlayNext: boolean;
@@ -435,6 +465,12 @@ export interface AppSettings {
   autoOptimalServer: boolean;
   autoDubNext: boolean;
   contrastLevel: ContrastLevelOption;
+  videoColorProfiles: Record<ContrastLevelOption, VideoColorProfile>;
+  audioEnhanceEnabled: boolean;
+  audioPreset: AudioPresetId;
+  audioAiEnabled: boolean;
+  audioAiStrength: AudioAiStrength;
+  audioProfiles: Record<AudioPresetId, AudioProfile>;
   resumeOnHome: boolean;
   seekWarningEnabled: boolean;
   holdSeekSpeed: HoldSeekSpeedOption;
@@ -475,6 +511,15 @@ export interface VersionManifest {
   portalUrl?: string;
   signedBundleId?: string;
   directInstallEndpoint?: string;
+  changelog: string;
+  history: VersionHistoryEntry[];
+}
+
+export interface ChangelogResponse {
+  success?: boolean;
+  versionCode: number;
+  versionName: string;
+  releaseDate: string;
   changelog: string;
   history: VersionHistoryEntry[];
 }

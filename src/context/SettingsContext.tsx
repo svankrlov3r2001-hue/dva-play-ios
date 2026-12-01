@@ -1,7 +1,22 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import * as FileSystem from 'expo-file-system/legacy';
 import { MAX_AUTO_DOWNLOAD_NEXT_COUNT } from '../constants/config';
-import { AppSettings } from '../types/models';
+import {
+  cloneAudioProfile,
+  cloneDefaultAudioProfiles,
+  cloneDefaultVideoColorProfiles,
+  DEFAULT_AUDIO_PROFILES,
+  DEFAULT_VIDEO_COLOR_PROFILES,
+  sanitizeAudioProfile,
+  sanitizeVideoColorProfile,
+} from '../constants/mediaEnhancePresets';
+import {
+  AppSettings,
+  AudioPresetId,
+  AudioProfile,
+  ContrastLevelOption,
+  VideoColorProfile,
+} from '../types/models';
 
 const SETTINGS_FILE = `${FileSystem.documentDirectory ?? ''}dva_ios_settings.json`;
 
@@ -71,6 +86,12 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoOptimalServer: true,
   autoDubNext: false,
   contrastLevel: 'Mặc định',
+  videoColorProfiles: cloneDefaultVideoColorProfiles(),
+  audioEnhanceEnabled: false,
+  audioPreset: 'tiktok',
+  audioAiEnabled: true,
+  audioAiStrength: 'medium',
+  audioProfiles: cloneDefaultAudioProfiles(),
   resumeOnHome: false,
   seekWarningEnabled: false,
   holdSeekSpeed: 2,
@@ -86,6 +107,19 @@ interface SettingsContextValue {
   updateSetting: <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => Promise<void>;
   updateSettingsBatch: (patch: Partial<AppSettings>) => Promise<void>;
   resetSubtitleSettings: () => Promise<void>;
+  updateVideoColorParam: (
+    level: ContrastLevelOption,
+    key: keyof VideoColorProfile,
+    value: number
+  ) => void;
+  resetVideoColorPreset: (level: ContrastLevelOption) => Promise<void>;
+  updateAudioEffectParam: (
+    presetId: AudioPresetId,
+    key: Exclude<keyof AudioProfile, 'eq'>,
+    value: number
+  ) => void;
+  updateAudioEqBand: (presetId: AudioPresetId, bandIndex: number, dbValue: number) => void;
+  resetAudioPreset: (presetId: AudioPresetId) => Promise<void>;
 }
 
 const SettingsContext = createContext<SettingsContextValue>({
@@ -94,6 +128,11 @@ const SettingsContext = createContext<SettingsContextValue>({
   updateSetting: async () => {},
   updateSettingsBatch: async () => {},
   resetSubtitleSettings: async () => {},
+  updateVideoColorParam: () => {},
+  resetVideoColorPreset: async () => {},
+  updateAudioEffectParam: () => {},
+  updateAudioEqBand: () => {},
+  resetAudioPreset: async () => {},
 });
 
 function syncDerivedContrastFields(
@@ -150,6 +189,35 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
                 normalizedParsed.autoDownloadNextCustomized = true;
               }
               const merged = syncDerivedContrastFields(DEFAULT_SETTINGS, normalizedParsed);
+              const rawColorMap =
+                parsed.videoColorProfiles && typeof parsed.videoColorProfiles === 'object'
+                  ? (parsed.videoColorProfiles as Record<string, unknown>)
+                  : {};
+              merged.videoColorProfiles = {
+                'Thấp': sanitizeVideoColorProfile(rawColorMap['Thấp'], DEFAULT_VIDEO_COLOR_PROFILES['Thấp']),
+                'Mặc định': sanitizeVideoColorProfile(rawColorMap['Mặc định'], DEFAULT_VIDEO_COLOR_PROFILES['Mặc định']),
+                'Cao': sanitizeVideoColorProfile(rawColorMap['Cao'], DEFAULT_VIDEO_COLOR_PROFILES['Cao']),
+                'Rất cao': sanitizeVideoColorProfile(rawColorMap['Rất cao'], DEFAULT_VIDEO_COLOR_PROFILES['Rất cao']),
+              };
+              const validAudioPresets: AudioPresetId[] = ['default', 'tiktok', 'cinema', 'vocal', 'bass', 'night'];
+              if (!validAudioPresets.includes(merged.audioPreset)) {
+                merged.audioPreset = 'tiktok';
+              }
+              if (merged.audioAiStrength !== 'light' && merged.audioAiStrength !== 'medium' && merged.audioAiStrength !== 'strong') {
+                merged.audioAiStrength = 'medium';
+              }
+              const rawAudioMap =
+                parsed.audioProfiles && typeof parsed.audioProfiles === 'object'
+                  ? (parsed.audioProfiles as Record<string, unknown>)
+                  : {};
+              merged.audioProfiles = {
+                default: sanitizeAudioProfile(rawAudioMap.default, DEFAULT_AUDIO_PROFILES.default),
+                tiktok: sanitizeAudioProfile(rawAudioMap.tiktok, DEFAULT_AUDIO_PROFILES.tiktok),
+                cinema: sanitizeAudioProfile(rawAudioMap.cinema, DEFAULT_AUDIO_PROFILES.cinema),
+                vocal: sanitizeAudioProfile(rawAudioMap.vocal, DEFAULT_AUDIO_PROFILES.vocal),
+                bass: sanitizeAudioProfile(rawAudioMap.bass, DEFAULT_AUDIO_PROFILES.bass),
+                night: sanitizeAudioProfile(rawAudioMap.night, DEFAULT_AUDIO_PROFILES.night),
+              };
               merged.subFontSizeStep = Math.max(
                 1,
                 Math.min(20, Math.round(Number(merged.subFontSizeStep) || 18))
@@ -187,7 +255,22 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
+  const persistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (persistTimerRef.current) {
+        clearTimeout(persistTimerRef.current);
+        persistTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const persistNext = useCallback(async (next: AppSettings) => {
+    if (persistTimerRef.current) {
+      clearTimeout(persistTimerRef.current);
+      persistTimerRef.current = null;
+    }
     settingsRef.current = next;
     setSettings(next);
     if (FileSystem.documentDirectory) {
@@ -195,6 +278,20 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
         await FileSystem.writeAsStringAsync(SETTINGS_FILE, JSON.stringify(next));
       } catch {}
     }
+  }, []);
+
+  const persistDebounced = useCallback((next: AppSettings) => {
+    settingsRef.current = next;
+    setSettings(next);
+    if (persistTimerRef.current) {
+      clearTimeout(persistTimerRef.current);
+    }
+    persistTimerRef.current = setTimeout(() => {
+      persistTimerRef.current = null;
+      if (FileSystem.documentDirectory) {
+        FileSystem.writeAsStringAsync(SETTINGS_FILE, JSON.stringify(settingsRef.current)).catch(() => {});
+      }
+    }, 160);
   }, []);
 
   const updateSetting = useCallback(
@@ -218,9 +315,100 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
     await persistNext(next);
   }, [persistNext]);
 
+  const updateVideoColorParam = useCallback(
+    (level: ContrastLevelOption, key: keyof VideoColorProfile, value: number) => {
+      const prev = settingsRef.current;
+      const curProfile = prev.videoColorProfiles?.[level] ?? DEFAULT_VIDEO_COLOR_PROFILES[level];
+      const clamped =
+        key === 'sharpness'
+          ? Math.max(0, Math.min(100, Math.round(value)))
+          : Math.max(-50, Math.min(50, Math.round(value)));
+      if (curProfile[key] === clamped) return;
+      const nextProfiles: Record<ContrastLevelOption, VideoColorProfile> = {
+        ...prev.videoColorProfiles,
+        [level]: { ...curProfile, [key]: clamped },
+      };
+      const next = syncDerivedContrastFields(prev, { videoColorProfiles: nextProfiles });
+      persistDebounced(next);
+    },
+    [persistDebounced]
+  );
+
+  const resetVideoColorPreset = useCallback(
+    async (level: ContrastLevelOption) => {
+      const prev = settingsRef.current;
+      const nextProfiles: Record<ContrastLevelOption, VideoColorProfile> = {
+        ...prev.videoColorProfiles,
+        [level]: { ...DEFAULT_VIDEO_COLOR_PROFILES[level] },
+      };
+      const next = syncDerivedContrastFields(prev, { videoColorProfiles: nextProfiles });
+      await persistNext(next);
+    },
+    [persistNext]
+  );
+
+  const updateAudioEffectParam = useCallback(
+    (presetId: AudioPresetId, key: Exclude<keyof AudioProfile, 'eq'>, value: number) => {
+      const prev = settingsRef.current;
+      const curProfile = prev.audioProfiles?.[presetId] ?? DEFAULT_AUDIO_PROFILES[presetId];
+      const clamped = Math.max(0, Math.min(100, Math.round(value)));
+      if (curProfile[key] === clamped) return;
+      const nextProfiles: Record<AudioPresetId, AudioProfile> = {
+        ...prev.audioProfiles,
+        [presetId]: { ...curProfile, [key]: clamped, eq: [...curProfile.eq] },
+      };
+      const next = syncDerivedContrastFields(prev, { audioProfiles: nextProfiles });
+      persistDebounced(next);
+    },
+    [persistDebounced]
+  );
+
+  const updateAudioEqBand = useCallback(
+    (presetId: AudioPresetId, bandIndex: number, dbValue: number) => {
+      if (bandIndex < 0 || bandIndex >= 9) return;
+      const prev = settingsRef.current;
+      const curProfile = prev.audioProfiles?.[presetId] ?? DEFAULT_AUDIO_PROFILES[presetId];
+      const clamped = Math.max(-12, Math.min(12, Math.round(dbValue * 2) / 2));
+      if (Math.abs(curProfile.eq[bandIndex] - clamped) < 0.01) return;
+      const nextEq = [...curProfile.eq] as AudioProfile['eq'];
+      nextEq[bandIndex] = clamped;
+      const nextProfiles: Record<AudioPresetId, AudioProfile> = {
+        ...prev.audioProfiles,
+        [presetId]: { ...curProfile, eq: nextEq },
+      };
+      const next = syncDerivedContrastFields(prev, { audioProfiles: nextProfiles });
+      persistDebounced(next);
+    },
+    [persistDebounced]
+  );
+
+  const resetAudioPreset = useCallback(
+    async (presetId: AudioPresetId) => {
+      const prev = settingsRef.current;
+      const nextProfiles: Record<AudioPresetId, AudioProfile> = {
+        ...prev.audioProfiles,
+        [presetId]: cloneAudioProfile(DEFAULT_AUDIO_PROFILES[presetId]),
+      };
+      const next = syncDerivedContrastFields(prev, { audioProfiles: nextProfiles });
+      await persistNext(next);
+    },
+    [persistNext]
+  );
+
   return (
     <SettingsContext.Provider
-      value={{ settings, loaded, updateSetting, updateSettingsBatch, resetSubtitleSettings }}
+      value={{
+        settings,
+        loaded,
+        updateSetting,
+        updateSettingsBatch,
+        resetSubtitleSettings,
+        updateVideoColorParam,
+        resetVideoColorPreset,
+        updateAudioEffectParam,
+        updateAudioEqBand,
+        resetAudioPreset,
+      }}
     >
       {children}
     </SettingsContext.Provider>

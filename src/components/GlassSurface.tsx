@@ -372,6 +372,125 @@ export function JwSubtitleIcon({ size = 22, color = '#FFF' }: { size?: number; c
   );
 }
 
+/**
+ * Precision 3-axis AI Gimbal tracking icon (viewfinder brackets, stabilizer ring,
+ * cardinal gimbal axes, and active tracking core).
+ */
+export function AiGimbalIcon({
+  size = 28,
+  color = '#FFF',
+  active = false,
+  shadowed = false,
+}: {
+  size?: number;
+  color?: string;
+  active?: boolean;
+  shadowed?: boolean;
+}) {
+  const s = Math.round(size);
+  const stroke = Math.max(1.4, Number((s * 0.085).toFixed(2)));
+  const bracketLen = Math.max(4, Math.round(s * 0.27));
+  const cornerRad = Math.max(2, Math.round(s * 0.13));
+  const ringSize = Math.max(6, Math.round(s * 0.56));
+  const ringStroke = Math.max(1.25, Number((stroke * 0.82).toFixed(2)));
+  const coreSize = active
+    ? Math.max(4, Math.round(s * 0.24))
+    : Math.max(3, Math.round(s * 0.19));
+  const showAxes = s >= 20;
+  const axisLen = Math.max(2.5, Number((s * 0.11).toFixed(1)));
+  const shadowStyle = shadowed
+    ? {
+        shadowColor: '#000000',
+        shadowOffset: { width: 0, height: 1.5 },
+        shadowOpacity: 0.65,
+        shadowRadius: 4,
+      }
+    : undefined;
+
+  const brackets: ViewStyle[] = [
+    { top: 0, left: 0, borderTopWidth: stroke, borderLeftWidth: stroke, borderTopLeftRadius: cornerRad },
+    { top: 0, right: 0, borderTopWidth: stroke, borderRightWidth: stroke, borderTopRightRadius: cornerRad },
+    { bottom: 0, left: 0, borderBottomWidth: stroke, borderLeftWidth: stroke, borderBottomLeftRadius: cornerRad },
+    { bottom: 0, right: 0, borderBottomWidth: stroke, borderRightWidth: stroke, borderBottomRightRadius: cornerRad },
+  ];
+  const axisInset = Math.round(s * 0.13);
+  const axes: ViewStyle[] = [
+    { top: axisInset, width: ringStroke, height: axisLen },
+    { bottom: axisInset, width: ringStroke, height: axisLen },
+    { left: axisInset, width: axisLen, height: ringStroke },
+    { right: axisInset, width: axisLen, height: ringStroke },
+  ];
+
+  return (
+    <View
+      style={[
+        {
+          width: s,
+          height: s,
+          alignItems: 'center',
+          justifyContent: 'center',
+          position: 'relative',
+        },
+        shadowStyle,
+      ]}
+    >
+      {brackets.map((bStyle, idx) => (
+        <View
+          key={`b-${idx}`}
+          style={[
+            {
+              position: 'absolute',
+              width: bracketLen,
+              height: bracketLen,
+              borderColor: color,
+            },
+            bStyle,
+          ]}
+        />
+      ))}
+
+      {showAxes
+        ? axes.map((aStyle, idx) => (
+            <View
+              key={`a-${idx}`}
+              style={[
+                {
+                  position: 'absolute',
+                  borderRadius: ringStroke / 2,
+                  backgroundColor: color,
+                },
+                aStyle,
+              ]}
+            />
+          ))
+        : null}
+
+      <View
+        style={{
+          width: ringSize,
+          height: ringSize,
+          borderRadius: ringSize / 2,
+          borderWidth: ringStroke,
+          borderColor: color,
+          alignItems: 'center',
+          justifyContent: 'center',
+        }}
+      >
+        <View
+          style={{
+            width: coreSize,
+            height: coreSize,
+            borderRadius: coreSize / 2,
+            backgroundColor: active ? color : 'transparent',
+            borderWidth: active ? 0 : ringStroke,
+            borderColor: color,
+          }}
+        />
+      </View>
+    </View>
+  );
+}
+
 export function CenterSeekButton({
   direction,
   onPress,

@@ -27,6 +27,7 @@ import * as ScreenOrientation from 'expo-screen-orientation';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BouncyButton } from '../components/BouncyButton';
 import {
+  AiGimbalIcon,
   CenterSeekButton,
   GlassSurface,
   JwSubtitleIcon,
@@ -34,6 +35,7 @@ import {
 } from '../components/GlassSurface';
 import { SkeletonBox, useShimmerProgress } from '../components/SkeletonLoaders';
 import { COLORS } from '../constants/config';
+import { useAuth } from '../context/AuthContext';
 import { toggleWishlistApi } from '../services/api';
 import {
   buildLocalMp4ProxyUrl,
@@ -115,12 +117,14 @@ function ShortsGlass({
   children,
   style,
   contentStyle,
+  borderOverlay,
   radius = 40,
   intensity = 36,
 }: {
   children: React.ReactNode;
   style?: StyleProp<ViewStyle>;
   contentStyle?: StyleProp<ViewStyle>;
+  borderOverlay?: React.ReactNode;
   radius?: number;
   intensity?: number;
 }) {
@@ -141,6 +145,7 @@ function ShortsGlass({
         />
         <View style={[styles.shortsGlassContent, contentStyle]}>{children}</View>
       </View>
+      {borderOverlay}
     </View>
   );
 }
@@ -210,13 +215,6 @@ function ShortsLoadingSkeleton({ onClose }: { onClose: () => void }) {
 
   return (
     <View style={styles.skeletonRoot}>
-      {/* Subtle dark backdrop shimmer */}
-      <LinearGradient
-        pointerEvents="none"
-        colors={['#0B0E17', '#101421', '#07090F']}
-        style={StyleSheet.absoluteFill}
-      />
-
       {/* Top Bar */}
       <View style={[styles.topBar, { top: Math.max(insets.top + 8, 16) }]}>
         <BouncyButton onPress={onClose} accessibilityLabel="Đóng Shorts" style={styles.topCircleBtnWrap}>
@@ -238,7 +236,13 @@ function ShortsLoadingSkeleton({ onClose }: { onClose: () => void }) {
       <View style={[styles.rightActionColumn, { bottom: Math.max(insets.bottom + 42, 48) }]}>
         {[0, 1, 2, 3, 4, 5].map((idx) => (
           <View key={idx} style={styles.actionBtnItem}>
-            <SkeletonBox progress={shimmer} width={48} height={48} radius={40} style={{ marginBottom: 6 }} />
+            <SkeletonBox
+              progress={shimmer}
+              width={idx === 0 ? 46 : 36}
+              height={idx === 0 ? 46 : 36}
+              radius={idx === 0 ? 23 : 12}
+              style={{ marginBottom: 6 }}
+            />
             <SkeletonBox progress={shimmer} width={42} height={10} radius={5} />
           </View>
         ))}
@@ -268,6 +272,7 @@ interface ShortItemCardProps {
   index: number;
   totalCount: number;
   isActive: boolean;
+  appForegroundActive: boolean;
   shouldMountPlayer: boolean;
   itemWidth: number;
   itemHeight: number;
@@ -299,6 +304,7 @@ const ShortItemCard = React.memo(function ShortItemCard({
   index,
   totalCount,
   isActive,
+  appForegroundActive,
   shouldMountPlayer,
   itemWidth,
   itemHeight,
@@ -386,9 +392,60 @@ const ShortItemCard = React.memo(function ShortItemCard({
   const isManualPannedRef = useRef<boolean>(false);
   isManualPannedRef.current = isManualPanned;
   const [aiFaceLocked, setAiFaceLocked] = useState<boolean>(false);
-  const [aiTrackMode, setAiTrackMode] = useState<string>('');
   const [aiMoveDir, setAiMoveDir] = useState<'idle' | 'left' | 'right'>('idle');
   const aiMoveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const showAiInPill = aiGimbalEnabled && !isManualPanned;
+  const isAiControlling = isActive && showAiInPill && (aiFaceLocked || aiMoveDir !== 'idle');
+  const isAiActivelyPanning = isActive && showAiInPill && aiMoveDir !== 'idle';
+  const aiExpandAnim = useRef(new Animated.Value(showAiInPill ? 1 : 0)).current;
+  const aiBorderPulseAnim = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    Animated.timing(aiExpandAnim, {
+      toValue: showAiInPill ? 1 : 0,
+      duration: 320,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: false,
+    }).start();
+  }, [showAiInPill, aiExpandAnim]);
+
+  useEffect(() => {
+    if (!isActive || !showAiInPill) {
+      aiBorderPulseAnim.stopAnimation();
+      aiBorderPulseAnim.setValue(0);
+      return;
+    }
+    if (!isAiControlling) {
+      aiBorderPulseAnim.stopAnimation();
+      Animated.timing(aiBorderPulseAnim, {
+        toValue: 0.35,
+        duration: 220,
+        useNativeDriver: true,
+      }).start();
+      return;
+    }
+    const halfPeriodMs = isAiActivelyPanning ? 260 : 560;
+    aiBorderPulseAnim.stopAnimation();
+    aiBorderPulseAnim.setValue(0.22);
+    const pulseLoop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(aiBorderPulseAnim, {
+          toValue: 1,
+          duration: halfPeriodMs,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+        Animated.timing(aiBorderPulseAnim, {
+          toValue: 0.18,
+          duration: halfPeriodMs,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+      ])
+    );
+    pulseLoop.start();
+    return () => pulseLoop.stop();
+  }, [isActive, showAiInPill, isAiControlling, isAiActivelyPanning, aiBorderPulseAnim]);
 
   const itemWidthRef = useRef<number>(itemWidth);
   itemWidthRef.current = itemWidth;
@@ -448,7 +505,6 @@ const ShortItemCard = React.memo(function ShortItemCard({
         }
       }
       setAiFaceLocked(false);
-      setAiTrackMode('');
       setAiMoveDir('idle');
       if (aiMoveTimerRef.current) {
         clearTimeout(aiMoveTimerRef.current);
@@ -594,9 +650,7 @@ const ShortItemCard = React.memo(function ShortItemCard({
       const absDelta = Math.abs(deltaPx);
 
       setAiFaceLocked(true);
-      if (mode) {
-        setAiTrackMode(mode);
-      }
+      void mode;
 
       const isSwitch = transition === 'switch';
       const isCut = transition === 'cut';
@@ -647,7 +701,6 @@ const ShortItemCard = React.memo(function ShortItemCard({
   useEffect(() => {
     if (!aiGimbalEnabled && !isManualPanned && !isLandscape) {
       setAiFaceLocked(false);
-      setAiTrackMode('');
       setAiMoveDir('idle');
       if (aiMoveTimerRef.current) {
         clearTimeout(aiMoveTimerRef.current);
@@ -1060,7 +1113,7 @@ const ShortItemCard = React.memo(function ShortItemCard({
   const relativeElapsedSec = Math.max(0, Math.min(clipSpan, displayedSec - windowStart));
   const showAvatarImage = Boolean(item.posterUrl && !posterFailed);
   const faceTrackActive =
-    isActive && !isLandscape && aiGimbalEnabled && !isManualPanned;
+    isActive && appForegroundActive && !isLandscape && aiGimbalEnabled && !isManualPanned;
 
   return (
     <View style={[styles.itemPage, { width: itemWidth, height: itemHeight }]}>
@@ -1085,6 +1138,7 @@ const ShortItemCard = React.memo(function ShortItemCard({
                 item={item}
                 index={index}
                 isActive={isActive}
+                appForegroundActive={appForegroundActive}
                 isMuted={isMuted}
                 isLandscape={isLandscape}
                 landscapeFillMode={landscapeFillMode}
@@ -1115,10 +1169,12 @@ const ShortItemCard = React.memo(function ShortItemCard({
                 }}
                 onPlayingChange={(playing) => setIsPlaying(playing)}
                 onBufferingChange={(buffering) => setIsBuffering(buffering)}
-                onUserPausedChange={(paused) => {
+                onUserPausedChange={(paused, silent) => {
                   userPausedRef.current = paused;
                   setUserPaused(paused);
-                  triggerCenterFeedback(paused ? 'pause' : 'play');
+                  if (!silent) {
+                    triggerCenterFeedback(paused ? 'pause' : 'play');
+                  }
                 }}
                 onAutoAdvance={onAutoAdvance}
               />
@@ -1130,7 +1186,7 @@ const ShortItemCard = React.memo(function ShortItemCard({
                 blurRadius={8}
               />
             ) : (
-              <View style={[StyleSheet.absoluteFill, { backgroundColor: COLORS.bg }]} />
+              <View style={[StyleSheet.absoluteFill, { backgroundColor: '#000000' }]} />
             )}
           </Animated.View>
         </Pressable>
@@ -1196,17 +1252,38 @@ const ShortItemCard = React.memo(function ShortItemCard({
               </ShortsGlass>
             </BouncyButton>
 
-            <ShortsGlass radius={40} style={styles.shortsPill} contentStyle={styles.shortsPillContent}>
+            <ShortsGlass
+              radius={40}
+              style={styles.shortsPill}
+              contentStyle={styles.shortsPillContent}
+              borderOverlay={
+                <Animated.View
+                  pointerEvents="none"
+                  style={[
+                    StyleSheet.absoluteFill,
+                    styles.shortsPillAiBorder,
+                    { opacity: aiBorderPulseAnim },
+                  ]}
+                />
+              }
+            >
               <View style={styles.shortsLiveDot} />
               <Text style={styles.shortsPillText}>Shorts</Text>
-              {aiGimbalEnabled && !isManualPanned && aiFaceLocked ? (
+              <Animated.View
+                style={{
+                  overflow: 'hidden',
+                  maxWidth: aiExpandAnim.interpolate({ inputRange: [0, 1], outputRange: [0, 60] }),
+                  opacity: aiExpandAnim.interpolate({ inputRange: [0, 0.28, 1], outputRange: [0, 0, 1] }),
+                  marginLeft: aiExpandAnim.interpolate({ inputRange: [0, 1], outputRange: [0, 7] }),
+                }}
+              >
                 <View style={styles.aiLiveTag}>
-                  <Ionicons name="sparkles" size={10} color="#34D399" />
-                  <Text style={styles.aiLiveTagText}>
-                    {aiTrackMode === 'speaker' ? 'AI • Nói' : 'AI'}
+                  <AiGimbalIcon size={12} color="#34D399" active={isAiControlling} />
+                  <Text style={styles.aiLiveTagText} numberOfLines={1}>
+                    AI
                   </Text>
                 </View>
-              ) : null}
+              </Animated.View>
             </ShortsGlass>
 
             <ShortsGlass radius={40} style={styles.timeBadge} contentStyle={styles.timeBadgeContent}>
@@ -1216,7 +1293,7 @@ const ShortItemCard = React.memo(function ShortItemCard({
             </ShortsGlass>
           </View>
 
-          {/* Manual Off-Center Pan Lock Notice OR Live AI Gimbal Movement Pill */}
+          {/* Manual Off-Center Pan Lock Notice */}
           {isActive && isManualPanned ? (
             <View style={[styles.panHintWrap, { top: Math.max(insets.top + 62, 70) }]}>
               <Animated.View style={{ transform: [{ scale: lockBannerScale }] }}>
@@ -1238,58 +1315,7 @@ const ShortItemCard = React.memo(function ShortItemCard({
                 </BouncyButton>
               </Animated.View>
             </View>
-          ) : isActive && aiGimbalEnabled ? (
-            <View
-              pointerEvents="none"
-              style={[
-                styles.panHintWrap,
-                {
-                  top: Math.max(insets.top + 62, 70),
-                  opacity: aiMoveDir !== 'idle' ? 1 : aiFaceLocked ? 0.78 : 0.88,
-                },
-              ]}
-            >
-              <ShortsGlass
-                radius={40}
-                style={[
-                  styles.panHintPill,
-                  aiMoveDir !== 'idle' && styles.aiMovingPillHighlight,
-                ]}
-                contentStyle={styles.panHintContent}
-              >
-                <Ionicons
-                  name={
-                    aiMoveDir === 'left'
-                      ? 'arrow-back-circle'
-                      : aiMoveDir === 'right'
-                      ? 'arrow-forward-circle'
-                      : 'sparkles'
-                  }
-                  size={15}
-                  color={aiMoveDir !== 'idle' ? '#34D399' : '#A7F3D0'}
-                />
-                <Text
-                  style={[
-                    styles.panHintText,
-                    aiMoveDir !== 'idle' && styles.aiMovingPillText,
-                  ]}
-                  numberOfLines={1}
-                >
-                  {aiMoveDir === 'left'
-                    ? 'AI ← Đang lia sang trái'
-                    : aiMoveDir === 'right'
-                    ? 'AI → Đang lia sang phải'
-                    : aiFaceLocked
-                    ? aiTrackMode === 'speaker'
-                      ? 'AI • Đang bám người nói'
-                      : aiTrackMode === 'human' || aiTrackMode === 'subject'
-                      ? 'AI • Đã căn giữa nhân vật'
-                      : 'AI • Đã căn giữa mặt'
-                    : 'AI • Đang dò khuôn mặt...'}
-                </Text>
-              </ShortsGlass>
-            </View>
-          ) : isActive && showPanHint ? (
+          ) : isActive && !aiGimbalEnabled && showPanHint ? (
             <View pointerEvents="none" style={[styles.panHintWrap, { top: Math.max(insets.top + 62, 70) }]}>
               <ShortsGlass radius={40} style={styles.panHintPill} contentStyle={styles.panHintContent}>
                 <Ionicons name="swap-horizontal-outline" size={14} color="#E2E8F0" />
@@ -1359,13 +1385,11 @@ const ShortItemCard = React.memo(function ShortItemCard({
               accessibilityLabel="Xem Ngay"
               style={styles.actionBtnItem}
             >
-              <ShortsGlass
-                radius={40}
+              <View
                 style={[
-                  styles.actionIconCircle,
-                  item.videosId > 0 ? styles.actionAvatarRing : styles.actionIconDisabled,
+                  showAvatarImage ? styles.actionAvatarWrap : styles.actionBareIconWrap,
+                  item.videosId <= 0 ? styles.actionIconDisabled : undefined,
                 ]}
-                contentStyle={styles.centeredFill}
               >
                 {showAvatarImage ? (
                   <Image
@@ -1375,13 +1399,26 @@ const ShortItemCard = React.memo(function ShortItemCard({
                     onError={() => setPosterFailed(true)}
                   />
                 ) : (
-                  <Ionicons name="film-outline" size={22} color="#FFFFFF" />
+                  <Ionicons
+                    name="film-outline"
+                    size={32}
+                    color="#FFFFFF"
+                    style={styles.actionBareIconShadow}
+                  />
                 )}
-              </ShortsGlass>
-              <View pointerEvents="none" style={styles.avatarPlayDot}>
+              </View>
+              <View
+                pointerEvents="none"
+                style={[
+                  styles.avatarPlayDot,
+                  showAvatarImage ? styles.avatarPlayDotCentered : styles.avatarPlayDotIconFallback,
+                ]}
+              >
                 <Ionicons name="play" size={9} color="#FFFFFF" style={{ marginLeft: 1 }} />
               </View>
-              <Text style={styles.actionLabel}>Xem Ngay</Text>
+              <Text style={[styles.actionLabel, showAvatarImage && styles.actionAvatarLabel]}>
+                Xem Ngay
+              </Text>
             </BouncyButton>
 
             {/* 2. Tủ phim */}
@@ -1391,21 +1428,19 @@ const ShortItemCard = React.memo(function ShortItemCard({
               accessibilityLabel="Tủ phim"
               style={styles.actionBtnItem}
             >
-              <ShortsGlass
-                radius={40}
+              <View
                 style={[
-                  styles.actionIconCircle,
-                  inWishlist ? styles.actionIconSaved : undefined,
+                  styles.actionBareIconWrap,
                   item.videosId <= 0 ? styles.actionIconDisabled : undefined,
                 ]}
-                contentStyle={styles.centeredFill}
               >
                 <Ionicons
-                  name={inWishlist ? 'bookmark' : 'bookmark-outline'}
-                  size={22}
+                  name="bookmark"
+                  size={32}
                   color={inWishlist ? COLORS.accentGold : '#FFFFFF'}
+                  style={styles.actionBareIconShadow}
                 />
-              </ShortsGlass>
+              </View>
               <Text style={styles.actionLabel}>{inWishlist ? 'Đã lưu' : 'Tủ phim'}</Text>
             </BouncyButton>
 
@@ -1415,23 +1450,17 @@ const ShortItemCard = React.memo(function ShortItemCard({
               accessibilityLabel="Chọn phụ đề"
               style={styles.actionBtnItem}
             >
-              <ShortsGlass
-                radius={40}
-                style={[
-                  styles.actionIconCircle,
-                  subPopupVisible ? styles.actionIconActive : undefined,
-                ]}
-                contentStyle={styles.centeredFill}
-              >
+              <View style={styles.actionBareIconWrap}>
                 <Ionicons
-                  name="chatbox-ellipses-outline"
-                  size={22}
-                  color={subLang === 'off' ? COLORS.muted : '#FFFFFF'}
+                  name="chatbox-ellipses"
+                  size={32}
+                  color={subLang === 'off' ? 'rgba(255, 255, 255, 0.55)' : '#FFFFFF'}
+                  style={styles.actionBareIconShadow}
                 />
                 <View style={[styles.subMiniBadge, subLang === 'off' && styles.subMiniBadgeOff]}>
                   <Text style={styles.subMiniBadgeText}>{subLangLabel(subLang)}</Text>
                 </View>
-              </ShortsGlass>
+              </View>
               <Text style={styles.actionLabel}>Phụ đề</Text>
             </BouncyButton>
 
@@ -1446,20 +1475,14 @@ const ShortItemCard = React.memo(function ShortItemCard({
               accessibilityLabel="Bật hoặc tắt AI Gimbal bám khuôn mặt"
               style={styles.actionBtnItem}
             >
-              <ShortsGlass
-                radius={40}
-                style={[
-                  styles.actionIconCircle,
-                  aiGimbalEnabled && !isManualPanned ? styles.actionIconAiOn : undefined,
-                ]}
-                contentStyle={styles.centeredFill}
-              >
-                <Ionicons
-                  name={aiGimbalEnabled ? 'sparkles' : 'sparkles-outline'}
-                  size={21}
+              <View style={styles.actionBareIconWrap}>
+                <AiGimbalIcon
+                  size={30}
                   color={aiGimbalEnabled ? '#34D399' : '#FFFFFF'}
+                  active={aiGimbalEnabled}
+                  shadowed
                 />
-              </ShortsGlass>
+              </View>
               <Text style={styles.actionLabel}>{aiGimbalEnabled ? 'AI Bật' : 'AI Tắt'}</Text>
             </BouncyButton>
 
@@ -1469,9 +1492,14 @@ const ShortItemCard = React.memo(function ShortItemCard({
               accessibilityLabel="Xoay ngang toàn màn hình"
               style={styles.actionBtnItem}
             >
-              <ShortsGlass radius={40} style={styles.actionIconCircle} contentStyle={styles.centeredFill}>
-                <Ionicons name="phone-landscape-outline" size={22} color="#FFFFFF" />
-              </ShortsGlass>
+              <View style={styles.actionBareIconWrap}>
+                <Ionicons
+                  name="phone-landscape-outline"
+                  size={30}
+                  color="#FFFFFF"
+                  style={styles.actionBareIconShadow}
+                />
+              </View>
               <Text style={styles.actionLabel}>Xoay ngang</Text>
             </BouncyButton>
 
@@ -1481,13 +1509,14 @@ const ShortItemCard = React.memo(function ShortItemCard({
               accessibilityLabel={isMuted ? 'Bật âm thanh' : 'Tắt âm thanh'}
               style={styles.actionBtnItem}
             >
-              <ShortsGlass radius={40} style={styles.actionIconCircle} contentStyle={styles.centeredFill}>
+              <View style={styles.actionBareIconWrap}>
                 <Ionicons
-                  name={isMuted ? 'volume-mute-outline' : 'volume-high-outline'}
-                  size={22}
+                  name={isMuted ? 'volume-mute' : 'volume-high'}
+                  size={32}
                   color={isMuted ? COLORS.danger : '#FFFFFF'}
+                  style={styles.actionBareIconShadow}
                 />
-              </ShortsGlass>
+              </View>
               <Text style={styles.actionLabel}>{isMuted ? 'Tắt tiếng' : 'Âm thanh'}</Text>
             </BouncyButton>
           </View>
@@ -1552,11 +1581,9 @@ const ShortItemCard = React.memo(function ShortItemCard({
               style={[
                 styles.landscapeSubtitleWrap,
                 {
-                  left: Math.max(insets.left + 72, 84),
-                  right: Math.max(insets.right + 72, 84),
-                  bottom: landscapeHudVisible
-                    ? Math.max(insets.bottom + 122, 132)
-                    : Math.max(insets.bottom + 18, 26),
+                  left: 72,
+                  right: 72,
+                  bottom: landscapeHudVisible ? 112 : 18,
                 },
               ]}
             >
@@ -1572,10 +1599,10 @@ const ShortItemCard = React.memo(function ShortItemCard({
               style={[
                 styles.lsHudOverlay,
                 {
-                  paddingLeft: Math.max(insets.left, 18),
-                  paddingRight: Math.max(insets.right, 18),
-                  paddingTop: Math.max(insets.top, 12),
-                  paddingBottom: Math.max(insets.bottom > 0 ? insets.bottom - 2 : 12, 14),
+                  paddingLeft: 18,
+                  paddingRight: 18,
+                  paddingTop: 10,
+                  paddingBottom: 14,
                 },
               ]}
             >
@@ -1715,7 +1742,7 @@ const ShortItemCard = React.memo(function ShortItemCard({
                 variant="liquid"
                 radius={40}
                 intensity={28}
-                style={[styles.lsRightSideCapsule, { right: Math.max(insets.right, 14) }]}
+                style={[styles.lsRightSideCapsule, { right: 18 }]}
               >
                 <BouncyButton
                   pressScale={0.86}
@@ -1768,7 +1795,7 @@ const ShortItemCard = React.memo(function ShortItemCard({
                 </BouncyButton>
               </GlassSurface>
 
-              {/* Center Playback Controls (centered identically to iOS PlayerModal Image 2) */}
+              {/* Center Playback Controls (centered identically to PlayerModal) */}
               <View pointerEvents="box-none" style={styles.lsCenterControlsRow}>
                 <CenterSeekButton direction="backward" onPress={() => handleRelativeSeek(-10)} />
 
@@ -2118,7 +2145,7 @@ const ShortItemCard = React.memo(function ShortItemCard({
               {lockHintVisible ? (
                 <View
                   pointerEvents="box-none"
-                  style={[styles.lsScreenLockPillWrap, { top: Math.max(insets.top + 8, 16) }]}
+                  style={[styles.lsScreenLockPillWrap, { top: 16 }]}
                 >
                   <WaterDropPopupView from="top">
                     <BouncyButton
@@ -2234,6 +2261,7 @@ interface ShortItemPlayerSurfaceProps {
   item: ShortClipItem;
   index: number;
   isActive: boolean;
+  appForegroundActive: boolean;
   isMuted: boolean;
   isLandscape: boolean;
   landscapeFillMode: 'contain' | 'cover';
@@ -2259,7 +2287,7 @@ interface ShortItemPlayerSurfaceProps {
   onTimeUpdate: (currentTimeSec: number) => void;
   onPlayingChange: (playing: boolean) => void;
   onBufferingChange: (buffering: boolean) => void;
-  onUserPausedChange: (paused: boolean) => void;
+  onUserPausedChange: (paused: boolean, silent?: boolean) => void;
   onAutoAdvance: (fromIndex: number) => void;
 }
 
@@ -2269,6 +2297,7 @@ function ShortItemPlayerSurface({
   item,
   index,
   isActive,
+  appForegroundActive,
   isMuted,
   isLandscape,
   landscapeFillMode,
@@ -2296,8 +2325,22 @@ function ShortItemPlayerSurface({
 }: ShortItemPlayerSurfaceProps) {
   const isActiveRef = useRef<boolean>(isActive);
   isActiveRef.current = isActive;
+  const appForegroundActiveRef = useRef<boolean>(appForegroundActive);
+  appForegroundActiveRef.current = appForegroundActive;
   const isMutedRef = useRef<boolean>(isMuted);
   isMutedRef.current = isMuted;
+  const onWindowResolvedRef = useRef(onWindowResolved);
+  onWindowResolvedRef.current = onWindowResolved;
+  const onTimeUpdateRef = useRef(onTimeUpdate);
+  onTimeUpdateRef.current = onTimeUpdate;
+  const onPlayingChangeRef = useRef(onPlayingChange);
+  onPlayingChangeRef.current = onPlayingChange;
+  const onBufferingChangeRef = useRef(onBufferingChange);
+  onBufferingChangeRef.current = onBufferingChange;
+  const onUserPausedChangeRef = useRef(onUserPausedChange);
+  onUserPausedChangeRef.current = onUserPausedChange;
+  const onAutoAdvanceRef = useRef(onAutoAdvance);
+  onAutoAdvanceRef.current = onAutoAdvance;
 
   const source = useMemo(() => {
     const localPort = getCachedOfflineMediaServerPort();
@@ -2308,20 +2351,39 @@ function ShortItemPlayerSurface({
     return {
       uri: proxied || item.videoUrl,
       contentType: 'progressive' as const,
-      metadata: {
-        title: item.title,
-        artist: 'Đặng Việt Anh',
-      },
     };
-  }, [item.videoUrl, item.title]);
+  }, [item.videoUrl]);
 
   const player = useVideoPlayer(source, (p) => {
     p.timeUpdateEventInterval = 0.2;
     p.keepScreenOnWhilePlaying = true;
+    p.staysActiveInBackground = false;
+    p.showNowPlayingNotification = false;
     p.loop = false;
     p.muted = true;
     p.volume = 0;
   });
+
+  const canPlayNow = useCallback(
+    () =>
+      isActiveRef.current &&
+      appForegroundActiveRef.current &&
+      AppState.currentState === 'active' &&
+      !userPausedRef.current,
+    [userPausedRef]
+  );
+
+  const pausePlayerImmediately = useCallback(() => {
+    try {
+      player.staysActiveInBackground = false;
+      player.showNowPlayingNotification = false;
+      player.pause();
+      player.muted = true;
+      player.volume = 0;
+    } catch {}
+    onPlayingChangeRef.current(false);
+    onBufferingChangeRef.current(false);
+  }, [player]);
 
   // Expose imperative play/pause & seek controls to parent card
   useEffect(() => {
@@ -2329,11 +2391,13 @@ function ShortItemPlayerSurface({
       togglePlayPause: () => {
         if (!isActiveRef.current) return;
         const nextPaused = !userPausedRef.current;
-        onUserPausedChange(nextPaused);
+        onUserPausedChangeRef.current(nextPaused);
         try {
-          if (nextPaused) {
-            player.pause();
+          if (nextPaused || !appForegroundActiveRef.current || AppState.currentState !== 'active') {
+            pausePlayerImmediately();
           } else {
+            player.staysActiveInBackground = false;
+            player.showNowPlayingNotification = false;
             player.muted = isMutedRef.current;
             player.volume = isMutedRef.current ? 0 : 1;
             player.play();
@@ -2350,8 +2414,10 @@ function ShortItemPlayerSurface({
         }
         try {
           player.currentTime = clamped;
-          onTimeUpdate(clamped);
-          if (isActiveRef.current && !userPausedRef.current) {
+          onTimeUpdateRef.current(clamped);
+          if (canPlayNow()) {
+            player.staysActiveInBackground = false;
+            player.showNowPlayingNotification = false;
             player.play();
           }
         } catch {}
@@ -2363,21 +2429,21 @@ function ShortItemPlayerSurface({
   }, [
     player,
     controlRef,
-    onUserPausedChange,
-    onTimeUpdate,
     userPausedRef,
     windowStartRef,
     windowEndRef,
     autoAdvancedRef,
+    canPlayNow,
+    pausePlayerImmediately,
   ]);
 
   // Listen to AVPlayer status, playing state, and time updates
   useEffect(() => {
     const statusSub = player.addListener('statusChange', (ev) => {
       if (ev.status === 'loading') {
-        onBufferingChange(true);
+        onBufferingChangeRef.current(true);
       } else if (ev.status === 'readyToPlay') {
-        onBufferingChange(false);
+        onBufferingChangeRef.current(false);
 
         // Validate 5-minute window against actual video duration
         const dur = Number(player.duration || 0);
@@ -2389,7 +2455,7 @@ function ShortItemPlayerSurface({
             item.startSec,
             usedWindowsRef.current
           );
-          onWindowResolved(validated.startSec, validated.endSec);
+          onWindowResolvedRef.current(validated.startSec, validated.endSec);
           seenKeysRef.current.add(
             `${item.fileKey}|${Math.floor(validated.startSec / 60)}`
           );
@@ -2400,37 +2466,42 @@ function ShortItemPlayerSurface({
           initialSeekDoneRef.current = true;
           try {
             player.currentTime = windowStartRef.current;
-            onTimeUpdate(windowStartRef.current);
+            onTimeUpdateRef.current(windowStartRef.current);
           } catch {}
         }
 
         try {
-          if (isActiveRef.current && !userPausedRef.current) {
+          if (canPlayNow()) {
+            player.staysActiveInBackground = false;
+            player.showNowPlayingNotification = false;
             player.muted = isMutedRef.current;
             player.volume = isMutedRef.current ? 0 : 1;
             player.play();
           } else {
-            player.muted = true;
-            player.volume = 0;
-            player.pause();
+            pausePlayerImmediately();
           }
         } catch {}
       } else if (ev.status === 'error') {
-        onBufferingChange(false);
+        onBufferingChangeRef.current(false);
       }
     });
 
     const playingSub = player.addListener('playingChange', (ev) => {
-      onPlayingChange(Boolean(ev.isPlaying));
-      if (ev.isPlaying) {
-        onBufferingChange(false);
+      const playing = Boolean(ev.isPlaying);
+      if (playing && (!isActiveRef.current || !appForegroundActiveRef.current || AppState.currentState !== 'active')) {
+        pausePlayerImmediately();
+        return;
+      }
+      onPlayingChangeRef.current(playing);
+      if (playing) {
+        onBufferingChangeRef.current(false);
       }
     });
 
     const timeSub = player.addListener('timeUpdate', (ev) => {
       const t = Number(ev.currentTime || 0);
       if (!isScrubbingRef.current) {
-        onTimeUpdate(t);
+        onTimeUpdateRef.current(t);
       }
       if (
         isActiveRef.current &&
@@ -2443,7 +2514,7 @@ function ShortItemPlayerSurface({
         try {
           player.pause();
         } catch {}
-        onAutoAdvance(index);
+        onAutoAdvanceRef.current(index);
       }
     });
 
@@ -2461,46 +2532,47 @@ function ShortItemPlayerSurface({
     windowEndRef,
     windowValidatedRef,
     initialSeekDoneRef,
-    userPausedRef,
     autoAdvancedRef,
     isScrubbingRef,
     usedWindowsRef,
     seenKeysRef,
-    onWindowResolved,
-    onTimeUpdate,
-    onPlayingChange,
-    onBufferingChange,
-    onAutoAdvance,
+    canPlayNow,
+    pausePlayerImmediately,
   ]);
 
-  // Sync active/inactive & mute transitions immediately
+  // Sync active/inactive, foreground/lock, & mute transitions immediately
   useEffect(() => {
     try {
-      if (isActive) {
-        autoAdvancedRef.current = false;
-        const cur = Number(player.currentTime || 0);
-        if (
-          initialSeekDoneRef.current &&
-          (cur < windowStartRef.current - 2 || cur >= windowEndRef.current - 1)
-        ) {
-          player.currentTime = windowStartRef.current;
-          onTimeUpdate(windowStartRef.current);
-        }
-        player.muted = isMuted;
-        player.volume = isMuted ? 0 : 1;
-        if (!userPausedRef.current) {
-          player.play();
-        }
-      } else {
-        player.pause();
-        player.muted = true;
-        player.volume = 0;
+      if (!isActive) {
+        pausePlayerImmediately();
         userPausedRef.current = false;
         autoAdvancedRef.current = false;
+        return;
+      }
+      if (!appForegroundActive || AppState.currentState !== 'active') {
+        pausePlayerImmediately();
+        return;
+      }
+      autoAdvancedRef.current = false;
+      const cur = Number(player.currentTime || 0);
+      if (
+        initialSeekDoneRef.current &&
+        (cur < windowStartRef.current - 2 || cur >= windowEndRef.current - 1)
+      ) {
+        player.currentTime = windowStartRef.current;
+        onTimeUpdateRef.current(windowStartRef.current);
+      }
+      player.staysActiveInBackground = false;
+      player.showNowPlayingNotification = false;
+      player.muted = isMuted;
+      player.volume = isMuted ? 0 : 1;
+      if (!userPausedRef.current) {
+        player.play();
       }
     } catch {}
   }, [
     isActive,
+    appForegroundActive,
     isMuted,
     player,
     windowStartRef,
@@ -2508,24 +2580,33 @@ function ShortItemPlayerSurface({
     initialSeekDoneRef,
     userPausedRef,
     autoAdvancedRef,
-    onTimeUpdate,
+    pausePlayerImmediately,
   ]);
 
-  // Pause when app enters background
+  // Pause immediately when locking device, pulling switcher, or returning to Home Screen
   useEffect(() => {
     const sub = AppState.addEventListener('change', (nextState) => {
       if (nextState !== 'active') {
+        pausePlayerImmediately();
+        if (isActiveRef.current && nextState === 'background') {
+          onUserPausedChangeRef.current(true, true);
+        }
+      } else if (
+        isActiveRef.current &&
+        appForegroundActiveRef.current &&
+        !userPausedRef.current
+      ) {
         try {
-          player.pause();
-        } catch {}
-      } else if (isActiveRef.current && !userPausedRef.current) {
-        try {
+          player.staysActiveInBackground = false;
+          player.showNowPlayingNotification = false;
+          player.muted = isMutedRef.current;
+          player.volume = isMutedRef.current ? 0 : 1;
           player.play();
         } catch {}
       }
     });
     return () => sub.remove();
-  }, [player, userPausedRef]);
+  }, [player, userPausedRef, pausePlayerImmediately]);
 
   // Direct VideoPlayer class JSI AI Gimbal control + polling
   // (Subtitle state is sent via a separate method so subtitle cue transitions NEVER reset Vision tracking!)
@@ -2637,13 +2718,30 @@ interface ShortsFeedContentProps {
 function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps) {
   const { width: screenWidth, height: screenHeight } = useWindowDimensions();
   const insets = useSafeAreaInsets();
+  const { isLocked: isAppLocked } = useAuth();
+  const [appState, setAppState] = useState<string>(AppState.currentState || 'active');
+  const appForegroundActive = appState === 'active' && !isAppLocked;
+
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (nextState) => {
+      setAppState(nextState);
+    });
+    return () => sub.remove();
+  }, []);
+
+  useEffect(() => {
+    setNativeVideoPlaybackActive(appForegroundActive);
+    return () => {
+      setNativeVideoPlaybackActive(false);
+    };
+  }, [appForegroundActive]);
 
   const [items, setItems] = useState<ShortClipItem[]>([]);
   const [loadingInitial, setLoadingInitial] = useState<boolean>(true);
   const [loadError, setLoadError] = useState<string>('');
   const [activeIndex, setActiveIndex] = useState<number>(0);
   const [isLandscape, setIsLandscape] = useState<boolean>(false);
-  const [landscapeFillMode, setLandscapeFillMode] = useState<'contain' | 'cover'>('contain');
+  const [landscapeFillMode, setLandscapeFillMode] = useState<'contain' | 'cover'>('cover');
   const [isMuted, setIsMuted] = useState<boolean>(false);
   const [subLang, setSubLang] = useState<SubtitleLangMode>('vn');
   const [aiGimbalEnabled, setAiGimbalEnabled] = useState<boolean>(true);
@@ -2802,6 +2900,12 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
       }
     };
   }, [screenHeight, screenWidth, isLandscape, items.length, snapListToLockedIndex]);
+
+  useEffect(() => {
+    if (isLandscape) {
+      setLandscapeFillMode('cover');
+    }
+  }, [isLandscape]);
 
   const handleToggleLandscape = useCallback(() => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
@@ -3002,6 +3106,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
         index={index}
         totalCount={items.length}
         isActive={index === activeIndex}
+        appForegroundActive={appForegroundActive}
         shouldMountPlayer={index >= activeIndex - 1 && index <= activeIndex + 2}
         itemWidth={screenWidth}
         itemHeight={screenHeight}
@@ -3030,6 +3135,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
     ),
     [
       activeIndex,
+      appForegroundActive,
       items.length,
       screenWidth,
       screenHeight,
@@ -3101,7 +3207,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
           onViewableItemsChanged={onViewableItemsChanged}
           viewabilityConfig={viewabilityConfig}
           onScrollToIndexFailed={() => {}}
-          extraData={`${activeIndex}-${items.length}-${isLandscape}-${landscapeFillMode}-${isMuted}-${subLang}-${aiGimbalEnabled}-${showPanHint}-${isManualPanLocked}-${isLandscapeScreenLocked}`}
+          extraData={`${activeIndex}-${appForegroundActive}-${items.length}-${isLandscape}-${landscapeFillMode}-${isMuted}-${subLang}-${aiGimbalEnabled}-${showPanHint}-${isManualPanLocked}-${isLandscapeScreenLocked}`}
         />
       )}
 
@@ -3109,7 +3215,10 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
       {toastText ? (
         <View
           pointerEvents="none"
-          style={[styles.toastWrap, { top: Math.max(insets.top + 62, 68) }]}
+          style={[
+            styles.toastWrap,
+            { top: isLandscape ? 66 : Math.max(insets.top + 62, 68) },
+          ]}
         >
           <ShortsGlass radius={40} style={styles.toastPill} contentStyle={styles.toastContent}>
             <Text style={styles.toastText}>{toastText}</Text>
@@ -3130,7 +3239,6 @@ export function ShortsModal({
   useEffect(() => {
     if (visible) {
       wasVisibleRef.current = true;
-      setNativeVideoPlaybackActive(true);
     } else if (wasVisibleRef.current) {
       wasVisibleRef.current = false;
       setNativeVideoPlaybackActive(false);
@@ -3169,11 +3277,11 @@ export function ShortsModal({
 const styles = StyleSheet.create({
   rootContainer: {
     flex: 1,
-    backgroundColor: COLORS.bg,
+    backgroundColor: '#000000',
   },
   skeletonRoot: {
     flex: 1,
-    backgroundColor: COLORS.bg,
+    backgroundColor: '#000000',
     position: 'relative',
   },
   /* Unified Liquid Glass surface */
@@ -3288,7 +3396,12 @@ const styles = StyleSheet.create({
   },
   shortsPill: {
     height: 36,
-    minWidth: 96,
+    minWidth: 92,
+  },
+  shortsPillAiBorder: {
+    borderRadius: 40,
+    borderWidth: 1.75,
+    borderColor: '#22C55E',
   },
   shortsPillContent: {
     flex: 1,
@@ -3296,13 +3409,13 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 14,
-    gap: 7,
   },
   shortsLiveDot: {
     width: 7,
     height: 7,
     borderRadius: 4,
     backgroundColor: COLORS.accent,
+    marginRight: 7,
   },
   shortsPillText: {
     color: '#FFFFFF',
@@ -3313,15 +3426,15 @@ const styles = StyleSheet.create({
   aiLiveTag: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 3,
-    backgroundColor: 'rgba(52, 211, 153, 0.18)',
+    gap: 4,
+    backgroundColor: 'rgba(34, 197, 94, 0.2)',
     borderRadius: 40,
-    paddingHorizontal: 6,
-    paddingVertical: 2,
+    paddingHorizontal: 7,
+    paddingVertical: 2.5,
   },
   aiLiveTagText: {
     color: '#34D399',
-    fontSize: 10,
+    fontSize: 10.5,
     fontWeight: '800',
   },
   timeBadge: {
@@ -3362,15 +3475,6 @@ const styles = StyleSheet.create({
     color: '#E2E8F0',
     fontSize: 12,
     fontWeight: '600',
-  },
-  aiMovingPillHighlight: {
-    borderWidth: 1,
-    borderColor: 'rgba(52, 211, 153, 0.55)',
-    borderRadius: 40,
-  },
-  aiMovingPillText: {
-    color: '#FFFFFF',
-    fontWeight: '800',
   },
   lockNoticePill: {
     height: 38,
@@ -3497,9 +3601,9 @@ const styles = StyleSheet.create({
   },
   rightActionColumn: {
     position: 'absolute',
-    right: 12,
+    right: 10,
     alignItems: 'center',
-    gap: 12,
+    gap: 14,
     zIndex: 10,
   },
   actionBtnItem: {
@@ -3507,56 +3611,66 @@ const styles = StyleSheet.create({
     width: 62,
     position: 'relative',
   },
-  actionIconCircle: {
-    width: 48,
-    height: 48,
+  actionAvatarWrap: {
+    width: 46,
+    height: 46,
+    borderRadius: 23,
+    borderWidth: 1.5,
+    borderColor: '#FFFFFF',
+    overflow: 'hidden',
     marginBottom: 4,
-  },
-  actionAvatarRing: {
-    borderWidth: 2,
-    borderColor: COLORS.accent,
-    borderRadius: 40,
+    shadowColor: '#000000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.55,
+    shadowRadius: 5,
   },
   actionAvatarImg: {
     width: '100%',
     height: '100%',
-    borderRadius: 40,
+    borderRadius: 23,
+  },
+  actionBareIconWrap: {
+    width: 46,
+    height: 40,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 2,
+    position: 'relative',
+  },
+  actionBareIconShadow: {
+    textShadowColor: 'rgba(0, 0, 0, 0.65)',
+    textShadowOffset: { width: 0, height: 1.5 },
+    textShadowRadius: 6,
   },
   avatarPlayDot: {
     position: 'absolute',
-    top: 34,
-    right: 6,
-    width: 18,
-    height: 18,
-    borderRadius: 9,
+    width: 19,
+    height: 19,
+    borderRadius: 9.5,
     backgroundColor: COLORS.accent,
     alignItems: 'center',
     justifyContent: 'center',
     borderWidth: 1.5,
     borderColor: '#FFFFFF',
   },
-  actionIconSaved: {
-    borderWidth: 1.5,
-    borderColor: 'rgba(251, 191, 36, 0.7)',
-    borderRadius: 40,
+  avatarPlayDotCentered: {
+    top: 36,
+    alignSelf: 'center',
   },
-  actionIconActive: {
-    borderWidth: 1.5,
-    borderColor: 'rgba(255, 255, 255, 0.65)',
-    borderRadius: 40,
+  avatarPlayDotIconFallback: {
+    top: 24,
+    right: 6,
   },
-  actionIconAiOn: {
-    borderWidth: 1.5,
-    borderColor: 'rgba(52, 211, 153, 0.65)',
-    borderRadius: 40,
+  actionAvatarLabel: {
+    marginTop: 5,
   },
   actionIconDisabled: {
     opacity: 0.45,
   },
   actionLabel: {
     color: '#F8FAFC',
-    fontSize: 11,
-    fontWeight: '600',
+    fontSize: 11.5,
+    fontWeight: '700',
     textAlign: 'center',
     textShadowColor: 'rgba(0, 0, 0, 0.85)',
     textShadowOffset: { width: 0, height: 1 },
@@ -3564,8 +3678,8 @@ const styles = StyleSheet.create({
   },
   subMiniBadge: {
     position: 'absolute',
-    bottom: 4,
-    right: 4,
+    bottom: 0,
+    right: 2,
     backgroundColor: COLORS.accent,
     paddingHorizontal: 5,
     paddingVertical: 1,
@@ -3790,7 +3904,8 @@ const styles = StyleSheet.create({
   },
   lsRightSideCapsule: {
     position: 'absolute',
-    top: '29%',
+    top: '50%',
+    transform: [{ translateY: -69 }],
     paddingVertical: 6,
     paddingHorizontal: 5,
     gap: 6,
@@ -4082,7 +4197,7 @@ const styles = StyleSheet.create({
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: COLORS.bg,
+    backgroundColor: '#000000',
     paddingHorizontal: 28,
   },
   loadingCard: {
