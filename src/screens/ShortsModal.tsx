@@ -26,6 +26,7 @@ import * as Haptics from 'expo-haptics';
 import * as ScreenOrientation from 'expo-screen-orientation';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BouncyButton } from '../components/BouncyButton';
+import { CachedImage } from '../components/LazyImage';
 import {
   AiGimbalIcon,
   CenterSeekButton,
@@ -1203,8 +1204,9 @@ const ShortItemCard = React.memo(function ShortItemCard({
                 onAutoAdvance={onAutoAdvance}
               />
             ) : item.posterUrl ? (
-              <Image
+              <CachedImage
                 source={{ uri: item.posterUrl }}
+                cacheKey={item.videosId > 0 ? `poster:${item.videosId}` : undefined}
                 style={StyleSheet.absoluteFill}
                 resizeMode="cover"
                 blurRadius={8}
@@ -1416,8 +1418,9 @@ const ShortItemCard = React.memo(function ShortItemCard({
                 ]}
               >
                 {showAvatarImage ? (
-                  <Image
+                  <CachedImage
                     source={{ uri: item.posterUrl }}
+                    cacheKey={item.videosId > 0 ? `poster:${item.videosId}` : undefined}
                     style={styles.actionAvatarImg}
                     resizeMode="cover"
                     onError={() => setPosterFailed(true)}
@@ -1903,8 +1906,9 @@ const ShortItemCard = React.memo(function ShortItemCard({
                     <BouncyButton activeOpacity={0.82} pressScale={0.86} onPress={handleOpenFullPress}>
                       <GlassSurface variant="liquid" radius={40} intensity={28} style={styles.lsAvatarPill}>
                         {showAvatarImage ? (
-                          <Image
+                          <CachedImage
                             source={{ uri: item.posterUrl }}
+                            cacheKey={item.videosId > 0 ? `poster:${item.videosId}` : undefined}
                             style={styles.lsAvatarThumb}
                             resizeMode="cover"
                             onError={() => setPosterFailed(true)}

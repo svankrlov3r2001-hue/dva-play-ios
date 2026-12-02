@@ -24,6 +24,7 @@ import * as ScreenOrientation from 'expo-screen-orientation';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { showAppAlert } from '../components/AppAlertModal';
 import { BouncyButton } from '../components/BouncyButton';
+import { CachedImage } from '../components/LazyImage';
 import {
   CenterSeekButton,
   GlassSurface,
@@ -791,6 +792,7 @@ function PlayerModalSession({
   const [isInPip, setIsInPip] = useState(false);
   const isInPipRef = useRef(false);
   isInPipRef.current = isInPip;
+  const lastPipStopAtRef = useRef<number>(0);
 
   // Subtitles & Preload states
   const [vnCues, setVnCues] = useState<ParsedVttCue[]>([]);
@@ -1081,7 +1083,7 @@ function PlayerModalSession({
       ) {
         ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.LANDSCAPE).catch(() => {});
       }
-    }, 650);
+    }, 140);
   }, [visible, clearPipRestoreTimer]);
 
   // Subscriptions: offline store + proxy config + loopback server
@@ -3804,10 +3806,8 @@ function PlayerModalSession({
         if (preBackgroundPlayingRef.current === null) {
           preBackgroundPlayingRef.current = Boolean(p.playing) && !userExplicitlyPausedRef.current;
         }
-        if (!userExplicitlyPausedRef.current) {
-          flushActivePlaybackSessionNow(nextState === 'background');
-        }
-        if (nextState === 'background') {
+        if (!userExplicitlyPausedRef.current && nextState === 'background') {
+          flushActivePlaybackSessionNow(true);
           void persistCurrentProgress(true);
         }
       } else if (nextState === 'active') {
@@ -3818,11 +3818,21 @@ function PlayerModalSession({
         if (isLockedRef.current || isInPipRef.current || unlockingScreenRef.current) return;
 
         // Transient system overlays (Control Center, Notification Center, Face ID prompt) only trigger
-        // 'inactive' -> 'active'. Do NOT run destructive loopback socket checks or forced stream reloads!
+        // 'inactive' -> 'active'. Keep live playback pipeline completely untouched to prevent any stutter.
         if (!cameFromRealBackground) {
           if (p.status === 'error') {
             void recoverForegroundPlaybackIfNeeded(false);
-          } else if ((prevPlay || !userExplicitlyPausedRef.current) && !p.playing) {
+          } else if (prevPlay && !userExplicitlyPausedRef.current && !p.playing) {
+            try {
+              p.play();
+            } catch {}
+          }
+          return;
+        }
+
+        const withinPipRestoreGrace = Date.now() - lastPipStopAtRef.current < 1600;
+        if (withinPipRestoreGrace && p.status !== 'error') {
+          if (!userExplicitlyPausedRef.current && !p.playing) {
             try {
               p.play();
             } catch {}
@@ -5196,14 +5206,22 @@ function PlayerModalSession({
             } as any)}
             onPictureInPictureStart={() => {
               if (activeLayerRef.current !== 'A') return;
+              isInPipRef.current = true;
               setIsInPip(true);
               clearPipRestoreTimer();
             }}
             onPictureInPictureStop={() => {
               if (activeLayerRef.current !== 'A') return;
+              lastPipStopAtRef.current = Date.now();
+              isInPipRef.current = false;
               setIsInPip(false);
               setFirstFrameReady(true);
               setRenderSkeleton(false);
+              if (!userExplicitlyPausedRef.current && playerA.status !== 'error' && !playerA.playing) {
+                try {
+                  playerA.play();
+                } catch {}
+              }
               scheduleLandscapeRestoreAfterPip();
             }}
           />
@@ -5245,14 +5263,22 @@ function PlayerModalSession({
             } as any)}
             onPictureInPictureStart={() => {
               if (activeLayerRef.current !== 'B') return;
+              isInPipRef.current = true;
               setIsInPip(true);
               clearPipRestoreTimer();
             }}
             onPictureInPictureStop={() => {
               if (activeLayerRef.current !== 'B') return;
+              lastPipStopAtRef.current = Date.now();
+              isInPipRef.current = false;
               setIsInPip(false);
               setFirstFrameReady(true);
               setRenderSkeleton(false);
+              if (!userExplicitlyPausedRef.current && playerB.status !== 'error' && !playerB.playing) {
+                try {
+                  playerB.play();
+                } catch {}
+              }
               scheduleLandscapeRestoreAfterPip();
             }}
           />
@@ -5947,7 +5973,7 @@ function PlayerModalSession({
                     >
                       <GlassSurface variant="liquid" radius={40} intensity={28} style={styles.nextEpPill}>
                         {nextEpThumbUri ? (
-                          <Image
+                          <CachedImage
                             source={{ uri: nextEpThumbUri }}
                             style={styles.nextEpThumb}
                             resizeMode="cover"

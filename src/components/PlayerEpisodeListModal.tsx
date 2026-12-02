@@ -16,6 +16,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AppAlertInlineHost } from './AppAlertModal';
 import { BouncyButton } from './BouncyButton';
 import { GlassSurface, WaterDropPopupView } from './GlassSurface';
+import { CachedImage } from './LazyImage';
 import { SkeletonCrossfade } from './SkeletonCrossfade';
 import { EpisodeGridSkeleton } from './SkeletonLoaders';
 import { COLORS } from '../constants/config';
@@ -169,7 +170,7 @@ function EpisodeCardThumb({
   return (
     <View style={styles.thumbBox}>
       {currentUri ? (
-        <Image
+        <CachedImage
           source={{ uri: currentUri }}
           style={styles.thumbImg}
           resizeMode="cover"
@@ -471,7 +472,7 @@ export function PlayerEpisodeListModal({
               <View style={[styles.sidebar, { width: sidebarWidth }]}>
                 <View pointerEvents="none" style={styles.sidebarBgClip}>
                   {resolvedPoster ? (
-                    <Image
+                    <CachedImage
                       source={{ uri: resolvedPoster }}
                       style={styles.sidebarBgImg}
                       blurRadius={22}

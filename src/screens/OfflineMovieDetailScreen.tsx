@@ -18,6 +18,7 @@ import { AmbientAppBackground } from '../components/AmbientAppBackground';
 import { showAppAlert } from '../components/AppAlertModal';
 import { BouncyButton } from '../components/BouncyButton';
 import { GlassSurface } from '../components/GlassSurface';
+import { CachedImage } from '../components/LazyImage';
 import { COLORS, GLASS_SHADOW, RADII } from '../constants/config';
 import {
   cacheOfflineMovieMeta,
@@ -81,7 +82,7 @@ function LocalFirstImage({
   }
   if (stage === 'remote' && remoteUri && !offlineOnlyMode) {
     return (
-      <Image
+      <CachedImage
         source={{ uri: remoteUri }}
         style={style}
         resizeMode="cover"
@@ -109,8 +110,9 @@ function StarAvatarImage({
     );
   }
   return (
-    <Image
+    <CachedImage
       source={{ uri }}
+      cacheKey={star.id ? `star:${star.id}` : undefined}
       style={styles.starAvatar}
       resizeMode="cover"
       onError={() => setFailed(true)}

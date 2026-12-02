@@ -17,6 +17,7 @@ import { AmbientAppBackground } from '../components/AmbientAppBackground';
 import { showAppAlert, showUnavailableMovieAlert } from '../components/AppAlertModal';
 import { BouncyButton } from '../components/BouncyButton';
 import { GlassSurface } from '../components/GlassSurface';
+import { CachedImage } from '../components/LazyImage';
 import { MovieCard } from '../components/MovieCard';
 import { OfflineDownloadSheet } from '../components/OfflineDownloadSheet';
 import { SkeletonCrossfade } from '../components/SkeletonCrossfade';
@@ -354,8 +355,9 @@ export function MovieDetailScreen({
           >
             {/* Backdrop Banner */}
             <View style={styles.heroBox}>
-              <Image
+              <CachedImage
                 source={{ uri: movie.poster_url || movie.thumbnail_url }}
+                cacheKey={movie.poster_url ? `poster:${movie.videos_id}` : `thumb:${movie.videos_id}`}
                 style={styles.heroImg}
                 resizeMode="cover"
               />
@@ -372,8 +374,9 @@ export function MovieDetailScreen({
               </View>
 
               <View style={styles.posterSummary}>
-                <Image
+                <CachedImage
                   source={{ uri: movie.thumbnail_url || movie.poster_url }}
+                  cacheKey={movie.thumbnail_url ? `thumb:${movie.videos_id}` : `poster:${movie.videos_id}`}
                   style={styles.miniPoster}
                   resizeMode="cover"
                 />
@@ -711,8 +714,9 @@ export function MovieDetailScreen({
                             radius={18}
                             style={styles.starCard}
                           >
-                            <Image
+                            <CachedImage
                               source={{ uri: star.image_url }}
+                              cacheKey={star.id ? `star:${star.id}` : undefined}
                               style={styles.starAvatar}
                               resizeMode="cover"
                             />

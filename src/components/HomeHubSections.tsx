@@ -102,6 +102,7 @@ export function AnimeHeroSection({
         <BlurView intensity={28} tint="systemUltraThinMaterialDark" style={StyleSheet.absoluteFill} />
         <LazyImage
           uri={active.poster_url || active.thumbnail_url}
+          cacheKey={active.poster_url ? `poster:${active.videos_id}` : `thumb:${active.videos_id}`}
           style={styles.animeBgImg}
           resizeMode="cover"
         />
@@ -226,6 +227,7 @@ export function AnimeHeroSection({
             >
               <LazyImage
                 uri={item.thumbnail_url || item.poster_url}
+                cacheKey={item.thumbnail_url ? `thumb:${item.videos_id}` : `poster:${item.videos_id}`}
                 style={styles.thumbImg}
                 resizeMode="cover"
               />

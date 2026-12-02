@@ -65,6 +65,10 @@ import {
 } from './src/services/downloadService';
 import { ensureOfflineMediaServer } from './src/services/localMediaServer';
 import {
+  ensureImageCacheInitialized,
+  setImageCacheAutoDeleteDays,
+} from './src/services/imageCacheService';
+import {
   probeConnectivity,
   startNetworkMonitor,
   subscribeAutoOfflineRequest,
@@ -219,6 +223,7 @@ function RootAppContent() {
 
   useEffect(() => {
     ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {});
+    ensureImageCacheInitialized().catch(() => {});
     loadActivePlaybackSession()
       .then((s) => {
         setPendingAutoResume(s);
@@ -309,6 +314,11 @@ function RootAppContent() {
     if (!settingsLoaded) return;
     void syncMovieNotificationsConfig(settings.movieNotificationsEnabled);
   }, [settingsLoaded, settings.movieNotificationsEnabled]);
+
+  useEffect(() => {
+    if (!settingsLoaded) return;
+    void setImageCacheAutoDeleteDays(settings.imageCacheAutoDeleteDays || 3);
+  }, [settingsLoaded, settings.imageCacheAutoDeleteDays]);
 
   const checkAppUpdateOnEntry = useCallback(async (forceOpen = false) => {
     const now = Date.now();

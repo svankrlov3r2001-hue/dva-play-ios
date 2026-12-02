@@ -12,6 +12,7 @@ import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { BouncyButton } from './BouncyButton';
 import { GlassSurface, WaterDropPopupView } from './GlassSurface';
+import { CachedImage } from './LazyImage';
 import { COLORS, RADII } from '../constants/config';
 import {
   AppSettings,
@@ -557,7 +558,11 @@ export function PlayerOverlayPanels({
                 <View style={styles.infoCard}>
                   <View style={styles.infoTop}>
                     {movieCtx?.poster_url ? (
-                      <Image source={{ uri: movieCtx.poster_url }} style={styles.infoPoster} />
+                      <CachedImage
+                        source={{ uri: movieCtx.poster_url }}
+                        cacheKey={movieCtx?.videos_id ? `poster:${movieCtx.videos_id}` : undefined}
+                        style={styles.infoPoster}
+                      />
                     ) : null}
                     <View style={{ flex: 1, gap: 4 }}>
                       <Text style={styles.infoTitle}>{movieCtx?.title || title}</Text>
@@ -595,7 +600,7 @@ export function PlayerOverlayPanels({
                 <View style={styles.infoCard}>
                   <View style={styles.memberHead}>
                     {avatarUri ? (
-                      <Image source={{ uri: avatarUri }} style={styles.memberAvatar} />
+                      <CachedImage source={{ uri: avatarUri }} style={styles.memberAvatar} />
                     ) : (
                       <View style={[styles.memberAvatar, styles.avatarPlaceholder]}>
                         <Ionicons name="person" size={24} color="#FFF" />

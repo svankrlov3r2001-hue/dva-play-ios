@@ -88,6 +88,7 @@ export function MovieCard({
         <View style={styles.landscapeImageWrap}>
           <LazyImage
             uri={item.poster_url || item.thumbnail_url}
+            cacheKey={item.poster_url ? `poster:${item.videos_id}` : `thumb:${item.videos_id}`}
             style={styles.fillImage}
             resizeMode="cover"
           />
@@ -115,6 +116,7 @@ export function MovieCard({
         <View style={styles.watchedFooter}>
           <LazyImage
             uri={item.thumbnail_url || item.poster_url}
+            cacheKey={item.thumbnail_url ? `thumb:${item.videos_id}` : `poster:${item.videos_id}`}
             style={styles.watchedMiniThumb}
             resizeMode="cover"
           />
@@ -152,6 +154,7 @@ export function MovieCard({
         <View style={styles.theatricalHeroBox}>
           <LazyImage
             uri={item.poster_url || item.thumbnail_url}
+            cacheKey={item.poster_url ? `poster:${item.videos_id}` : `thumb:${item.videos_id}`}
             style={styles.fillImage}
             resizeMode="cover"
           />
@@ -165,6 +168,7 @@ export function MovieCard({
             <View style={styles.theatricalThumbWrap}>
               <LazyImage
                 uri={item.thumbnail_url || item.poster_url}
+                cacheKey={item.thumbnail_url ? `thumb:${item.videos_id}` : `poster:${item.videos_id}`}
                 style={styles.fillImage}
                 resizeMode="cover"
               />
@@ -213,6 +217,7 @@ export function MovieCard({
         <View style={styles.landscapeImageWrap}>
           <LazyImage
             uri={item.poster_url || item.thumbnail_url}
+            cacheKey={item.poster_url ? `poster:${item.videos_id}` : `thumb:${item.videos_id}`}
             style={styles.fillImage}
             resizeMode="cover"
           />
@@ -262,6 +267,7 @@ export function MovieCard({
         <View style={[styles.top10PosterWrap, { height: cardW * 1.48 }]}>
           <LazyImage
             uri={item.thumbnail_url || item.poster_url}
+            cacheKey={item.thumbnail_url ? `thumb:${item.videos_id}` : `poster:${item.videos_id}`}
             style={styles.fillImage}
             resizeMode="cover"
           />
@@ -310,6 +316,7 @@ export function MovieCard({
       <View style={[styles.verticalImageWrap, { height: cardW * 1.48 }]}>
         <LazyImage
           uri={item.thumbnail_url || item.poster_url}
+          cacheKey={item.thumbnail_url ? `thumb:${item.videos_id}` : `poster:${item.videos_id}`}
           style={styles.fillImage}
           resizeMode="cover"
         />

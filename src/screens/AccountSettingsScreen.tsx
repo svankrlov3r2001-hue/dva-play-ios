@@ -72,6 +72,13 @@ import {
   subscribeOfflineDownloads,
 } from '../services/downloadService';
 import {
+  clearImageCacheWithStats,
+  getImageCacheStats,
+  ImageCacheStats,
+  setImageCacheAutoDeleteDays,
+  subscribeImageCacheStats,
+} from '../services/imageCacheService';
+import {
   applyOtaReloadNow,
   checkAndFetchOtaCombinedAsync,
   getDirectInstallFallbackUrl,
@@ -106,6 +113,14 @@ const AUTO_DELETE_DAY_OPTIONS: { days: number; label: string }[] = [
   { days: 30, label: '1 tháng' },
   { days: 60, label: '2 tháng' },
   { days: 90, label: '3 tháng' },
+];
+
+const IMAGE_CACHE_DAY_OPTIONS: { days: number; label: string }[] = [
+  { days: 1, label: '1 ngày' },
+  { days: 3, label: '3 ngày' },
+  { days: 7, label: '7 ngày' },
+  { days: 14, label: '14 ngày' },
+  { days: 30, label: '1 tháng' },
 ];
 
 const THREAD_COUNT_OPTIONS = [1, 2, 3, 4, 5, 6];
@@ -162,6 +177,7 @@ export function AccountSettingsScreen({
   const [passkeyCount, setPasskeyCount] = useState(0);
   const [passkeyBusy, setPasskeyBusy] = useState(false);
   const [testingMovieNotif, setTestingMovieNotif] = useState(false);
+  const [imageCacheStats, setImageCacheStats] = useState<ImageCacheStats>({ count: 0, totalBytes: 0 });
   const enterAnim = useRef(new Animated.Value(0)).current;
 
   const ensureNotificationPermission = useCallback(async (): Promise<boolean> => {
@@ -327,7 +343,9 @@ export function AccountSettingsScreen({
   };
 
   useEffect(() => {
+    const unsubImg = subscribeImageCacheStats(setImageCacheStats);
     if (visible) {
+      getImageCacheStats().then(setImageCacheStats).catch(() => {});
       enterAnim.setValue(0);
       Animated.timing(enterAnim, {
         toValue: 1,
@@ -341,6 +359,7 @@ export function AccountSettingsScreen({
       enterAnim.stopAnimation();
       enterAnim.setValue(0);
     }
+    return unsubImg;
   }, [visible, enterAnim]);
 
   useEffect(() => {
@@ -737,6 +756,30 @@ export function AccountSettingsScreen({
     ]);
   };
 
+  const handleClearImageCache = () => {
+    if (imageCacheStats.count === 0 && imageCacheStats.totalBytes === 0) return;
+    const sizeText = formatBytes(imageCacheStats.totalBytes);
+    showAppAlert(
+      'Dọn sạch bộ nhớ đệm ảnh?',
+      `Toàn bộ ${imageCacheStats.count} ảnh bìa phim (${sizeText}) đã lưu tạm sẽ bị xóa để giải phóng dung lượng. Ảnh mới sẽ tự động lưu lại khi bạn lướt xem phim.`,
+      [
+        { text: 'Hủy', style: 'cancel' },
+        {
+          text: 'Dọn sạch',
+          style: 'destructive',
+          onPress: () => {
+            Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+            clearImageCacheWithStats()
+              .then(() => {
+                setImageCacheStats({ count: 0, totalBytes: 0 });
+              })
+              .catch(() => {});
+          },
+        },
+      ]
+    );
+  };
+
   const handleLogout = () => {
     showAppAlert('Đăng xuất?', 'Bạn muốn đăng xuất tài khoản khỏi iPhone?', [
       { text: 'Hủy', style: 'cancel' },
@@ -1098,6 +1141,82 @@ export function AccountSettingsScreen({
                 })}
               </ScrollView>
             ) : null}
+          </View>
+
+          <View style={styles.insetDivider} />
+          <View style={styles.groupedColumnRow}>
+            <View style={styles.storageTopRow}>
+              <View style={[styles.iosBadge, { backgroundColor: '#EC4899' }]}>
+                <Ionicons name="images" size={16} color="#FFFFFF" />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.settingLabel}>Bộ nhớ đệm ảnh phim</Text>
+                <Text style={styles.settingDesc}>
+                  {imageCacheStats.count > 0 || imageCacheStats.totalBytes > 0
+                    ? `${imageCacheStats.count} ảnh (ngang & dọc) • Đã dùng ${formatBytes(imageCacheStats.totalBytes)}`
+                    : 'Chưa có ảnh lưu tạm • Tự động lưu ảnh khi lướt xem'}
+                </Text>
+              </View>
+              <BouncyButton
+                style={[
+                  styles.cleanPillBtn,
+                  imageCacheStats.count === 0 && imageCacheStats.totalBytes === 0 && { opacity: 0.45 },
+                ]}
+                onPress={handleClearImageCache}
+                disabled={imageCacheStats.count === 0 && imageCacheStats.totalBytes === 0}
+              >
+                <Text style={styles.cleanPillTxt}>Dọn sạch</Text>
+              </BouncyButton>
+            </View>
+          </View>
+
+          <View style={styles.insetDivider} />
+          <View style={styles.groupedColumnRow}>
+            <View style={styles.rowHeaderTop}>
+              <View style={[styles.iosBadge, { backgroundColor: '#FF9F0A' }]}>
+                <Ionicons name="time" size={15} color="#FFFFFF" />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.settingLabel}>Tự động xóa ảnh không sử dụng</Text>
+                <Text style={styles.settingDesc}>
+                  {`Tự động xóa ảnh sau ${
+                    IMAGE_CACHE_DAY_OPTIONS.find(
+                      (d) => d.days === (settings.imageCacheAutoDeleteDays || 3)
+                    )?.label || `${settings.imageCacheAutoDeleteDays || 3} ngày`
+                  } không dùng để nhường chỗ cho ảnh mới`}
+                </Text>
+              </View>
+              <Text style={styles.rightValuePill}>
+                {IMAGE_CACHE_DAY_OPTIONS.find(
+                  (d) => d.days === (settings.imageCacheAutoDeleteDays || 3)
+                )?.label || `${settings.imageCacheAutoDeleteDays || 3} ngày`}
+              </Text>
+            </View>
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.horizontalChipsScroll}
+            >
+              {IMAGE_CACHE_DAY_OPTIONS.map((opt) => {
+                const active = (settings.imageCacheAutoDeleteDays || 3) === opt.days;
+                return (
+                  <BouncyButton
+                    key={opt.days}
+                    activeOpacity={0.78}
+                    style={[styles.chipPill, active && styles.chipPillActive]}
+                    onPress={() => {
+                      Haptics.selectionAsync();
+                      void updateSetting('imageCacheAutoDeleteDays', opt.days);
+                      void setImageCacheAutoDeleteDays(opt.days);
+                    }}
+                  >
+                    <Text style={[styles.chipPillTxt, active && styles.chipPillTxtActive]}>
+                      {opt.label}
+                    </Text>
+                  </BouncyButton>
+                );
+              })}
+            </ScrollView>
           </View>
 
           <View style={styles.insetDivider} />

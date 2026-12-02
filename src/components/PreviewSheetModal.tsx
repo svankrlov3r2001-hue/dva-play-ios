@@ -25,6 +25,7 @@ import { AmbientAppBackground } from './AmbientAppBackground';
 import { showUnavailableMovieAlert } from './AppAlertModal';
 import { BouncyButton } from './BouncyButton';
 import { GlassSurface } from './GlassSurface';
+import { CachedImage } from './LazyImage';
 import { SkeletonCrossfade } from './SkeletonCrossfade';
 import { PreviewSheetSkeleton } from './SkeletonLoaders';
 
@@ -742,8 +743,9 @@ export function PreviewSheetModal({
                   style={[StyleSheet.absoluteFill, { opacity: previewContentOpacity }]}
                 >
                   {previewBackdropUri ? (
-                    <Image
+                    <CachedImage
                       source={{ uri: previewBackdropUri }}
+                      cacheKey={info?.videos_id ? `poster:${info.videos_id}` : undefined}
                       style={StyleSheet.absoluteFill}
                       resizeMode="cover"
                     />
@@ -834,8 +836,9 @@ export function PreviewSheetModal({
                       contentContainerStyle={styles.content}
                     >
                       {info.image_name && info.image_name !== 'false' ? (
-                        <Image
+                        <CachedImage
                           source={{ uri: info.image_name }}
+                          cacheKey={info.videos_id ? `logo:${info.videos_id}` : undefined}
                           style={styles.logoTitleImg}
                           resizeMode="contain"
                         />

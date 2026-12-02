@@ -79,6 +79,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   offlineStorageLimitGb: 20,
   offlineAutoDeleteEnabled: false,
   offlineAutoDeleteDays: 7,
+  imageCacheAutoDeleteDays: 3,
   offlineAntiStallEnabled: true,
   offlineThrottleWhileWatching: true,
   offlineDownloadNotifyEnabled: true,
@@ -248,6 +249,10 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
               merged.offlineAutoDeleteDays = Math.max(
                 3,
                 Math.min(90, Math.round(Number(merged.offlineAutoDeleteDays) || 7))
+              );
+              merged.imageCacheAutoDeleteDays = Math.max(
+                1,
+                Math.min(90, Math.round(Number(merged.imageCacheAutoDeleteDays) || 3))
               );
               settingsRef.current = merged;
               setSettings(merged);

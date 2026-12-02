@@ -3,13 +3,16 @@ const path = require('path');
 const { withDangerousMod } = require('expo/config-plugins');
 const { DVA_AUDIO_DSP_SWIFT } = require('./dvaIosAudioDspSwift');
 
-const SWIFT_PATCH_MARKER = 'DVA_NATIVE_PROXY_PATCHED_V4';
+const SWIFT_PATCH_MARKER = 'DVA_NATIVE_PROXY_PATCHED_V5';
 const OBJC_PATCH_MARKER = 'DVA_NATIVE_PROXY_WEBVIEW_PATCHED';
-const VIDEO_MODULE_PATCH_MARKER = 'DVA_IOS_VIDEO_CONTRAST_MODULE_V3';
-const VIDEO_VIEW_PATCH_MARKER = 'DVA_IOS_VIDEO_CONTRAST_VIEW_V3';
+const VIDEO_MODULE_PATCH_MARKER = 'DVA_IOS_VIDEO_CONTRAST_MODULE_V4';
+const VIDEO_VIEW_PATCH_MARKER = 'DVA_IOS_VIDEO_CONTRAST_VIEW_V4';
 const VIDEO_PLAYER_ITEM_PATCH_MARKER = 'DVA_IOS_VIDEO_ITEM_TX3G_V2';
 const VIDEO_PLAYER_AUDIO_PATCH_MARKER = 'DVA_IOS_VIDEO_PLAYER_AUDIO_V2';
-const ORIENTATION_CONTROLLER_PATCH_MARKER = 'DVA_IOS_PIP_DELEGATE_FORWARD_V1';
+const ORIENTATION_CONTROLLER_PATCH_MARKER = 'DVA_IOS_PIP_DELEGATE_FORWARD_V2';
+const ORIENTATION_WRAPPER_PATCH_MARKER = 'DVA_IOS_WRAPPER_SAFE_INSETS_V1';
+const VIDEO_MANAGER_PATCH_MARKER = 'DVA_IOS_VIDEO_MANAGER_PIP_V1';
+const DVA_ENSURE_MEDIA_SERVERS_NOTIF = 'DvaEnsureMediaServersAliveNotification';
 
 function applyExpoFetchModulePatch(sourceText) {
   const normalized = String(sourceText || '').replace(/\r\n/g, '\n');
@@ -405,6 +408,42 @@ private func dvaBindLoopbackListenSocket(preferredPort: UInt16) -> (fd: Int32, p
   return attemptBind(0)
 }
 
+private func dvaProbeLoopbackPortConnectable(_ port: UInt16) -> Bool {
+  guard port > 0 else { return false }
+  let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+  if fd < 0 { return false }
+  defer { _ = Darwin.close(fd) }
+  dvaConfigureSocketNoSigPipe(fd)
+  let flags = Darwin.fcntl(fd, F_GETFL, 0)
+  if flags >= 0 {
+    _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+  }
+  var addr = sockaddr_in()
+  addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+  addr.sin_family = sa_family_t(AF_INET)
+  addr.sin_port = port.bigEndian
+  addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+  let res = withUnsafePointer(to: &addr) {
+    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+      Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+    }
+  }
+  if res == 0 {
+    return true
+  }
+  if errno != EINPROGRESS {
+    return false
+  }
+  var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+  let pRes = Darwin.poll(&pfd, 1, 80)
+  if pRes <= 0 {
+    return false
+  }
+  var soErr: Int32 = 0
+  var soLen = socklen_t(MemoryLayout<Int32>.size)
+  return Darwin.getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) == 0 && soErr == 0
+}
+
 /**
  * In-app loopback HTTP CONNECT relay on 127.0.0.1:<localPort>.
  * Automatically injects "Proxy-Authorization: Basic ..." upfront on the first CONNECT/HTTP
@@ -558,13 +597,8 @@ private final class DvaLocalProxyRelay: @unchecked Sendable {
     lock.unlock()
 
     if shouldHeal {
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+      DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.05) { [weak self] in
         guard let self, !self.isStopped else { return }
-#if os(iOS) && canImport(UIKit)
-        if UIApplication.shared.applicationState == .background {
-          return
-        }
-#endif
         _ = self.ensureListening()
       }
     }
@@ -2793,18 +2827,34 @@ private final class DvaLocalMediaServer: @unchecked Sendable {
     let t1 = nc.addObserver(
       forName: UIApplication.willEnterForegroundNotification,
       object: nil,
-      queue: .main
+      queue: nil
     ) { [weak self] _ in
-      _ = self?.ensureListening(forceRebind: false)
+      guard let self else { return }
+      if !self.isHealthy || !dvaProbeLoopbackPortConnectable(self.localPort) {
+        _ = self.ensureListening(forceRebind: true)
+      }
     }
     let t2 = nc.addObserver(
       forName: UIApplication.didBecomeActiveNotification,
       object: nil,
-      queue: .main
+      queue: nil
     ) { [weak self] _ in
-      _ = self?.ensureListening(forceRebind: false)
+      guard let self else { return }
+      if !self.isHealthy || !dvaProbeLoopbackPortConnectable(self.localPort) {
+        _ = self.ensureListening(forceRebind: true)
+      }
     }
-    self.fgObserverTokens = [t1, t2]
+    let t3 = nc.addObserver(
+      forName: Notification.Name("${DVA_ENSURE_MEDIA_SERVERS_NOTIF}"),
+      object: nil,
+      queue: nil
+    ) { [weak self] _ in
+      guard let self else { return }
+      if !self.isHealthy || !dvaProbeLoopbackPortConnectable(self.localPort) {
+        _ = self.ensureListening(forceRebind: true)
+      }
+    }
+    self.fgObserverTokens = [t1, t2, t3]
 #endif
   }
 
@@ -2884,14 +2934,9 @@ private final class DvaLocalMediaServer: @unchecked Sendable {
     lock.unlock()
 
     if shouldHeal {
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) { [weak self] in
+      DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.04) { [weak self] in
         guard let self, !self.isStopped else { return }
-#if os(iOS) && canImport(UIKit)
-        if UIApplication.shared.applicationState == .background {
-          return
-        }
-#endif
-        _ = self.ensureListening(forceRebind: false)
+        _ = self.ensureListening(forceRebind: true)
       }
     }
   }
@@ -5905,7 +5950,7 @@ private final class DvaMetalContrastRenderer: @unchecked Sendable {
     passDesc.colorAttachments[0].texture = drawable.texture
     passDesc.colorAttachments[0].loadAction = .clear
     passDesc.colorAttachments[0].storeAction = .store
-    passDesc.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+    passDesc.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
 
     guard let commandBuffer = mtlCommandQueue.makeCommandBuffer(),
           let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDesc) else {
@@ -5983,6 +6028,8 @@ private final class DvaVideoContrastOverlayView: UIView {
   private var externalPlaybackObserver: NSKeyValueObservation?
   private var videoGravityObserver: NSKeyValueObservation?
   private var isAppActive: Bool = true
+  private var transitionGeneration: Int = 0
+  private var isFadingOut: Bool = false
 
   weak var ownerPlayerViewController: AVPlayerViewController? {
     didSet {
@@ -6044,16 +6091,17 @@ private final class DvaVideoContrastOverlayView: UIView {
 
   private init(context: DvaSharedMetalContext) {
     super.init(frame: .zero)
-    self.isOpaque = true
-    self.backgroundColor = .black
+    self.isOpaque = false
+    self.backgroundColor = .clear
     self.isUserInteractionEnabled = false
+    self.alpha = 0.0
     self.isHidden = true
 
     if let mLayer = self.layer as? CAMetalLayer, let mtlDevice = context.device {
       mLayer.device = mtlDevice
       mLayer.pixelFormat = .bgra8Unorm
       mLayer.framebufferOnly = true
-      mLayer.isOpaque = true
+      mLayer.isOpaque = false
       mLayer.maximumDrawableCount = 3
       mLayer.allowsNextDrawableTimeout = true
       if let srgb = CGColorSpace(name: CGColorSpace.sRGB) {
@@ -6195,6 +6243,10 @@ private final class DvaVideoContrastOverlayView: UIView {
     detachOutput()
     attachedItem = item
     renderer?.resetSessionState()
+    transitionGeneration += 1
+    isFadingOut = false
+    self.layer.removeAllAnimations()
+    self.alpha = 0.0
     self.isHidden = true
     updateActiveState()
   }
@@ -6221,6 +6273,31 @@ private final class DvaVideoContrastOverlayView: UIView {
     videoOutput = nil
   }
 
+  private func ensureDisplayLinkRunning() {
+    if displayLink == nil {
+      let proxy = DvaDisplayLinkProxy(target: self)
+      let dl = CADisplayLink(target: proxy, selector: #selector(DvaDisplayLinkProxy.onTick(_:)))
+      displayLinkProxy = proxy
+      displayLink = dl
+      applyDisplayLinkFrameRate()
+      dl.add(to: .main, forMode: .common)
+    } else {
+      applyDisplayLinkFrameRate()
+    }
+  }
+
+  private func stopDisplayLinkAndOutputImmediately() {
+    displayLink?.invalidate()
+    displayLink = nil
+    displayLinkProxy = nil
+    renderer?.setEnabled(false)
+    self.layer.removeAllAnimations()
+    self.alpha = 0.0
+    self.isHidden = true
+    isFadingOut = false
+    detachOutput()
+  }
+
   private func updateActiveState() {
     let isAirPlay = observedPlayer?.isExternalPlaybackActive == true
     let canRender = isAppActive && !isInPictureInPicture && !isAirPlay && attachedItem != nil
@@ -6228,27 +6305,34 @@ private final class DvaVideoContrastOverlayView: UIView {
     let shouldPrewarmOnly = !isEnabled && isPrewarmed && canRender
 
     if shouldRunLoop {
+      transitionGeneration += 1
+      isFadingOut = false
       renderer?.setEnabled(true)
       syncMetalLayerGeometry()
       if let grav = ownerPlayerViewController?.videoGravity.rawValue {
         renderer?.setGravity(grav)
       }
       ensureOutputAttached()
-      if displayLink == nil {
-        let proxy = DvaDisplayLinkProxy(target: self)
-        let dl = CADisplayLink(target: proxy, selector: #selector(DvaDisplayLinkProxy.onTick(_:)))
-        displayLinkProxy = proxy
-        displayLink = dl
-        applyDisplayLinkFrameRate()
-        dl.add(to: .main, forMode: .common)
-      } else {
-        applyDisplayLinkFrameRate()
+      ensureDisplayLinkRunning()
+      if !self.isHidden && self.alpha < 0.99 {
+        UIView.animate(
+          withDuration: 0.30,
+          delay: 0,
+          options: [.beginFromCurrentState, .curveEaseOut, .allowUserInteraction]
+        ) {
+          self.alpha = 1.0
+        }
       }
       stepFrame()
     } else if shouldPrewarmOnly {
+      transitionGeneration += 1
+      isFadingOut = false
       displayLink?.invalidate()
       displayLink = nil
       displayLinkProxy = nil
+      self.layer.removeAllAnimations()
+      self.alpha = 0.0
+      self.isHidden = true
       renderer?.setEnabled(true)
       syncMetalLayerGeometry()
       if let grav = ownerPlayerViewController?.videoGravity.rawValue {
@@ -6256,26 +6340,44 @@ private final class DvaVideoContrastOverlayView: UIView {
       }
       ensureOutputAttached()
       stepFrame(allowPrewarmSingleShot: true)
+    } else if !isEnabled && canRender && !self.isHidden && self.alpha > 0.01 {
+      // Smoothly dissolve contrast down back to live AVPlayerLayer without any black flash
+      transitionGeneration += 1
+      let gen = transitionGeneration
+      isFadingOut = true
+      renderer?.setEnabled(true)
+      ensureOutputAttached()
+      ensureDisplayLinkRunning()
+      UIView.animate(
+        withDuration: 0.32,
+        delay: 0,
+        options: [.beginFromCurrentState, .curveEaseInOut, .allowUserInteraction],
+        animations: {
+          self.alpha = 0.0
+        },
+        completion: { [weak self] _ in
+          guard let self else { return }
+          guard self.transitionGeneration == gen && !self.isEnabled else { return }
+          self.stopDisplayLinkAndOutputImmediately()
+        }
+      )
     } else {
-      displayLink?.invalidate()
-      displayLink = nil
-      displayLinkProxy = nil
-      renderer?.setEnabled(false)
-      // AVPlayerLayer underneath always retains the live decoded frame because suppressesPlayerRendering is never enabled.
-      self.isHidden = true
-      detachOutput()
+      transitionGeneration += 1
+      stopDisplayLinkAndOutputImmediately()
     }
   }
 
   func stepFrame(allowPrewarmSingleShot: Bool = false) {
     let isAirPlay = observedPlayer?.isExternalPlaybackActive == true
-    let canDrawNow = (isEnabled || (allowPrewarmSingleShot && isPrewarmed))
+    let allowDuringFadeOut = isFadingOut && !isEnabled
+    let canDrawNow = (isEnabled || allowDuringFadeOut || (allowPrewarmSingleShot && isPrewarmed))
       && isAppActive
       && !isInPictureInPicture
       && !isAirPlay
       && UIApplication.shared.applicationState != .background
     guard canDrawNow else {
-      if !isEnabled && !isPrewarmed {
+      if !isEnabled && !isPrewarmed && !isFadingOut {
+        self.alpha = 0.0
         self.isHidden = true
       }
       return
@@ -6293,14 +6395,23 @@ private final class DvaVideoContrastOverlayView: UIView {
       isPausedPlayback: isPausedNow
     ) { [weak self] in
       guard let self else { return }
-      guard (self.isEnabled || self.isPrewarmed)
+      guard self.isEnabled
+              && !self.isFadingOut
               && self.isAppActive
               && !self.isInPictureInPicture
               && self.observedPlayer?.isExternalPlaybackActive != true else {
         return
       }
       if self.isHidden {
+        self.alpha = 0.0
         self.isHidden = false
+        UIView.animate(
+          withDuration: 0.34,
+          delay: 0,
+          options: [.beginFromCurrentState, .curveEaseOut, .allowUserInteraction]
+        ) {
+          self.alpha = 1.0
+        }
       }
     }
   }
@@ -6486,7 +6597,9 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     }
     _contrastOverlayView?.setAVPlayer(self.player?.ref)
     _contrastOverlayView?.isLowFps = contrastLowFps
-    _contrastOverlayView?.contrastPreset = (shouldEnable || shouldPrewarm) ? resolvedPreset : "off"
+    if shouldEnable || shouldPrewarm {
+      _contrastOverlayView?.contrastPreset = resolvedPreset
+    }
     _contrastOverlayView?.isPrewarmed = shouldPrewarm
     _contrastOverlayView?.isEnabled = shouldEnable
   }
@@ -6508,6 +6621,7 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
   private var dvaItemStatusObs: NSKeyValueObservation?
   private var dvaItemTracksObs: NSKeyValueObservation?
   private var dvaLateCueReloadedItemId: ObjectIdentifier?
+  private var dvaLastAppliedPipSubKey: String?
   private var dvaLifecycleObservers: [NSObjectProtocol] = []
   private var dvaBgTaskId: UIBackgroundTaskIdentifier = .invalid
 
@@ -6721,10 +6835,11 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
 
   private func dvaPreparePipForEntry() {
     guard self.player?.ref.currentItem != nil else { return }
+    dvaIsPreparingPip = true
+    NotificationCenter.default.post(name: Notification.Name("${DVA_ENSURE_MEDIA_SERVERS_NOTIF}"), object: nil)
+    dvaBeginPipBackgroundGrace()
     let pref = self.pipSubLang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     guard pref != "off" else { return }
-    dvaIsPreparingPip = true
-    dvaBeginPipBackgroundGrace()
     dvaApplyPipSubtitleSelection(enable: true)
   }
 
@@ -6808,6 +6923,11 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     }
     let pref = self.pipSubLang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     let shouldShow = enable && pref != "off"
+    let stateKey = "\\(ObjectIdentifier(item).hashValue):\\(shouldShow ? 1 : 0):\\(pref)"
+    if dvaLastAppliedPipSubKey == stateKey {
+      return
+    }
+    dvaLastAppliedPipSubKey = stateKey
     dvaSyncItemSubtitleTracks(for: item, activeInPip: shouldShow)
 
     if !shouldShow {
@@ -6848,7 +6968,6 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
 
     if dvaCachedLegibleItem === item, let cachedGroup = dvaCachedLegibleGroup, !cachedGroup.options.isEmpty {
       dvaApplySelectionGroup(cachedGroup, to: item, avPlayer: avPlayer, enable: true)
-      dvaNudgePausedFrameIfNeeded(avPlayer: avPlayer, item: item)
       return
     }
 
@@ -6867,9 +6986,6 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
         let curShow = self.dvaIsInPip || self.dvaIsPreparingPip || self.playerViewController.isInPictureInPicture
         if let group, !group.options.isEmpty {
           self.dvaApplySelectionGroup(group, to: currentItem, avPlayer: currentAvPlayer, enable: curShow)
-          if curShow {
-            self.dvaNudgePausedFrameIfNeeded(avPlayer: currentAvPlayer, item: currentItem)
-          }
         }
       }
     }
@@ -6953,6 +7069,7 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
   public func playerViewControllerWillStartPictureInPicture(_ playerViewController: AVPlayerViewController) {
     dvaIsPreparingPip = true
     dvaIsInPip = true
+    NotificationCenter.default.post(name: Notification.Name("${DVA_ENSURE_MEDIA_SERVERS_NOTIF}"), object: nil)
     #if canImport(Metal)
     _contrastOverlayView?.isInPictureInPicture = true
     #endif
@@ -6967,6 +7084,22 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     #endif
     dvaApplyPipSubtitleSelection(enable: false)
   }
+
+  public func playerViewControllerWillStopPictureInPicture(_ playerViewController: AVPlayerViewController) {
+    NotificationCenter.default.post(name: Notification.Name("${DVA_ENSURE_MEDIA_SERVERS_NOTIF}"), object: nil)
+    if let avPlayer = self.player?.ref {
+      avPlayer.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+    }
+    dvaApplyPipSubtitleSelection(enable: false)
+  }
+
+  public func playerViewController(
+    _ playerViewController: AVPlayerViewController,
+    restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
+  ) {
+    NotificationCenter.default.post(name: Notification.Name("${DVA_ENSURE_MEDIA_SERVERS_NOTIF}"), object: nil)
+    completionHandler(true)
+  }
   #endif
 
   public func playerViewControllerDidStartPictureInPicture(_ playerViewController: AVPlayerViewController) {
@@ -6977,10 +7110,6 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     _contrastOverlayView?.isInPictureInPicture = true
     #endif
     dvaApplyPipSubtitleSelection(enable: true)
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-      guard let self, self.dvaIsInPip else { return }
-      self.dvaApplyPipSubtitleSelection(enable: true)
-    }
     #endif
     onPictureInPictureStart()
   }
@@ -6989,13 +7118,11 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     #if !os(tvOS)
     dvaIsInPip = false
     dvaIsPreparingPip = false
+    dvaLastAppliedPipSubKey = nil
     #if canImport(Metal)
     _contrastOverlayView?.isInPictureInPicture = false
     #endif
     dvaApplyPipSubtitleSelection(enable: false)
-    if let avPlayer = self.player?.ref, let item = avPlayer.currentItem {
-      dvaNudgePausedFrameIfNeeded(avPlayer: avPlayer, item: item)
-    }
     #endif
     onPictureInPictureStop()
   }`
@@ -7016,7 +7143,14 @@ function applyExpoOrientationControllerPatch(sourceText) {
     throw new Error('Could not find playerViewControllerDidStartPictureInPicture anchor in OrientationAVPlayerViewController.swift');
   }
 
-  return normalized.replace(
+  const restoreAnchor = `    } else {
+      completionHandler(false)
+    }`;
+  if (!normalized.includes(restoreAnchor)) {
+    throw new Error('Could not find restoreUserInterface fallback anchor in OrientationAVPlayerViewController.swift');
+  }
+
+  let updated = normalized.replace(
     target,
     `  // ${ORIENTATION_CONTROLLER_PATCH_MARKER}
   func playerViewControllerWillStartPictureInPicture(_ playerViewController: AVPlayerViewController) {
@@ -7036,6 +7170,78 @@ function applyExpoOrientationControllerPatch(sourceText) {
   }
 
 ${target}`
+  );
+
+  updated = updated.replace(
+    restoreAnchor,
+    `    } else if let forwardDelegate, forwardDelegate.responds(to: #selector(AVPlayerViewControllerDelegate.playerViewController(_:restoreUserInterfaceForPictureInPictureStopWithCompletionHandler:))) {
+      forwardDelegate.playerViewController?(playerViewController, restoreUserInterfaceForPictureInPictureStopWithCompletionHandler: completionHandler)
+    } else {
+      completionHandler(true)
+    }`
+  );
+
+  return updated;
+}
+
+function applyExpoOrientationControllerWrapperPatch(sourceText) {
+  const normalized = String(sourceText || '').replace(/\r\n/g, '\n');
+  if (normalized.includes(ORIENTATION_WRAPPER_PATCH_MARKER)) {
+    return normalized;
+  }
+
+  const target = `  func refreshSafeAreaInsets() {
+    controller.view.removeFromSuperview()
+    view.addSubview(controller.view)
+  }`;
+  if (!normalized.includes(target)) {
+    throw new Error('Could not find refreshSafeAreaInsets anchor in OrientationAVPlayerViewControllerWrapper.swift');
+  }
+
+  return normalized.replace(
+    target,
+    `  // ${ORIENTATION_WRAPPER_PATCH_MARKER}
+  func refreshSafeAreaInsets() {
+    if controller.view.superview !== view {
+      view.addSubview(controller.view)
+    }
+    controller.view.frame = view.bounds
+    controller.view.setNeedsLayout()
+    controller.view.layoutIfNeeded()
+  }`
+  );
+}
+
+function applyExpoVideoManagerPatch(sourceText) {
+  const normalized = String(sourceText || '').replace(/\r\n/g, '\n');
+  if (normalized.includes(VIDEO_MANAGER_PATCH_MARKER)) {
+    return normalized;
+  }
+
+  const target = `      if player.staysActiveInBackground == true {
+        player.ref.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+      } else if !videoView.playerViewController.isInPictureInPicture {
+        player.ref.audiovisualBackgroundPlaybackPolicy = .pauses
+        player.ref.pause()
+      }`;
+  if (!normalized.includes(target)) {
+    throw new Error('Could not find onAppBackgrounded policy anchor in VideoManager.swift');
+  }
+
+  return normalized.replace(
+    target,
+    `      // ${VIDEO_MANAGER_PATCH_MARKER}
+      #if !os(tvOS)
+      let pipReady = videoView.allowPictureInPicture || videoView.playerViewController.isInPictureInPicture
+      #else
+      let pipReady = videoView.playerViewController.isInPictureInPicture
+      #endif
+      if player.staysActiveInBackground == true || pipReady {
+        player.ref.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+      } else {
+        player.ref.audiovisualBackgroundPlaybackPolicy = .pauses
+        player.ref.pause()
+      }`
   );
 }
 
@@ -7721,6 +7927,40 @@ function patchNodeModules(projectRoot) {
     }
   }
 
+  const orientationWrapperPath = path.join(
+    projectRoot,
+    'node_modules',
+    'expo-video',
+    'ios',
+    'OrientationAVPlayerViewControllerWrapper.swift'
+  );
+  let orientationWrapperChanged = false;
+  if (fs.existsSync(orientationWrapperPath)) {
+    const raw = fs.readFileSync(orientationWrapperPath, 'utf8');
+    const patched = applyExpoOrientationControllerWrapperPatch(raw);
+    if (patched !== raw.replace(/\r\n/g, '\n')) {
+      fs.writeFileSync(orientationWrapperPath, patched, 'utf8');
+      orientationWrapperChanged = true;
+    }
+  }
+
+  const videoManagerPath = path.join(
+    projectRoot,
+    'node_modules',
+    'expo-video',
+    'ios',
+    'VideoManager.swift'
+  );
+  let videoManagerChanged = false;
+  if (fs.existsSync(videoManagerPath)) {
+    const raw = fs.readFileSync(videoManagerPath, 'utf8');
+    const patched = applyExpoVideoManagerPatch(raw);
+    if (patched !== raw.replace(/\r\n/g, '\n')) {
+      fs.writeFileSync(videoManagerPath, patched, 'utf8');
+      videoManagerChanged = true;
+    }
+  }
+
   const videoPlayerItemPath = path.join(
     projectRoot,
     'node_modules',
@@ -7780,7 +8020,7 @@ function patchNodeModules(projectRoot) {
     expoVideoPrebuildsRemoved = true;
   }
 
-  return { fetchModuleChanged, webViewChanged, videoModuleChanged, videoViewChanged, videoPlayerItemChanged, videoPlayerChanged, orientationCtrlChanged, appDelegateChanged, expoVideoPrebuildsRemoved };
+  return { fetchModuleChanged, webViewChanged, videoModuleChanged, videoViewChanged, videoPlayerItemChanged, videoPlayerChanged, orientationCtrlChanged, orientationWrapperChanged, videoManagerChanged, appDelegateChanged, expoVideoPrebuildsRemoved };
 }
 
 function applyExpoAppDelegatePatch(source) {
@@ -8038,6 +8278,8 @@ withIosNativeProxy.applyExpoVideoViewPatch = applyExpoVideoViewPatch;
 withIosNativeProxy.applyExpoVideoPlayerItemPatch = applyExpoVideoPlayerItemPatch;
 withIosNativeProxy.applyExpoVideoPlayerPatch = applyExpoVideoPlayerPatch;
 withIosNativeProxy.applyExpoOrientationControllerPatch = applyExpoOrientationControllerPatch;
+withIosNativeProxy.applyExpoOrientationControllerWrapperPatch = applyExpoOrientationControllerWrapperPatch;
+withIosNativeProxy.applyExpoVideoManagerPatch = applyExpoVideoManagerPatch;
 withIosNativeProxy.applyExpoAppDelegatePatch = applyExpoAppDelegatePatch;
 withIosNativeProxy.patchNodeModules = patchNodeModules;
 module.exports = withIosNativeProxy;

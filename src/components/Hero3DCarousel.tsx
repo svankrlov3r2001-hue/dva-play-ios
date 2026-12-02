@@ -18,7 +18,7 @@ import { COLORS, GLASS_SHADOW } from '../constants/config';
 import { MovieItem } from '../types/models';
 import { BouncyButton } from './BouncyButton';
 import { GlassSurface } from './GlassSurface';
-import { LazyImage } from './LazyImage';
+import { CachedImage, LazyImage } from './LazyImage';
 import { useShimmerProgress } from './SkeletonLoaders';
 import { resolvePlayableTrailer } from '../services/trailerService';
 
@@ -590,8 +590,13 @@ export function Hero3DCarousel({
   return (
     <View style={[styles.shell, { paddingTop: topInset + 104 }]}>
       {/* Fallback ambient blurred poster background before trailer fades in */}
-      <Image
+      <CachedImage
         source={{ uri: activeItem.poster_url || activeItem.thumbnail_url }}
+        cacheKey={
+          activeItem.poster_url
+            ? `hero_poster:${activeItem.videos_id}`
+            : `thumb:${activeItem.videos_id}`
+        }
         style={styles.backdropImg}
         blurRadius={24}
         resizeMode="cover"
@@ -694,6 +699,11 @@ export function Hero3DCarousel({
             >
               <LazyImage
                 uri={activeItem.thumbnail_url || activeItem.poster_url}
+                cacheKey={
+                  activeItem.thumbnail_url
+                    ? `thumb:${activeItem.videos_id}`
+                    : `poster:${activeItem.videos_id}`
+                }
                 style={styles.cardPoster}
                 resizeMode="cover"
               />

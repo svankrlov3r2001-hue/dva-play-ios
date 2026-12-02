@@ -17,6 +17,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { showAppAlert } from '../components/AppAlertModal';
 import { BouncyButton } from '../components/BouncyButton';
 import { GlassSurface } from '../components/GlassSurface';
+import { CachedImage } from '../components/LazyImage';
 import { LibrarySegmentBar } from '../components/LibrarySegmentBar';
 import { MovieCard } from '../components/MovieCard';
 import { SkeletonCrossfade } from '../components/SkeletonCrossfade';
@@ -92,7 +93,7 @@ function OfflinePosterImage({
   }
   if (stage === 'remote' && remoteUri && !offlineOnlyMode) {
     return (
-      <Image
+      <CachedImage
         source={{ uri: remoteUri }}
         style={style}
         resizeMode="cover"

@@ -22,6 +22,7 @@ import { showAppAlert } from '../components/AppAlertModal';
 import { BouncyButton } from '../components/BouncyButton';
 import { GlassSurface, WaterDropPopupView } from '../components/GlassSurface';
 import { Hero3DCarousel } from '../components/Hero3DCarousel';
+import { CachedImage } from '../components/LazyImage';
 import {
   AnimeHeroSection,
   CountryHubBoxSection,
@@ -424,8 +425,9 @@ export function HomeScreen({
                 }}
               >
                 {user?.avatar_url && !avatarFailed ? (
-                  <Image
+                  <CachedImage
                     source={{ uri: user.avatar_url }}
+                    cacheKey={user.user_id ? `avatar:${user.user_id}` : undefined}
                     style={styles.avatarCircleImg}
                     resizeMode="cover"
                     onError={() => setAvatarFailed(true)}
@@ -736,8 +738,9 @@ export function HomeScreen({
                               { width: notifCardW, height: notifPosterH },
                             ]}
                           >
-                            <Image
+                            <CachedImage
                               source={{ uri: n.thumbnail_url }}
+                              cacheKey={`thumb:${n.videos_id}`}
                               style={StyleSheet.absoluteFill}
                               resizeMode="cover"
                             />

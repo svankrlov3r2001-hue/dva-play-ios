@@ -16,6 +16,7 @@ import {
 import { syncMovieNotificationsConfig } from './notificationService';
 import { resetProxyToFactoryAsync } from './proxyService';
 import { clearShortsCache } from './shortsService';
+import { clearImageCacheWithStats, setImageCacheAutoDeleteDays } from './imageCacheService';
 
 export type AppResetMode = 'full_reset' | 'keep_offline' | 'subtitles_only';
 
@@ -213,10 +214,11 @@ export async function runAppResetFlow(opts: {
     2
   );
   await clearShortsCache().catch(() => {});
+  const imgCacheRes = await clearImageCacheWithStats().catch(() => ({ deletedCount: 0, freedBytes: 0 }));
   const ttsBytes = await purgeCacheSubdirectory('dva_tts');
   const nativeBytes = await clearAllNativeCaches();
   const looseBytes = await sweepLooseTempFilesInCacheRoot();
-  const systemCacheFreed = shortsBytes + ttsBytes + nativeBytes + looseBytes;
+  const systemCacheFreed = shortsBytes + imgCacheRes.freedBytes + ttsBytes + nativeBytes + looseBytes;
   totalFreedBytes += systemCacheFreed;
 
   entries.push({
@@ -309,6 +311,7 @@ export async function runAppResetFlow(opts: {
     wifiOnlyDownload: DEFAULT_SETTINGS.wifiOnlyDownload,
     downloadNotifyEnabled: DEFAULT_SETTINGS.offlineDownloadNotifyEnabled,
   });
+  void setImageCacheAutoDeleteDays(DEFAULT_SETTINGS.imageCacheAutoDeleteDays);
   syncMovieNotificationsConfig(DEFAULT_SETTINGS.movieNotificationsEnabled);
 
   entries.push({

@@ -457,6 +457,7 @@ export interface AppSettings {
   offlineStorageLimitGb: number;
   offlineAutoDeleteEnabled: boolean;
   offlineAutoDeleteDays: number;
+  imageCacheAutoDeleteDays: number;
   offlineAntiStallEnabled: boolean;
   offlineThrottleWhileWatching: boolean;
   offlineDownloadNotifyEnabled: boolean;
