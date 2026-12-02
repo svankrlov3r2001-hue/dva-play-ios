@@ -1,12 +1,17 @@
-import React, { useCallback } from 'react';
-import { ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
+import React, { useCallback, useEffect, useMemo, useRef } from 'react';
+import { Animated, Easing, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { BouncyButton } from './BouncyButton';
 import { COLORS } from '../constants/config';
-import { AUDIO_AI_STRENGTH_META } from '../constants/mediaEnhancePresets';
+import {
+  AUDIO_AI_MODE_META,
+  AUDIO_AI_STRENGTH_META,
+  DEFAULT_AUDIO_AI_MODES,
+  sanitizeAudioAiModes,
+} from '../constants/mediaEnhancePresets';
 import { useSettings } from '../context/SettingsContext';
-import { NativeAudioLiveState } from '../types/models';
+import { AudioAiModeId, NativeAudioLiveState } from '../types/models';
 
 interface PlayerAudioSettingsViewProps {
   liveAudioState: NativeAudioLiveState;
@@ -39,17 +44,340 @@ function getRouteBadge(route: NativeAudioLiveState['route']): {
   }
 }
 
+interface AiModeCardProps {
+  label: string;
+  badge?: string;
+  desc: string;
+  color: string;
+  icon: keyof typeof Ionicons.glyphMap;
+  selected: boolean;
+  isLive: boolean;
+  dimmed: boolean;
+  darkCheckIcon?: boolean;
+  pulseAnim: Animated.Value;
+  onPress: () => void;
+}
+
+function AiModeCard({
+  label,
+  badge,
+  desc,
+  color,
+  icon,
+  selected,
+  isLive,
+  dimmed,
+  darkCheckIcon = true,
+  pulseAnim,
+  onPress,
+}: AiModeCardProps) {
+  const haloWashOpacity = useMemo(
+    () =>
+      pulseAnim.interpolate({
+        inputRange: [0, 1],
+        outputRange: [0.05, 0.16],
+      }),
+    [pulseAnim]
+  );
+  const haloBorderOpacity = useMemo(
+    () =>
+      pulseAnim.interpolate({
+        inputRange: [0, 1],
+        outputRange: [0.3, 0.92],
+      }),
+    [pulseAnim]
+  );
+  const dotOpacity = useMemo(
+    () =>
+      pulseAnim.interpolate({
+        inputRange: [0, 1],
+        outputRange: [0.5, 1],
+      }),
+    [pulseAnim]
+  );
+  const dotScale = useMemo(
+    () =>
+      pulseAnim.interpolate({
+        inputRange: [0, 1],
+        outputRange: [0.88, 1.28],
+      }),
+    [pulseAnim]
+  );
+  const ringOpacity = useMemo(
+    () =>
+      pulseAnim.interpolate({
+        inputRange: [0, 1],
+        outputRange: [0.6, 0],
+      }),
+    [pulseAnim]
+  );
+  const ringScale = useMemo(
+    () =>
+      pulseAnim.interpolate({
+        inputRange: [0, 1],
+        outputRange: [1, 2.1],
+      }),
+    [pulseAnim]
+  );
+
+  return (
+    <View style={styles.modeGridCell}>
+      <BouncyButton
+        bounciness="gentle"
+        activeOpacity={0.82}
+        style={[
+          styles.modeCard,
+          selected && {
+            backgroundColor: `${color}1A`,
+            borderColor: `${color}88`,
+          },
+          dimmed && styles.modeCardDimmed,
+        ]}
+        onPress={onPress}
+      >
+        {isLive ? (
+          <>
+            <Animated.View
+              pointerEvents="none"
+              style={[
+                styles.modeCardGlowWash,
+                { backgroundColor: color, opacity: haloWashOpacity },
+              ]}
+            />
+            <Animated.View
+              pointerEvents="none"
+              style={[
+                styles.modeCardGlowBorder,
+                { borderColor: color, opacity: haloBorderOpacity },
+              ]}
+            />
+          </>
+        ) : null}
+
+        <View style={styles.modeCardTop}>
+          <View style={[styles.modeIconWrap, { backgroundColor: `${color}24` }]}>
+            <Ionicons name={icon} size={13.5} color={color} />
+          </View>
+
+          <View style={styles.modeStatusRight}>
+            {isLive ? (
+              <View style={styles.livePulseWrap}>
+                <Animated.View
+                  pointerEvents="none"
+                  style={[
+                    styles.livePulseRing,
+                    {
+                      borderColor: color,
+                      opacity: ringOpacity,
+                      transform: [{ scale: ringScale }],
+                    },
+                  ]}
+                />
+                <Animated.View
+                  style={[
+                    styles.livePulseDot,
+                    {
+                      backgroundColor: color,
+                      opacity: dotOpacity,
+                      transform: [{ scale: dotScale }],
+                    },
+                  ]}
+                />
+              </View>
+            ) : null}
+
+            <View
+              style={[
+                styles.checkCircle,
+                selected
+                  ? { backgroundColor: color, borderColor: color }
+                  : styles.checkCircleIdle,
+              ]}
+            >
+              {selected ? (
+                <Ionicons
+                  name="checkmark"
+                  size={10.5}
+                  color={darkCheckIcon ? '#05080E' : '#FFFFFF'}
+                />
+              ) : null}
+            </View>
+          </View>
+        </View>
+
+        <View style={styles.modeTitleRow}>
+          <Text style={styles.modeTitle}>{label}</Text>
+          {badge ? (
+            <View
+              style={[
+                styles.priorityBadge,
+                { backgroundColor: `${color}24`, borderColor: `${color}66` },
+              ]}
+            >
+              <Text style={[styles.priorityBadgeTxt, { color }]}>{badge}</Text>
+            </View>
+          ) : null}
+        </View>
+
+        <Text style={styles.modeDesc} numberOfLines={2}>
+          {desc}
+        </Text>
+      </BouncyButton>
+    </View>
+  );
+}
+
 export function PlayerAudioSettingsView({ liveAudioState }: PlayerAudioSettingsViewProps) {
-  const { settings, updateSetting } = useSettings();
+  const { settings, updateSetting, updateSettingsBatch } = useSettings();
 
   const routeInfo = getRouteBadge(liveAudioState.route);
   const aiSceneInfo = getAiSceneBadge(liveAudioState.aiScene);
 
-  const ensureEnabledOnAdjust = useCallback(() => {
-    if (!settings.audioEnhanceEnabled) {
-      void updateSetting('audioEnhanceEnabled', true);
+  const isAiAuto = settings.audioAiAuto !== false;
+  const selectedManualModes = useMemo(
+    () => sanitizeAudioAiModes(settings.audioAiModes),
+    [settings.audioAiModes]
+  );
+  const selectedManualSet = useMemo(
+    () => new Set<AudioAiModeId>(selectedManualModes),
+    [selectedManualModes]
+  );
+
+  const liveActiveModes = useMemo(
+    () =>
+      Array.isArray(liveAudioState.aiActiveModes) ? liveAudioState.aiActiveModes : [],
+    [liveAudioState.aiActiveModes]
+  );
+  const liveActiveSet = useMemo(
+    () => new Set<AudioAiModeId>(liveActiveModes),
+    [liveActiveModes]
+  );
+
+  const isAiRunning = Boolean(
+    settings.audioEnhanceEnabled &&
+      settings.audioAiEnabled &&
+      liveAudioState.route !== 'airplay'
+  );
+  const isAutoLive =
+    isAiRunning && isAiAuto && (liveAudioState.active || liveActiveSet.size > 0);
+  const hasAnyLiveGlow = isAiRunning && (isAutoLive || liveActiveSet.size > 0);
+
+  const pulseAnim = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    if (!hasAnyLiveGlow) {
+      pulseAnim.setValue(0);
+      return;
     }
-  }, [settings.audioEnhanceEnabled, updateSetting]);
+    pulseAnim.setValue(0);
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(pulseAnim, {
+          toValue: 1,
+          duration: 920,
+          easing: Easing.inOut(Easing.sin),
+          useNativeDriver: true,
+        }),
+        Animated.timing(pulseAnim, {
+          toValue: 0,
+          duration: 920,
+          easing: Easing.inOut(Easing.sin),
+          useNativeDriver: true,
+        }),
+      ])
+    );
+    loop.start();
+    return () => {
+      loop.stop();
+    };
+  }, [hasAnyLiveGlow, pulseAnim]);
+
+  const headerDotOpacity = useMemo(
+    () =>
+      pulseAnim.interpolate({
+        inputRange: [0, 1],
+        outputRange: [0.5, 1],
+      }),
+    [pulseAnim]
+  );
+  const headerDotScale = useMemo(
+    () =>
+      pulseAnim.interpolate({
+        inputRange: [0, 1],
+        outputRange: [0.9, 1.25],
+      }),
+    [pulseAnim]
+  );
+
+  const handleSelectAuto = useCallback(() => {
+    Haptics.selectionAsync();
+    const patch: Partial<typeof settings> = {
+      audioAiAuto: true,
+      audioAiModes: [...DEFAULT_AUDIO_AI_MODES],
+    };
+    if (!settings.audioEnhanceEnabled) {
+      patch.audioEnhanceEnabled = true;
+    }
+    void updateSettingsBatch(patch);
+  }, [settings.audioEnhanceEnabled, updateSettingsBatch]);
+
+  const handleToggleMode = useCallback(
+    (modeId: AudioAiModeId) => {
+      Haptics.selectionAsync();
+      const basePatch: Partial<typeof settings> = settings.audioEnhanceEnabled
+        ? {}
+        : { audioEnhanceEnabled: true };
+
+      if (isAiAuto) {
+        void updateSettingsBatch({
+          ...basePatch,
+          audioAiAuto: false,
+          audioAiModes: [modeId],
+        });
+        return;
+      }
+
+      const exists = selectedManualSet.has(modeId);
+      if (exists) {
+        const remaining = selectedManualModes.filter((id) => id !== modeId);
+        if (remaining.length === 0) {
+          void updateSettingsBatch({
+            ...basePatch,
+            audioAiAuto: true,
+            audioAiModes: [...DEFAULT_AUDIO_AI_MODES],
+          });
+          return;
+        }
+        void updateSettingsBatch({
+          ...basePatch,
+          audioAiAuto: false,
+          audioAiModes: remaining,
+        });
+        return;
+      }
+
+      const nextModes = DEFAULT_AUDIO_AI_MODES.filter(
+        (id) => id === modeId || selectedManualSet.has(id)
+      );
+      void updateSettingsBatch({
+        ...basePatch,
+        audioAiAuto: false,
+        audioAiModes: nextModes,
+      });
+    },
+    [
+      isAiAuto,
+      selectedManualModes,
+      selectedManualSet,
+      settings.audioEnhanceEnabled,
+      updateSettingsBatch,
+    ]
+  );
+
+  const liveBadgeText =
+    liveActiveModes.length > 1
+      ? `${aiSceneInfo.label} (+${liveActiveModes.length - 1})`
+      : aiSceneInfo.label;
 
   return (
     <ScrollView
@@ -112,15 +440,26 @@ export function PlayerAudioSettingsView({ liveAudioState }: PlayerAudioSettingsV
                     },
                   ]}
                 >
-                  <View style={[styles.aiLiveDot, { backgroundColor: aiSceneInfo.color }]} />
+                  <Animated.View
+                    style={[
+                      styles.aiLiveDot,
+                      { backgroundColor: aiSceneInfo.color },
+                      hasAnyLiveGlow && {
+                        opacity: headerDotOpacity,
+                        transform: [{ scale: headerDotScale }],
+                      },
+                    ]}
+                  />
                   <Text style={[styles.aiLiveTxt, { color: aiSceneInfo.color }]}>
-                    {aiSceneInfo.label}
+                    {liveBadgeText}
                   </Text>
                 </View>
               ) : null}
             </View>
             <Text style={styles.rowSubtitle}>
-              Tự chỉnh mượt theo cảnh thoại, nhạc sôi động & bù âm lượng nhỏ
+              {isAiAuto
+                ? 'Tự động điều phối 5 chế độ, luôn ưu tiên rõ tiếng nhân vật nói'
+                : 'Chọn nhiều chế độ chạy song song theo cảnh phim'}
             </Text>
           </View>
           <Switch
@@ -130,36 +469,92 @@ export function PlayerAudioSettingsView({ liveAudioState }: PlayerAudioSettingsV
             onValueChange={(next) => {
               Haptics.selectionAsync();
               if (next && !settings.audioEnhanceEnabled) {
-                void updateSetting('audioEnhanceEnabled', true);
+                void updateSettingsBatch({
+                  audioEnhanceEnabled: true,
+                  audioAiEnabled: true,
+                });
+              } else {
+                void updateSetting('audioAiEnabled', next);
               }
-              void updateSetting('audioAiEnabled', next);
             }}
           />
         </View>
 
         {settings.audioAiEnabled ? (
-          <View style={[styles.aiStrengthRow, !settings.audioEnhanceEnabled && styles.dimmedBlock]}>
-            <Text style={styles.aiStrengthLabel}>Cường độ AI</Text>
-            <View style={styles.aiStrengthPills}>
-              {AUDIO_AI_STRENGTH_META.map((item) => {
-                const active = settings.audioAiStrength === item.id;
-                return (
-                  <BouncyButton
-                    key={item.id}
-                    bounciness="gentle"
-                    style={[styles.strengthPill, active && styles.strengthPillActive]}
-                    onPress={() => {
-                      Haptics.selectionAsync();
-                      ensureEnabledOnAdjust();
-                      void updateSetting('audioAiStrength', item.id);
-                    }}
-                  >
-                    <Text style={[styles.strengthPillTxt, active && styles.strengthPillTxtActive]}>
-                      {item.label}
-                    </Text>
-                  </BouncyButton>
-                );
-              })}
+          <View style={!settings.audioEnhanceEnabled && styles.dimmedBlock}>
+            {/* Multi-select AI Mode Grid */}
+            <View style={styles.modesSection}>
+              <View style={styles.modesHeaderRow}>
+                <Text style={styles.modesHeaderLabel}>Chế độ AI xử lý</Text>
+                <Text style={styles.modesHeaderHint}>
+                  {isAiAuto
+                    ? 'Tự động · Ưu tiên thoại'
+                    : `Đang chọn ${selectedManualModes.length} chế độ`}
+                </Text>
+              </View>
+
+              <View style={styles.modesGrid}>
+                <AiModeCard
+                  label="Tự động"
+                  desc="Tự động cân bằng cả 5 chế độ, luôn ưu tiên lời thoại"
+                  color="#10B981"
+                  icon="sparkles"
+                  selected={isAiAuto}
+                  isLive={isAutoLive}
+                  dimmed={!settings.audioEnhanceEnabled}
+                  pulseAnim={pulseAnim}
+                  onPress={handleSelectAuto}
+                />
+
+                {AUDIO_AI_MODE_META.map((mode) => (
+                  <AiModeCard
+                    key={mode.id}
+                    label={mode.label}
+                    badge={mode.badge}
+                    desc={mode.desc}
+                    color={mode.color}
+                    icon={mode.icon}
+                    selected={!isAiAuto && selectedManualSet.has(mode.id)}
+                    isLive={isAiRunning && liveActiveSet.has(mode.id)}
+                    dimmed={!settings.audioEnhanceEnabled}
+                    darkCheckIcon={mode.id !== 'bass'}
+                    pulseAnim={pulseAnim}
+                    onPress={() => handleToggleMode(mode.id)}
+                  />
+                ))}
+              </View>
+            </View>
+
+            {/* AI Strength Pills */}
+            <View style={styles.aiStrengthRow}>
+              <Text style={styles.aiStrengthLabel}>Cường độ AI</Text>
+              <View style={styles.aiStrengthPills}>
+                {AUDIO_AI_STRENGTH_META.map((item) => {
+                  const active = settings.audioAiStrength === item.id;
+                  return (
+                    <BouncyButton
+                      key={item.id}
+                      bounciness="gentle"
+                      style={[styles.strengthPill, active && styles.strengthPillActive]}
+                      onPress={() => {
+                        Haptics.selectionAsync();
+                        if (!settings.audioEnhanceEnabled) {
+                          void updateSettingsBatch({
+                            audioEnhanceEnabled: true,
+                            audioAiStrength: item.id,
+                          });
+                        } else {
+                          void updateSetting('audioAiStrength', item.id);
+                        }
+                      }}
+                    >
+                      <Text style={[styles.strengthPillTxt, active && styles.strengthPillTxtActive]}>
+                        {item.label}
+                      </Text>
+                    </BouncyButton>
+                  );
+                })}
+              </View>
             </View>
           </View>
         ) : null}
@@ -188,7 +583,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 12,
     paddingHorizontal: 14,
-    paddingVertical: 12,
+    paddingVertical: 11,
   },
   rowDivider: {
     height: StyleSheet.hairlineWidth,
@@ -221,7 +616,7 @@ const styles = StyleSheet.create({
     color: 'rgba(255,255,255,0.54)',
     fontSize: 11.5,
     marginTop: 2,
-    lineHeight: 15.5,
+    lineHeight: 15,
   },
   routeChip: {
     flexDirection: 'row',
@@ -255,19 +650,160 @@ const styles = StyleSheet.create({
     fontSize: 10,
     fontWeight: '800',
   },
+  modesSection: {
+    paddingHorizontal: 12,
+    paddingTop: 2,
+    paddingBottom: 4,
+  },
+  modesHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 2,
+    marginBottom: 7,
+  },
+  modesHeaderLabel: {
+    color: 'rgba(255,255,255,0.68)',
+    fontSize: 11.5,
+    fontWeight: '700',
+  },
+  modesHeaderHint: {
+    color: 'rgba(255,255,255,0.48)',
+    fontSize: 10.5,
+    fontWeight: '600',
+  },
+  modesGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    marginHorizontal: -3.5,
+  },
+  modeGridCell: {
+    width: '50%',
+    paddingHorizontal: 3.5,
+    marginBottom: 7,
+  },
+  modeCard: {
+    position: 'relative',
+    borderRadius: 15,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.1)',
+    backgroundColor: 'rgba(255,255,255,0.045)',
+    paddingHorizontal: 10,
+    paddingVertical: 8.5,
+    minHeight: 74,
+    overflow: 'hidden',
+  },
+  modeCardDimmed: {
+    opacity: 0.72,
+  },
+  modeCardGlowWash: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    borderRadius: 15,
+  },
+  modeCardGlowBorder: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    borderRadius: 15,
+    borderWidth: 1.5,
+  },
+  modeCardTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 5,
+  },
+  modeIconWrap: {
+    width: 24,
+    height: 24,
+    borderRadius: 7,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  modeStatusRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+  },
+  livePulseWrap: {
+    width: 12,
+    height: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  livePulseRing: {
+    position: 'absolute',
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
+    borderWidth: 1.2,
+  },
+  livePulseDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+  },
+  checkCircle: {
+    width: 17,
+    height: 17,
+    borderRadius: 8.5,
+    borderWidth: 1.25,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  checkCircleIdle: {
+    borderColor: 'rgba(255,255,255,0.24)',
+    backgroundColor: 'rgba(255,255,255,0.04)',
+  },
+  modeTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 5,
+  },
+  modeTitle: {
+    color: '#FFFFFF',
+    fontSize: 12,
+    fontWeight: '700',
+    lineHeight: 15,
+  },
+  priorityBadge: {
+    paddingHorizontal: 5.5,
+    paddingVertical: 1,
+    borderRadius: 99,
+    borderWidth: 1,
+  },
+  priorityBadgeTxt: {
+    fontSize: 9,
+    fontWeight: '800',
+  },
+  modeDesc: {
+    color: 'rgba(255,255,255,0.52)',
+    fontSize: 10,
+    lineHeight: 13.5,
+    marginTop: 2.5,
+  },
   aiStrengthRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: 14,
-    paddingBottom: 13,
-    paddingTop: 2,
+    paddingBottom: 12,
+    paddingTop: 4,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: 'rgba(255,255,255,0.08)',
+    marginTop: 2,
   },
   aiStrengthLabel: {
-    color: 'rgba(255,255,255,0.68)',
+    color: 'rgba(255,255,255,0.72)',
     fontSize: 12,
     fontWeight: '600',
-    marginLeft: 42,
   },
   aiStrengthPills: {
     flexDirection: 'row',

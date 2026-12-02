@@ -1,4 +1,5 @@
 import {
+  AudioAiModeId,
   AudioAiStrength,
   AudioEqBands,
   AudioPresetId,
@@ -245,6 +246,80 @@ export const AUDIO_PRESET_META: {
   { id: 'bass', label: 'Bass mạnh', desc: 'Đẩy mạnh âm trầm uy lực, đầy đặn và sôi động' },
   { id: 'night', label: 'Ban đêm', desc: 'Cân bằng đều âm lượng, êm tai không giật mình cảnh lớn' },
 ];
+
+export const DEFAULT_AUDIO_AI_MODES: AudioAiModeId[] = [
+  'dialogue',
+  'reverb',
+  'bass',
+  'loudness',
+  'balanced',
+];
+
+export interface AudioAiModeMetaItem {
+  id: AudioAiModeId;
+  label: string;
+  badge?: string;
+  desc: string;
+  color: string;
+  icon: 'mic-outline' | 'radio-outline' | 'pulse-outline' | 'volume-high-outline' | 'options-outline';
+}
+
+export const AUDIO_AI_MODE_META: AudioAiModeMetaItem[] = [
+  {
+    id: 'dialogue',
+    label: 'Tiếng nhân vật nói',
+    badge: 'Ưu tiên',
+    desc: 'Đẩy rõ lời thoại, tự dìm vang & bass lấn tiếng khi có người nói',
+    color: '#38BDF8',
+    icon: 'mic-outline',
+  },
+  {
+    id: 'reverb',
+    label: 'Tiếng vang',
+    desc: 'Không gian rộng ấm và độ ngân tự nhiên',
+    color: '#A78BFA',
+    icon: 'radio-outline',
+  },
+  {
+    id: 'bass',
+    label: 'Sôi động - Bass',
+    desc: 'Đẩy trầm chắc khỏe, giàu năng lượng theo cảnh',
+    color: '#F43F5E',
+    icon: 'pulse-outline',
+  },
+  {
+    id: 'loudness',
+    label: 'Bù âm lượng',
+    desc: 'Nâng rõ đoạn nói thầm và âm thanh nhỏ',
+    color: '#FBBF24',
+    icon: 'volume-high-outline',
+  },
+  {
+    id: 'balanced',
+    label: 'Cân bằng',
+    desc: 'Giữ tổng thể hài hòa, êm tai mọi dải tần',
+    color: '#34D399',
+    icon: 'options-outline',
+  },
+];
+
+const VALID_AUDIO_AI_MODE_SET = new Set<AudioAiModeId>(DEFAULT_AUDIO_AI_MODES);
+
+export function sanitizeAudioAiModes(raw: unknown): AudioAiModeId[] {
+  if (!Array.isArray(raw)) {
+    return [...DEFAULT_AUDIO_AI_MODES];
+  }
+  const picked = new Set<AudioAiModeId>();
+  for (const item of raw) {
+    if (typeof item === 'string' && VALID_AUDIO_AI_MODE_SET.has(item as AudioAiModeId)) {
+      picked.add(item as AudioAiModeId);
+    }
+  }
+  if (picked.size === 0) {
+    return [...DEFAULT_AUDIO_AI_MODES];
+  }
+  return DEFAULT_AUDIO_AI_MODES.filter((id) => picked.has(id));
+}
 
 export const AUDIO_AI_STRENGTH_META: {
   id: AudioAiStrength;

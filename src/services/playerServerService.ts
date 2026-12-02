@@ -379,7 +379,7 @@ export function buildServer11Or36MediaUrl(
 export function buildOfflineServerUrl(
   offlineItem: OfflineDownloadItem | null | undefined,
   localServerPort: number,
-  preferDirectFile = false
+  preferDirectFile = true
 ): { url: string; format: 'hls' | 'mp4' } {
   if (!offlineItem) return { url: '', format: 'mp4' };
   const isHls = Boolean(
@@ -400,10 +400,12 @@ export function buildOfflineServerUrl(
   if (isHls) {
     return { url: httpUrl || offlineItem.local_uri || '', format: 'hls' };
   }
+  const rawLocalUri = String(offlineItem.local_uri || '').trim();
+  const directFileUri = rawLocalUri.startsWith('/') ? `file://${rawLocalUri}` : rawLocalUri;
   if (!preferDirectFile && httpUrl && isNativeMp4CodecProxySupported()) {
     return { url: httpUrl, format: 'mp4' };
   }
-  return { url: offlineItem.local_uri || httpUrl || '', format: 'mp4' };
+  return { url: directFileUri || httpUrl || '', format: 'mp4' };
 }
 
 export function normalizeWorkerMp4Url(rawUrl: string): string {

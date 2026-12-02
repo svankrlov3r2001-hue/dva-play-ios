@@ -18,7 +18,10 @@ import { BouncyButton } from './BouncyButton';
 import { GlassSurface, WaterDropPopupView } from './GlassSurface';
 import { PlayerAudioSettingsView } from './PlayerAudioSettingsView';
 import { COLORS } from '../constants/config';
-import { AUDIO_AI_STRENGTH_META } from '../constants/mediaEnhancePresets';
+import {
+  AUDIO_AI_STRENGTH_META,
+  sanitizeAudioAiModes,
+} from '../constants/mediaEnhancePresets';
 import { useSettings } from '../context/SettingsContext';
 import {
   ContrastLevelOption,
@@ -63,6 +66,7 @@ const DEFAULT_LIVE_AUDIO_STATE: NativeAudioLiveState = {
   engineMode: 'bypass',
   route: 'speaker',
   aiScene: 'balanced',
+  aiActiveModes: [],
   gainBoostDb: 0,
 };
 
@@ -146,12 +150,16 @@ export function PlayerGeneralSettingsModal({
     return () => clearInterval(iv);
   }, [visible, initialSubView]);
 
+  const isAudioAiAuto = settings.audioAiAuto !== false;
+  const selectedAudioAiModeCount = sanitizeAudioAiModes(settings.audioAiModes).length;
   const aiStrengthLabel =
     AUDIO_AI_STRENGTH_META.find((item) => item.id === settings.audioAiStrength)?.label ?? 'Vừa';
   const audioSummaryValue = !settings.audioEnhanceEnabled
     ? 'Tắt'
     : settings.audioAiEnabled
-      ? `AI · ${aiStrengthLabel}`
+      ? isAudioAiAuto
+        ? `AI Tự động · ${aiStrengthLabel}`
+        : `AI (${selectedAudioAiModeCount} chế độ) · ${aiStrengthLabel}`
       : 'Đang bật';
 
   const dt = formatViDateTime(clockNow);
@@ -209,7 +217,7 @@ export function PlayerGeneralSettingsModal({
             badgeColor: '#FF2D55',
             title: 'Âm thanh & Hiệu ứng',
             subtitle: 'Hiệu ứng âm thanh & AI tự cân bằng',
-            keywords: 'am thanh hieu ung ai tu can bang bass ro loi',
+            keywords: 'am thanh hieu ung ai tu can bang bass ro loi tu dong tieng vang bu am luong che do',
             kind: 'nav',
             valueText: audioSummaryValue,
             onPress: () => {
@@ -433,7 +441,7 @@ export function PlayerGeneralSettingsModal({
     ? Math.min(620, winWidth - Math.max(36, insets.left + insets.right + 20))
     : Math.min(460, winWidth - 20);
   const cardHeight = isLandscape
-    ? Math.min(362, winHeight - 14)
+    ? Math.min(396, winHeight - 12)
     : Math.min(winHeight * 0.85, 650);
 
   const handleRebootConfirm = () => {
@@ -764,7 +772,7 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(0, 0, 0, 0.42)',
     alignItems: 'center',
     justifyContent: 'center',
-    padding: 12,
+    padding: 6,
   },
   sheetCard: {
     borderRadius: 40,

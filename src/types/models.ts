@@ -416,6 +416,7 @@ export interface VideoColorProfile {
 }
 
 export type AudioPresetId = 'default' | 'tiktok' | 'cinema' | 'vocal' | 'bass' | 'night';
+export type AudioAiModeId = 'dialogue' | 'reverb' | 'bass' | 'loudness' | 'balanced';
 export type AudioAiStrength = 'light' | 'medium' | 'strong';
 export type AudioEqBands = [number, number, number, number, number, number, number, number, number];
 
@@ -433,6 +434,7 @@ export interface NativeAudioLiveState {
   engineMode: 'mp4_tap' | 'hls_engine' | 'hls_preparing' | 'fallback' | 'bypass';
   route: 'speaker' | 'headphones' | 'airplay';
   aiScene: 'dialogue' | 'action' | 'quiet' | 'balanced';
+  aiActiveModes: AudioAiModeId[];
   gainBoostDb: number;
 }
 
@@ -472,6 +474,8 @@ export interface AppSettings {
   audioEnhanceEnabled: boolean;
   audioPreset: AudioPresetId;
   audioAiEnabled: boolean;
+  audioAiAuto: boolean;
+  audioAiModes: AudioAiModeId[];
   audioAiStrength: AudioAiStrength;
   audioProfiles: Record<AudioPresetId, AudioProfile>;
   resumeOnHome: boolean;

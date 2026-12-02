@@ -40,7 +40,11 @@ import {
   PreloadVisualState,
   SleepTimerSettingValue,
 } from '../components/PlayerGeneralSettingsModal';
-import { DEFAULT_AUDIO_PROFILES } from '../constants/mediaEnhancePresets';
+import {
+  DEFAULT_AUDIO_AI_MODES,
+  DEFAULT_AUDIO_PROFILES,
+  sanitizeAudioAiModes,
+} from '../constants/mediaEnhancePresets';
 import { PlayerOverlayPanels, PlayerPanelType } from '../components/PlayerOverlayPanels';
 import { PlayerProxyModal } from '../components/PlayerProxyModal';
 import { PlayerServerPanelModal } from '../components/PlayerServerPanelModal';
@@ -134,11 +138,14 @@ import {
   redistributeWatermarkCuesForDuration,
 } from '../services/subtitleService';
 import {
+  AudioAiModeId,
   EpisodeItem,
   NativeAudioLiveState,
   OfflineDownloadItem,
   StreamResolvedData,
 } from '../types/models';
+
+const VALID_AUDIO_AI_MODE_SET = new Set<AudioAiModeId>(DEFAULT_AUDIO_AI_MODES);
 
 export interface PlayerLaunchParams {
   videosId: number;
@@ -161,6 +168,10 @@ export interface PlayerLaunchParams {
 interface PlayerModalProps {
   visible: boolean;
   params: PlayerLaunchParams | null;
+  pipMinimized?: boolean;
+  onMinimizeForPip?: () => void;
+  onRestoreFromPip?: () => void;
+  stopPipRef?: React.MutableRefObject<(() => void) | null>;
   onClose: () => void;
   onSwitchEpisode?: (ep: EpisodeItem, epIndex: number) => void;
   onSwitchOfflineItem?: (item: OfflineDownloadItem) => void;
@@ -620,6 +631,10 @@ export function PlayerModal(props: PlayerModalProps) {
 function PlayerModalSession({
   visible,
   params,
+  pipMinimized = false,
+  onMinimizeForPip,
+  onRestoreFromPip,
+  stopPipRef,
   onClose,
   onSwitchEpisode,
   onSwitchOfflineItem,
@@ -795,6 +810,22 @@ function PlayerModalSession({
   const isInPipRef = useRef(false);
   isInPipRef.current = isInPip;
   const lastPipStopAtRef = useRef<number>(0);
+  const lastPipRestoreAtRef = useRef<number>(0);
+  const sessionUnmountedRef = useRef(false);
+  const pipMinimizedRef = useRef(Boolean(pipMinimized));
+  pipMinimizedRef.current = Boolean(pipMinimized);
+  const onMinimizeForPipRef = useRef(onMinimizeForPip);
+  onMinimizeForPipRef.current = onMinimizeForPip;
+  const onRestoreFromPipRef = useRef(onRestoreFromPip);
+  onRestoreFromPipRef.current = onRestoreFromPip;
+  const pipMinimizedRequestedRef = useRef(false);
+  const pipRestoreRequestedRef = useRef(false);
+  const pipStartedConfirmedRef = useRef(false);
+  const pipStartGuardTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pipForegroundMinimizeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const handleCloseRef = useRef<() => void>(() => {});
+  const lastSentAudioDspRef = useRef<{ layer: 'A' | 'B'; json: string } | null>(null);
+  const lastActiveContrastPresetRef = useRef<'high' | 'very_high' | 'low'>('high');
 
   // Subtitles & Preload states
   const [vnCues, setVnCues] = useState<ParsedVttCue[]>([]);
@@ -841,6 +872,7 @@ function PlayerModalSession({
     engineMode: 'bypass',
     route: 'speaker',
     aiScene: 'balanced',
+    aiActiveModes: [],
     gainBoostDb: 0,
   });
   const [offlineSheetOpen, setOfflineSheetOpen] = useState(false);
@@ -1073,6 +1105,18 @@ function PlayerModalSession({
     }
   }, []);
 
+  const clearPipTimers = useCallback(() => {
+    clearPipRestoreTimer();
+    if (pipStartGuardTimerRef.current) {
+      clearTimeout(pipStartGuardTimerRef.current);
+      pipStartGuardTimerRef.current = null;
+    }
+    if (pipForegroundMinimizeTimerRef.current) {
+      clearTimeout(pipForegroundMinimizeTimerRef.current);
+      pipForegroundMinimizeTimerRef.current = null;
+    }
+  }, [clearPipRestoreTimer]);
+
   const scheduleLandscapeRestoreAfterPip = useCallback(() => {
     clearPipRestoreTimer();
     pipRestoreTimerRef.current = setTimeout(() => {
@@ -1080,6 +1124,7 @@ function PlayerModalSession({
       if (
         visible &&
         !isInPipRef.current &&
+        !pipMinimizedRef.current &&
         AppState.currentState === 'active' &&
         winDimsRef.current.width < winDimsRef.current.height
       ) {
@@ -3669,9 +3714,10 @@ function PlayerModalSession({
 
   // Background -> Foreground loopback socket health check & stall recovery watchdog
   const recoverForegroundPlaybackIfNeeded = useCallback(
-    async (forceReload = false) => {
-      if (!visible || isLockedRef.current || isInPipRef.current) return;
+    async (forceReload = false, allowWhenPipErrored = false) => {
+      if (!visible || isLockedRef.current) return;
       const p = getActivePlayer();
+      if (isInPipRef.current && !(allowWhenPipErrored && p.status === 'error')) return;
       const pAny = p as any;
       if (
         typeof pAny?.isDvaPlayerFailed === 'function' &&
@@ -3825,14 +3871,43 @@ function PlayerModalSession({
         didEnterBackgroundRef.current = false;
         if (isLockedRef.current || unlockingScreenRef.current) return;
         if (isInPipRef.current) {
-          // User returned to the app directly via app icon while PiP is floating: dock PiP back inline smoothly
-          const activeViewRef = activeLayerRef.current === 'A' ? viewARef.current : viewBRef.current;
-          try {
-            activeViewRef?.stopPictureInPicture();
-          } catch {}
-          if (p.status === 'error') {
-            void recoverForegroundPlaybackIfNeeded(false);
+          // Do NOT call stopPictureInPicture() when returning from Home Screen (avoids AVKit conflict/freeze).
+          // If the user tapped the App Icon rather than the PiP expand button, smoothly minimize into portrait app browsing.
+          if (!pipMinimizedRef.current && !pipRestoreRequestedRef.current) {
+            if (pipForegroundMinimizeTimerRef.current) {
+              clearTimeout(pipForegroundMinimizeTimerRef.current);
+            }
+            pipForegroundMinimizeTimerRef.current = setTimeout(() => {
+              pipForegroundMinimizeTimerRef.current = null;
+              if (
+                visible &&
+                AppState.currentState === 'active' &&
+                isInPipRef.current &&
+                !pipMinimizedRef.current &&
+                !pipRestoreRequestedRef.current
+              ) {
+                pipMinimizedRequestedRef.current = true;
+                void persistCurrentProgress(false);
+                if (settingsRef.current.resumeOnHome) {
+                  onWatchProgressSavedRef.current?.();
+                }
+                onMinimizeForPipRef.current?.();
+              }
+            }, 280);
           }
+          if (p.status === 'error') {
+            void recoverForegroundPlaybackIfNeeded(false, true);
+          }
+          return;
+        }
+
+        if (
+          pipMinimizedRef.current &&
+          !pipRestoreRequestedRef.current &&
+          Date.now() - lastPipRestoreAtRef.current > 1500
+        ) {
+          // PiP was dismissed while app was backgrounded: close cleanly while staying on portrait screen
+          handleCloseRef.current();
           return;
         }
 
@@ -4040,6 +4115,14 @@ function PlayerModalSession({
       setFirstFrameReady(false);
       setIsPlaying(false);
       setIsBuffering(true);
+      isInPipRef.current = false;
+      setIsInPip(false);
+      pipMinimizedRequestedRef.current = false;
+      pipRestoreRequestedRef.current = false;
+      pipStartedConfirmedRef.current = false;
+      lastPipRestoreAtRef.current = 0;
+      lastSentAudioDspRef.current = null;
+      clearPipTimers();
       lastTimeAdvanceRef.current = null;
       pendingSeekRef.current = null;
       setCurrentTime(0);
@@ -4048,7 +4131,7 @@ function PlayerModalSession({
       durationRef.current = 0;
       setBufferedPos(0);
     },
-    [cancelEpisodeCrossfade, clearSeekInteractionTimers, playerA, playerB, layerAOpacity, layerBOpacity]
+    [cancelEpisodeCrossfade, clearSeekInteractionTimers, clearPipTimers, playerA, playerB, layerAOpacity, layerBOpacity]
   );
 
   useEffect(() => {
@@ -4072,7 +4155,12 @@ function PlayerModalSession({
       setLockHintVisible(false);
       clearLockHintTimer();
       isInPipRef.current = false;
-      clearPipRestoreTimer();
+      setIsInPip(false);
+      pipMinimizedRequestedRef.current = false;
+      pipRestoreRequestedRef.current = false;
+      pipStartedConfirmedRef.current = false;
+      lastPipRestoreAtRef.current = 0;
+      clearPipTimers();
       return;
     }
 
@@ -4138,7 +4226,7 @@ function PlayerModalSession({
     params?.videosId,
     params?.offlineItem?.id,
     isOfflineOnlyMode,
-    clearPipRestoreTimer,
+    clearPipTimers,
     resetPlayerStateCleanly,
   ]);
 
@@ -4398,6 +4486,10 @@ function PlayerModalSession({
   // Close cleanup
   const handleClose = useCallback(() => {
     void (async () => {
+      clearPipTimers();
+      pipMinimizedRequestedRef.current = false;
+      pipRestoreRequestedRef.current = false;
+      pipStartedConfirmedRef.current = false;
       cancelEpisodeCrossfade();
       userExplicitlyPausedRef.current = true;
       void clearActivePlaybackSession();
@@ -4408,6 +4500,14 @@ function PlayerModalSession({
       }
       if (seekReturnTimerRef.current) clearTimeout(seekReturnTimerRef.current);
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      if (isInPipRef.current) {
+        const activeViewRef = activeLayerRef.current === 'A' ? viewARef.current : viewBRef.current;
+        try {
+          activeViewRef?.stopPictureInPicture();
+        } catch {}
+        isInPipRef.current = false;
+        setIsInPip(false);
+      }
       try {
         playerA.pause();
         playerB.pause();
@@ -4430,12 +4530,218 @@ function PlayerModalSession({
           new Promise<void>((r) => setTimeout(r, 900)),
         ]);
       } catch {}
-      if (settingsRef.current.resumeOnHome) {
-        onWatchProgressSavedRef.current?.();
+      if (!sessionUnmountedRef.current) {
+        if (settingsRef.current.resumeOnHome) {
+          onWatchProgressSavedRef.current?.();
+        }
+        onClose();
       }
-      onClose();
     })();
-  }, [cancelEpisodeCrossfade, persistCurrentProgress, clearHudTimer, playerA, playerB, onClose]);
+  }, [clearPipTimers, cancelEpisodeCrossfade, persistCurrentProgress, clearHudTimer, clearLockHintTimer, playerA, playerB, onClose]);
+  handleCloseRef.current = handleClose;
+
+  useEffect(() => {
+    if (!stopPipRef) return;
+    stopPipRef.current = () => {
+      clearPipTimers();
+      pipMinimizedRequestedRef.current = false;
+      pipRestoreRequestedRef.current = false;
+      pipStartedConfirmedRef.current = false;
+      userExplicitlyPausedRef.current = true;
+      try {
+        playerA.pause();
+        playerB.pause();
+      } catch {}
+      const activeViewRef = activeLayerRef.current === 'A' ? viewARef.current : viewBRef.current;
+      try {
+        activeViewRef?.stopPictureInPicture();
+      } catch {}
+      isInPipRef.current = false;
+      setIsInPip(false);
+      void persistCurrentProgress(true);
+    };
+    return () => {
+      stopPipRef.current = null;
+    };
+  }, [stopPipRef, clearPipTimers, playerA, playerB, persistCurrentProgress]);
+
+  useEffect(() => {
+    if (!pipMinimized) return;
+    clearHudTimer();
+    setHudVisible(false);
+    setSpeedMenuOpen(false);
+    setMoreMenuOpen(false);
+    setServerModalOpen(false);
+    setProxyModalOpen(false);
+    setEpisodeModalOpen(false);
+    setSubSettingsOpen(false);
+    setSubLivePreviewMode(null);
+    setGeneralSettingsOpen(false);
+    setOfflineSheetOpen(false);
+    setCastPopupOpen(false);
+    setInfoPanel(null);
+  }, [pipMinimized, clearHudTimer]);
+
+  const handlePipWillStart = useCallback(
+    (layer: 'A' | 'B') => {
+      if (activeLayerRef.current !== layer) return;
+      if (fgStallTimerRef.current) {
+        clearTimeout(fgStallTimerRef.current);
+        fgStallTimerRef.current = null;
+      }
+      if (pipForegroundMinimizeTimerRef.current) {
+        clearTimeout(pipForegroundMinimizeTimerRef.current);
+        pipForegroundMinimizeTimerRef.current = null;
+      }
+      clearPipRestoreTimer();
+      pipRestoreRequestedRef.current = false;
+      pipStartedConfirmedRef.current = false;
+      lastPipRestoreAtRef.current = 0;
+      isInPipRef.current = true;
+      setIsInPip(true);
+      setHudVisible(false);
+      setSpeedMenuOpen(false);
+      setMoreMenuOpen(false);
+      if (pipStartGuardTimerRef.current) {
+        clearTimeout(pipStartGuardTimerRef.current);
+      }
+      pipStartGuardTimerRef.current = setTimeout(() => {
+        pipStartGuardTimerRef.current = null;
+        if (!pipStartedConfirmedRef.current && isInPipRef.current) {
+          isInPipRef.current = false;
+          setIsInPip(false);
+          pipMinimizedRequestedRef.current = false;
+        }
+      }, 1800);
+    },
+    [clearPipRestoreTimer]
+  );
+
+  const handlePipStart = useCallback(
+    (layer: 'A' | 'B') => {
+      if (activeLayerRef.current !== layer) return;
+      if (fgStallTimerRef.current) {
+        clearTimeout(fgStallTimerRef.current);
+        fgStallTimerRef.current = null;
+      }
+      if (pipForegroundMinimizeTimerRef.current) {
+        clearTimeout(pipForegroundMinimizeTimerRef.current);
+        pipForegroundMinimizeTimerRef.current = null;
+      }
+      if (pipStartGuardTimerRef.current) {
+        clearTimeout(pipStartGuardTimerRef.current);
+        pipStartGuardTimerRef.current = null;
+      }
+      pipStartedConfirmedRef.current = true;
+      pipRestoreRequestedRef.current = false;
+      lastPipRestoreAtRef.current = 0;
+      isInPipRef.current = true;
+      setIsInPip(true);
+      clearPipRestoreTimer();
+      if (pipMinimizedRequestedRef.current || AppState.currentState === 'active') {
+        pipMinimizedRequestedRef.current = false;
+        void persistCurrentProgress(false);
+        if (settingsRef.current.resumeOnHome) {
+          onWatchProgressSavedRef.current?.();
+        }
+        onMinimizeForPipRef.current?.();
+      }
+    },
+    [clearPipRestoreTimer, persistCurrentProgress]
+  );
+
+  const handlePipWillStop = useCallback((layer: 'A' | 'B') => {
+    if (activeLayerRef.current !== layer) return;
+    if (pipForegroundMinimizeTimerRef.current) {
+      clearTimeout(pipForegroundMinimizeTimerRef.current);
+      pipForegroundMinimizeTimerRef.current = null;
+    }
+  }, []);
+
+  const handlePipRestore = useCallback((layer: 'A' | 'B') => {
+    if (activeLayerRef.current !== layer) return;
+    if (pipForegroundMinimizeTimerRef.current) {
+      clearTimeout(pipForegroundMinimizeTimerRef.current);
+      pipForegroundMinimizeTimerRef.current = null;
+    }
+    pipRestoreRequestedRef.current = true;
+    pipMinimizedRequestedRef.current = false;
+    pipMinimizedRef.current = false;
+    lastPipRestoreAtRef.current = Date.now();
+    onRestoreFromPipRef.current?.();
+  }, []);
+
+  const handlePipStop = useCallback(
+    (layer: 'A' | 'B') => {
+      if (activeLayerRef.current !== layer) return;
+      const targetPlayer = layer === 'A' ? playerA : playerB;
+      if (pipStartGuardTimerRef.current) {
+        clearTimeout(pipStartGuardTimerRef.current);
+        pipStartGuardTimerRef.current = null;
+      }
+      if (pipForegroundMinimizeTimerRef.current) {
+        clearTimeout(pipForegroundMinimizeTimerRef.current);
+        pipForegroundMinimizeTimerRef.current = null;
+      }
+      lastPipStopAtRef.current = Date.now();
+      pipStartedConfirmedRef.current = false;
+      isInPipRef.current = false;
+      setIsInPip(false);
+
+      const wasRestoreRequested = pipRestoreRequestedRef.current;
+      const wasMinimized = pipMinimizedRef.current;
+      pipRestoreRequestedRef.current = false;
+      pipMinimizedRequestedRef.current = false;
+      if (wasRestoreRequested) {
+        pipMinimizedRef.current = false;
+        lastPipRestoreAtRef.current = Date.now();
+      }
+
+      if (AppState.currentState !== 'active' && !wasRestoreRequested) {
+        // Dismissed via X in background: pause cleanly so decoder stops spinning headless
+        userExplicitlyPausedRef.current = true;
+        setIsPlaying(false);
+        setIsBuffering(false);
+        try {
+          targetPlayer.pause();
+        } catch {}
+        void persistCurrentProgress(true);
+        return;
+      }
+
+      if (wasMinimized && !wasRestoreRequested) {
+        // User tapped X on the floating PiP while browsing inside the app:
+        // pause cleanly, persist progress, and close PlayerModal while keeping portrait screen intact
+        handleCloseRef.current();
+        return;
+      }
+
+      // Restoring to fullscreen landscape (via PiP Expand button or inline backdrop)
+      if (wasMinimized) {
+        onRestoreFromPipRef.current?.();
+      }
+      setFirstFrameReady(true);
+      playerRevealOpacity.setValue(1);
+      setRenderSkeleton(false);
+      setIsBuffering(false);
+      if (targetPlayer.status === 'error') {
+        void recoverForegroundPlaybackIfNeeded(false, true);
+      } else if (!userExplicitlyPausedRef.current && !targetPlayer.playing) {
+        try {
+          targetPlayer.play();
+        } catch {}
+      }
+      scheduleLandscapeRestoreAfterPip();
+    },
+    [
+      playerA,
+      playerB,
+      persistCurrentProgress,
+      playerRevealOpacity,
+      recoverForegroundPlaybackIfNeeded,
+      scheduleLandscapeRestoreAfterPip,
+    ]
+  );
 
   // Buffering-only Auto-Optimal Server Switch with Cooldown (Item 3)
   useEffect(() => {
@@ -4943,12 +5249,54 @@ function PlayerModalSession({
   }, []);
 
   const baseAudioProfile = DEFAULT_AUDIO_PROFILES.tiktok;
+  const subtitleSpeaking = useMemo(() => {
+    if (
+      !visible ||
+      !settings.audioEnhanceEnabled ||
+      !settings.audioAiEnabled ||
+      !settings.subtitleEnabled
+    ) {
+      return false;
+    }
+    const effectiveTime = currentTime + (settings.subDelaySec || 0);
+    const extendSec = settings.subExtendSec || 0;
+    const hasActiveCue = (cues: ParsedVttCue[]): boolean => {
+      for (let i = 0; i < cues.length; i++) {
+        const c = cues[i];
+        if (!c) continue;
+        if (c.start > effectiveTime) break;
+        if (!c.isTop && !isWatermarkSubtitleText(c.text) && effectiveTime <= c.end + extendSec) {
+          return true;
+        }
+      }
+      return false;
+    };
+    return hasActiveCue(effectiveVnCues) || hasActiveCue(enCues);
+  }, [
+    visible,
+    settings.audioEnhanceEnabled,
+    settings.audioAiEnabled,
+    settings.subtitleEnabled,
+    settings.subDelaySec,
+    settings.subExtendSec,
+    currentTime,
+    effectiveVnCues,
+    enCues,
+  ]);
+  const resolvedAiAuto = settings.audioAiAuto !== false;
+  const resolvedAiModes = useMemo(
+    () => (resolvedAiAuto ? DEFAULT_AUDIO_AI_MODES : sanitizeAudioAiModes(settings.audioAiModes)),
+    [resolvedAiAuto, settings.audioAiModes]
+  );
   const audioDspConfigJson = useMemo(
     () =>
       JSON.stringify({
         enabled: Boolean(settings.audioEnhanceEnabled),
         aiEnabled: Boolean(settings.audioAiEnabled),
+        aiAuto: resolvedAiAuto,
+        aiModes: resolvedAiModes,
         aiStrength: settings.audioAiStrength || 'medium',
+        subtitleSpeaking,
         clarity: baseAudioProfile.clarity,
         ambience: baseAudioProfile.ambience,
         surround: baseAudioProfile.surround,
@@ -4959,7 +5307,10 @@ function PlayerModalSession({
     [
       settings.audioEnhanceEnabled,
       settings.audioAiEnabled,
+      resolvedAiAuto,
+      resolvedAiModes,
       settings.audioAiStrength,
+      subtitleSpeaking,
       baseAudioProfile,
     ]
   );
@@ -4974,19 +5325,27 @@ function PlayerModalSession({
         inactiveP.setDvaAudioConfig(offJson);
       }
       if (!visible) {
+        lastSentAudioDspRef.current = null;
         if (typeof activeP?.stopDvaAudioEngine === 'function') {
           activeP.stopDvaAudioEngine();
         }
         return;
       }
+      const prevSent = lastSentAudioDspRef.current;
+      if (prevSent && prevSent.layer === activeLayer && prevSent.json === audioDspConfigJson) {
+        return;
+      }
       if (typeof activeP?.setDvaAudioConfig === 'function') {
         activeP.setDvaAudioConfig(audioDspConfigJson);
+        lastSentAudioDspRef.current = { layer: activeLayer, json: audioDspConfigJson };
       }
     } catch {}
   }, [visible, activeLayer, audioDspConfigJson, playerA, playerB]);
 
   useEffect(() => {
+    sessionUnmountedRef.current = false;
     return () => {
+      sessionUnmountedRef.current = true;
       if (checkFilePollRef.current) {
         clearInterval(checkFilePollRef.current);
         checkFilePollRef.current = null;
@@ -5007,16 +5366,13 @@ function PlayerModalSession({
         clearTimeout(holdTimerRef.current);
         holdTimerRef.current = null;
       }
-      if (pipRestoreTimerRef.current) {
-        clearTimeout(pipRestoreTimerRef.current);
-        pipRestoreTimerRef.current = null;
-      }
+      clearPipTimers();
       try {
         (playerA as any)?.stopDvaAudioEngine?.();
         (playerB as any)?.stopDvaAudioEngine?.();
       } catch {}
     };
-  }, [playerA, playerB]);
+  }, [playerA, playerB, clearPipTimers]);
 
   // Poll live native Audio AI/Route telemetry ONLY while settings sheet is open
   useEffect(() => {
@@ -5027,11 +5383,17 @@ function PlayerModalSession({
         if (typeof activeP?.getDvaAudioState === 'function') {
           const st = activeP.getDvaAudioState();
           if (st && typeof st === 'object') {
+            const rawModes: unknown[] = Array.isArray(st.aiActiveModes) ? st.aiActiveModes : [];
+            const aiActiveModes = rawModes.filter(
+              (m): m is AudioAiModeId =>
+                typeof m === 'string' && VALID_AUDIO_AI_MODE_SET.has(m as AudioAiModeId)
+            );
             setLiveAudioState({
               active: Boolean(st.active),
               engineMode: (st.engineMode || 'bypass') as NativeAudioLiveState['engineMode'],
               route: (st.route || 'speaker') as NativeAudioLiveState['route'],
               aiScene: (st.aiScene || 'balanced') as NativeAudioLiveState['aiScene'],
+              aiActiveModes,
               gainBoostDb: Number(st.gainBoostDb) || 0,
             });
           }
@@ -5039,7 +5401,7 @@ function PlayerModalSession({
       } catch {}
     };
     readTelemetry();
-    const iv = setInterval(readTelemetry, 450);
+    const iv = setInterval(readTelemetry, 300);
     return () => clearInterval(iv);
   }, [visible, generalSettingsOpen, playerA, playerB]);
 
@@ -5071,14 +5433,14 @@ function PlayerModalSession({
   );
   const fullHeaderTitle = epDisplay ? `${displayTitle} · ${epDisplay}` : displayTitle;
 
+  if (settings.contrastLevel === 'Rất cao') {
+    lastActiveContrastPresetRef.current = 'very_high';
+  } else if (settings.contrastLevel === 'Cao') {
+    lastActiveContrastPresetRef.current = 'high';
+  }
   const isContrastActive =
     settings.contrastLevel === 'Cao' || settings.contrastLevel === 'Rất cao';
-  const contrastPresetProp =
-    settings.contrastLevel === 'Rất cao'
-      ? 'very_high'
-      : settings.contrastLevel === 'Cao'
-        ? 'high'
-        : 'off';
+  const contrastPresetProp = lastActiveContrastPresetRef.current;
 
   const isDownloadedNow = Boolean(
     matchedOfflineItem?.status === 'completed' || downloadingOfflineItem?.status === 'completed'
@@ -5177,7 +5539,10 @@ function PlayerModalSession({
     : toastPayload;
 
   return (
-    <View style={styles.playerRoot}>
+    <View
+      pointerEvents={pipMinimized ? 'none' : 'auto'}
+      style={[styles.playerRoot, pipMinimized && styles.playerRootMinimized]}
+    >
       <View style={styles.stage}>
         <Animated.View
           pointerEvents={showPlayerSkeleton ? 'none' : 'box-none'}
@@ -5216,43 +5581,13 @@ function PlayerModalSession({
               contrastPreset: contrastPresetProp,
               pipSubLang: pipSubLangProp,
               pipSubCuesJson,
+              pipMinimized: Boolean(pipMinimized),
+              onPictureInPictureWillStart: () => handlePipWillStart('A'),
+              onPictureInPictureWillStop: () => handlePipWillStop('A'),
+              onPictureInPictureRestore: () => handlePipRestore('A'),
             } as any)}
-            onPictureInPictureStart={() => {
-              if (activeLayerRef.current !== 'A') return;
-              if (fgStallTimerRef.current) {
-                clearTimeout(fgStallTimerRef.current);
-                fgStallTimerRef.current = null;
-              }
-              isInPipRef.current = true;
-              setIsInPip(true);
-              clearPipRestoreTimer();
-            }}
-            onPictureInPictureStop={() => {
-              if (activeLayerRef.current !== 'A') return;
-              lastPipStopAtRef.current = Date.now();
-              isInPipRef.current = false;
-              setIsInPip(false);
-              if (AppState.currentState !== 'active') {
-                // Dismissed via X in background: pause cleanly so decoder stops spinning headless
-                userExplicitlyPausedRef.current = true;
-                setIsPlaying(false);
-                setIsBuffering(false);
-                try {
-                  playerA.pause();
-                } catch {}
-                return;
-              }
-              setFirstFrameReady(true);
-              playerRevealOpacity.setValue(1);
-              setRenderSkeleton(false);
-              setIsBuffering(false);
-              if (!userExplicitlyPausedRef.current && playerA.status !== 'error' && !playerA.playing) {
-                try {
-                  playerA.play();
-                } catch {}
-              }
-              scheduleLandscapeRestoreAfterPip();
-            }}
+            onPictureInPictureStart={() => handlePipStart('A')}
+            onPictureInPictureStop={() => handlePipStop('A')}
           />
         </Animated.View>
 
@@ -5289,42 +5624,13 @@ function PlayerModalSession({
               contrastPreset: contrastPresetProp,
               pipSubLang: pipSubLangProp,
               pipSubCuesJson,
+              pipMinimized: Boolean(pipMinimized),
+              onPictureInPictureWillStart: () => handlePipWillStart('B'),
+              onPictureInPictureWillStop: () => handlePipWillStop('B'),
+              onPictureInPictureRestore: () => handlePipRestore('B'),
             } as any)}
-            onPictureInPictureStart={() => {
-              if (activeLayerRef.current !== 'B') return;
-              if (fgStallTimerRef.current) {
-                clearTimeout(fgStallTimerRef.current);
-                fgStallTimerRef.current = null;
-              }
-              isInPipRef.current = true;
-              setIsInPip(true);
-              clearPipRestoreTimer();
-            }}
-            onPictureInPictureStop={() => {
-              if (activeLayerRef.current !== 'B') return;
-              lastPipStopAtRef.current = Date.now();
-              isInPipRef.current = false;
-              setIsInPip(false);
-              if (AppState.currentState !== 'active') {
-                userExplicitlyPausedRef.current = true;
-                setIsPlaying(false);
-                setIsBuffering(false);
-                try {
-                  playerB.pause();
-                } catch {}
-                return;
-              }
-              setFirstFrameReady(true);
-              playerRevealOpacity.setValue(1);
-              setRenderSkeleton(false);
-              setIsBuffering(false);
-              if (!userExplicitlyPausedRef.current && playerB.status !== 'error' && !playerB.playing) {
-                try {
-                  playerB.play();
-                } catch {}
-              }
-              scheduleLandscapeRestoreAfterPip();
-            }}
+            onPictureInPictureStart={() => handlePipStart('B')}
+            onPictureInPictureStop={() => handlePipStop('B')}
           />
         </Animated.View>
 
@@ -5503,7 +5809,7 @@ function PlayerModalSession({
         />
 
         {/* Floating Next-Episode Countdown Pill */}
-        {nextCountdownSec !== null && currentNextEpisode && !screenLocked ? (
+        {nextCountdownSec !== null && currentNextEpisode && !screenLocked && !isInPip ? (
           <View style={styles.countdownOverlay}>
             <WaterDropPopupView from="bottom">
               <GlassSurface variant="liquid" radius={40} intensity={34} style={styles.countdownCard}>
@@ -5529,8 +5835,83 @@ function PlayerModalSession({
           </View>
         ) : null}
 
+        {/* Vietnamese Liquid Glass PiP Backdrop (replaces raw English AVKit placeholder) */}
+        {isInPip ? (
+          <View style={styles.pipBackdropOverlay}>
+            {moviePosterMeta.thumb || moviePosterMeta.poster || params.thumbnailUrl || params.posterUrl ? (
+              <CachedImage
+                source={{
+                  uri:
+                    moviePosterMeta.thumb ||
+                    moviePosterMeta.poster ||
+                    params.thumbnailUrl ||
+                    params.posterUrl ||
+                    '',
+                }}
+                cacheKey={params.videosId > 0 ? `poster:${params.videosId}` : undefined}
+                resizeMode="cover"
+                blurRadius={18}
+                style={[StyleSheet.absoluteFill, styles.pipBackdropImage]}
+              />
+            ) : null}
+            <LinearGradient
+              colors={['rgba(7, 9, 15, 0.72)', 'rgba(7, 9, 15, 0.92)']}
+              style={StyleSheet.absoluteFill}
+            />
+            <GlassSurface variant="liquid" radius={30} intensity={28} style={styles.pipBackdropCard}>
+              <View style={styles.pipBackdropIconWrap}>
+                <JwPipIcon color="#FFFFFF" />
+              </View>
+              <Text style={styles.pipBackdropTitle}>
+                Đang phát ở chế độ Thu nhỏ khung hình
+              </Text>
+              <Text style={styles.pipBackdropSubtitle} numberOfLines={2}>
+                {fullHeaderTitle}
+              </Text>
+              <View style={styles.pipBackdropBtnsRow}>
+                <BouncyButton
+                  activeOpacity={0.85}
+                  pressScale={0.94}
+                  style={styles.pipBackdropPrimaryBtn}
+                  onPress={() => {
+                    Haptics.selectionAsync();
+                    pipRestoreRequestedRef.current = true;
+                    pipMinimizedRequestedRef.current = false;
+                    pipMinimizedRef.current = false;
+                    lastPipRestoreAtRef.current = Date.now();
+                    const activeViewRef =
+                      activeLayerRef.current === 'A' ? viewARef.current : viewBRef.current;
+                    try {
+                      activeViewRef?.stopPictureInPicture();
+                    } catch {}
+                    onRestoreFromPipRef.current?.();
+                  }}
+                >
+                  <Ionicons name="expand-outline" size={16} color="#FFFFFF" />
+                  <Text style={styles.pipBackdropBtnTxt}>Mở rộng khung hình</Text>
+                </BouncyButton>
+
+                <BouncyButton
+                  activeOpacity={0.85}
+                  pressScale={0.94}
+                  style={styles.pipBackdropSecondaryBtn}
+                  onPress={() => {
+                    Haptics.selectionAsync();
+                    pipMinimizedRequestedRef.current = true;
+                    pipRestoreRequestedRef.current = false;
+                    onMinimizeForPipRef.current?.();
+                  }}
+                >
+                  <Ionicons name="apps-outline" size={16} color="#FFFFFF" />
+                  <Text style={styles.pipBackdropBtnTxt}>Lướt ứng dụng</Text>
+                </BouncyButton>
+              </View>
+            </GlassSurface>
+          </View>
+        ) : null}
+
         {/* Image 1 Liquid Glass HUD Layer */}
-        {hudVisible && !screenLocked && !subLivePreviewMode ? (
+        {hudVisible && !screenLocked && !subLivePreviewMode && !isInPip ? (
           <View
             pointerEvents="box-none"
             style={[
@@ -5638,8 +6019,15 @@ function PlayerModalSession({
                           }
                           const viewRef =
                             activeLayerRef.current === 'A' ? viewARef.current : viewBRef.current;
+                          pipMinimizedRequestedRef.current = true;
+                          pipRestoreRequestedRef.current = false;
+                          clearHudTimer();
+                          setHudVisible(false);
+                          setSpeedMenuOpen(false);
+                          setMoreMenuOpen(false);
                           await viewRef?.startPictureInPicture();
                         } catch {
+                          pipMinimizedRequestedRef.current = false;
                           setIsInPip(false);
                           showToast('Không thể mở thu nhỏ khung hình lúc này', undefined, 'warning', {
                             family: 'ionicons',
@@ -6761,6 +7149,87 @@ const styles = StyleSheet.create({
     left: 0,
     zIndex: 9000,
     backgroundColor: '#000000',
+  },
+  playerRootMinimized: {
+    zIndex: -1,
+    elevation: -1,
+    opacity: 0.01,
+  },
+  pipBackdropOverlay: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    zIndex: 25,
+    elevation: 25,
+    backgroundColor: '#050811',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 20,
+  },
+  pipBackdropImage: {
+    opacity: 0.24,
+  },
+  pipBackdropCard: {
+    maxWidth: 430,
+    width: '100%',
+    paddingHorizontal: 24,
+    paddingVertical: 20,
+    alignItems: 'center',
+    gap: 10,
+  },
+  pipBackdropIconWrap: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: 'rgba(255, 255, 255, 0.14)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 2,
+  },
+  pipBackdropTitle: {
+    color: '#FFFFFF',
+    fontSize: 15,
+    fontWeight: '800',
+    textAlign: 'center',
+  },
+  pipBackdropSubtitle: {
+    color: 'rgba(255, 255, 255, 0.74)',
+    fontSize: 13,
+    fontWeight: '600',
+    textAlign: 'center',
+  },
+  pipBackdropBtnsRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 10,
+    marginTop: 6,
+  },
+  pipBackdropPrimaryBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    backgroundColor: COLORS.accent,
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderRadius: 22,
+  },
+  pipBackdropSecondaryBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    backgroundColor: 'rgba(255, 255, 255, 0.16)',
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderRadius: 22,
+  },
+  pipBackdropBtnTxt: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '700',
   },
   stage: {
     flex: 1,

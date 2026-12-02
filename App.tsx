@@ -163,6 +163,10 @@ function RootAppContent() {
   const [playerPhase, setPlayerPhase] = useState<PlayerTransitionPhase>('idle');
   const playerPhaseRef = useRef<PlayerTransitionPhase>(playerPhase);
   playerPhaseRef.current = playerPhase;
+  const [pipMinimized, setPipMinimized] = useState(false);
+  const pipMinimizedRef = useRef(false);
+  pipMinimizedRef.current = pipMinimized;
+  const stopPipRef = useRef<(() => void) | null>(null);
   const splashVisibleRef = useRef(splashVisible);
   splashVisibleRef.current = splashVisible;
   const portraitOpacity = useRef(new Animated.Value(1)).current;
@@ -495,6 +499,37 @@ function RootAppContent() {
     pendingAutoResume,
   ]);
 
+  const clearTransitionTimers = useCallback(() => {
+    if (hidingRafRef.current !== null) {
+      cancelAnimationFrame(hidingRafRef.current);
+      hidingRafRef.current = null;
+    }
+    if (hidingTimerRef.current) {
+      clearTimeout(hidingTimerRef.current);
+      hidingTimerRef.current = null;
+    }
+    if (rotatingFallbackRef.current) {
+      clearTimeout(rotatingFallbackRef.current);
+      rotatingFallbackRef.current = null;
+    }
+    if (rotatingStableRef.current) {
+      clearTimeout(rotatingStableRef.current);
+      rotatingStableRef.current = null;
+    }
+    if (closingRafRef.current !== null) {
+      cancelAnimationFrame(closingRafRef.current);
+      closingRafRef.current = null;
+    }
+    if (closingFallbackRef.current) {
+      clearTimeout(closingFallbackRef.current);
+      closingFallbackRef.current = null;
+    }
+    if (closingStableRef.current) {
+      clearTimeout(closingStableRef.current);
+      closingStableRef.current = null;
+    }
+  }, []);
+
   useEffect(() => {
     if (authTransition === 'login' || authTransition === 'logout') {
       setSplashError(false);
@@ -502,6 +537,17 @@ function RootAppContent() {
       setSplashDismissing(false);
       setSplashVisible(true);
       if (authTransition === 'logout') {
+        clearTransitionTimers();
+        queuedPlayerParamsRef.current = null;
+        pendingAfterRestoreRef.current = undefined;
+        try {
+          stopPipRef.current?.();
+        } catch {}
+        pipMinimizedRef.current = false;
+        setPipMinimized(false);
+        setPlayerParams(null);
+        setPlayerPhase('idle');
+        portraitOpacity.setValue(1);
         setAccountOpen(false);
         setPreviewId(null);
         setPreviewMovie(null);
@@ -515,7 +561,7 @@ function RootAppContent() {
       setSplashDismissing(true);
     }
     prevAuthTransitionRef.current = authTransition;
-  }, [authTransition]);
+  }, [authTransition, clearTransitionTimers, portraitOpacity]);
 
   useEffect(() => {
     if (!splashDismissing || !splashVisible) return;
@@ -577,37 +623,6 @@ function RootAppContent() {
     setPreviewId(item.videos_id);
   };
 
-  const clearTransitionTimers = useCallback(() => {
-    if (hidingRafRef.current !== null) {
-      cancelAnimationFrame(hidingRafRef.current);
-      hidingRafRef.current = null;
-    }
-    if (hidingTimerRef.current) {
-      clearTimeout(hidingTimerRef.current);
-      hidingTimerRef.current = null;
-    }
-    if (rotatingFallbackRef.current) {
-      clearTimeout(rotatingFallbackRef.current);
-      rotatingFallbackRef.current = null;
-    }
-    if (rotatingStableRef.current) {
-      clearTimeout(rotatingStableRef.current);
-      rotatingStableRef.current = null;
-    }
-    if (closingRafRef.current !== null) {
-      cancelAnimationFrame(closingRafRef.current);
-      closingRafRef.current = null;
-    }
-    if (closingFallbackRef.current) {
-      clearTimeout(closingFallbackRef.current);
-      closingFallbackRef.current = null;
-    }
-    if (closingStableRef.current) {
-      clearTimeout(closingStableRef.current);
-      closingStableRef.current = null;
-    }
-  }, []);
-
   const activateQueuedPlayer = useCallback(() => {
     if (rotatingFallbackRef.current) {
       clearTimeout(rotatingFallbackRef.current);
@@ -658,6 +673,13 @@ function RootAppContent() {
       clearTransitionTimers();
       pendingAfterRestoreRef.current = undefined;
       queuedPlayerParamsRef.current = nextParams;
+      if (pipMinimizedRef.current || playerPhaseRef.current !== 'idle') {
+        try {
+          stopPipRef.current?.();
+        } catch {}
+      }
+      pipMinimizedRef.current = false;
+      setPipMinimized(false);
       setPreviewId(null);
       setPreviewMovie(null);
       setPlayerParams(null);
@@ -672,6 +694,18 @@ function RootAppContent() {
     (afterRestore?: () => void) => {
       clearTransitionTimers();
       queuedPlayerParamsRef.current = null;
+      if (pipMinimizedRef.current) {
+        pipMinimizedRef.current = false;
+        setPipMinimized(false);
+        pendingAfterRestoreRef.current = undefined;
+        setPlayerParams(null);
+        portraitOpacity.stopAnimation();
+        portraitOpacity.setValue(1);
+        setPlayerPhase('idle');
+        ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {});
+        if (afterRestore) afterRestore();
+        return;
+      }
       pendingAfterRestoreRef.current = afterRestore;
       setPlayerParams(null);
       portraitOpacity.stopAnimation();
@@ -684,6 +718,41 @@ function RootAppContent() {
     },
     [clearTransitionTimers, portraitOpacity]
   );
+
+  const handleMinimizeForPip = useCallback(() => {
+    if (playerPhaseRef.current !== 'active') return;
+    clearTransitionTimers();
+    if (pipMinimizedRef.current) return;
+    pipMinimizedRef.current = true;
+    setPipMinimized(true);
+    portraitOpacity.stopAnimation();
+    portraitOpacity.setValue(0);
+    ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {});
+    requestAnimationFrame(() => {
+      Animated.timing(portraitOpacity, {
+        toValue: 1,
+        duration: 180,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }).start();
+    });
+  }, [clearTransitionTimers, portraitOpacity]);
+
+  const handleRestoreFromPip = useCallback(() => {
+    clearTransitionTimers();
+    if (!pipMinimizedRef.current && playerPhaseRef.current === 'active') {
+      ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.LANDSCAPE).catch(() => {});
+      return;
+    }
+    pipMinimizedRef.current = false;
+    setPipMinimized(false);
+    portraitOpacity.stopAnimation();
+    portraitOpacity.setValue(1);
+    if (playerPhaseRef.current !== 'active') {
+      setPlayerPhase('active');
+    }
+    ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.LANDSCAPE).catch(() => {});
+  }, [clearTransitionTimers, portraitOpacity]);
 
   // Step 1 -> 2: Wait for display:none black frame to paint before locking LANDSCAPE
   useEffect(() => {
@@ -961,12 +1030,18 @@ function RootAppContent() {
               {!offlineModeActive ? (
                 <TouchableOpacity
                   onPress={() => {
-                    if (playerPhase !== 'idle' || playerParams !== null) {
+                    if (playerPhase !== 'idle' || playerParams !== null || pipMinimizedRef.current) {
                       clearTransitionTimers();
                       queuedPlayerParamsRef.current = null;
                       pendingAfterRestoreRef.current = undefined;
+                      try {
+                        stopPipRef.current?.();
+                      } catch {}
+                      pipMinimizedRef.current = false;
+                      setPipMinimized(false);
                       setPlayerParams(null);
                       setPlayerPhase('idle');
+                      portraitOpacity.setValue(1);
                       ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {});
                     }
                     logout();
@@ -991,8 +1066,10 @@ function RootAppContent() {
     );
   };
 
+  const isFullscreenPlayer = playerPhase !== 'idle' && !pipMinimized;
+
   const renderMainContent = () => {
-    const hidePortraitStage = playerPhase !== 'idle';
+    const hidePortraitStage = isFullscreenPlayer;
 
     if (offlineModeActive) {
       return (
@@ -1006,6 +1083,8 @@ function RootAppContent() {
                   height: portraitHeight,
                   display: hidePortraitStage ? 'none' : 'flex',
                   opacity: portraitOpacity,
+                  zIndex: 10,
+                  elevation: 10,
                 },
               ]}
               pointerEvents={hidePortraitStage ? 'none' : 'auto'}
@@ -1047,6 +1126,10 @@ function RootAppContent() {
           <PlayerModal
             visible={playerPhase === 'active' && playerParams !== null}
             params={playerParams}
+            pipMinimized={pipMinimized}
+            onMinimizeForPip={handleMinimizeForPip}
+            onRestoreFromPip={handleRestoreFromPip}
+            stopPipRef={stopPipRef}
             onClose={handleClosePlayer}
             onSwitchOfflineItem={handleSwitchOfflineItem}
             onWatchProgressSaved={bumpWatchProgressRevision}
@@ -1080,6 +1163,8 @@ function RootAppContent() {
                 height: portraitHeight,
                 display: hidePortraitStage ? 'none' : 'flex',
                 opacity: portraitOpacity,
+                zIndex: 10,
+                elevation: 10,
               },
             ]}
             pointerEvents={hidePortraitStage ? 'none' : 'auto'}
@@ -1090,7 +1175,7 @@ function RootAppContent() {
                 <HomeScreen
                   isFocused={
                     activeTab === 'home' &&
-                    playerPhase === 'idle' &&
+                    (playerPhase === 'idle' || pipMinimized) &&
                     !detailId &&
                     !previewId &&
                     !accountOpen &&
@@ -1108,7 +1193,22 @@ function RootAppContent() {
                     setUnifiedQrCastTab('login');
                     setUnifiedQrCastVisible(true);
                   }}
-                  onOpenShorts={() => setShortsVisible(true)}
+                  onOpenShorts={() => {
+                    if (pipMinimizedRef.current || playerParams !== null) {
+                      clearTransitionTimers();
+                      queuedPlayerParamsRef.current = null;
+                      pendingAfterRestoreRef.current = undefined;
+                      try {
+                        stopPipRef.current?.();
+                      } catch {}
+                      pipMinimizedRef.current = false;
+                      setPipMinimized(false);
+                      setPlayerParams(null);
+                      setPlayerPhase('idle');
+                      portraitOpacity.setValue(1);
+                    }
+                    setShortsVisible(true);
+                  }}
                   onOpenAccount={() => setAccountOpen(true)}
                   onNavigateExplore={() => setActiveTab('explore')}
                 />
@@ -1154,7 +1254,7 @@ function RootAppContent() {
             <MovieDetailScreen
               visible={detailId !== null}
               videosId={detailId}
-              obscuredByPlayer={hidePortraitStage || playerParams !== null}
+              obscuredByPlayer={hidePortraitStage}
               instantEnter={detailInstant}
               watchProgressRevision={watchProgressRevision}
               onClose={handleCloseDetail}
@@ -1174,7 +1274,7 @@ function RootAppContent() {
               visible={previewId !== null}
               videosId={previewId}
               initialMovie={previewMovie}
-              obscuredByPlayer={hidePortraitStage || playerParams !== null}
+              obscuredByPlayer={hidePortraitStage}
               onClose={handleClosePreview}
               onPlay={(p) =>
                 launchPlayerWithCurtain({
@@ -1233,6 +1333,10 @@ function RootAppContent() {
         <PlayerModal
           visible={playerPhase === 'active' && playerParams !== null}
           params={playerParams}
+          pipMinimized={pipMinimized}
+          onMinimizeForPip={handleMinimizeForPip}
+          onRestoreFromPip={handleRestoreFromPip}
+          stopPipRef={stopPipRef}
           onClose={handleClosePlayer}
           onSwitchEpisode={handleSwitchEpisode}
           onSwitchOfflineItem={handleSwitchOfflineItem}
@@ -1248,8 +1352,8 @@ function RootAppContent() {
   const completedOfflineCount = offlineItems.filter((i) => i.status === 'completed').length;
 
   return (
-    <View style={[styles.root, playerPhase !== 'idle' && { backgroundColor: '#000000' }]}>
-      <StatusBar hidden={playerPhase !== 'idle'} style="light" />
+    <View style={[styles.root, isFullscreenPlayer && { backgroundColor: '#000000' }]}>
+      <StatusBar hidden={isFullscreenPlayer} style="light" />
       {renderMainContent()}
       <AppUpdateModal
         visible={updateModalVisible && playerPhase === 'idle' && !isLocked && !splashVisible}

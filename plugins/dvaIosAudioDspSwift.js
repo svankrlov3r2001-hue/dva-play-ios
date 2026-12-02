@@ -20,10 +20,22 @@ import CommonCrypto
 import UIKit
 #endif
 
+internal enum DvaAudioAiModeBit {
+  static let dialogue: UInt8 = 1 << 0 // 1
+  static let reverb: UInt8   = 1 << 1 // 2
+  static let bass: UInt8     = 1 << 2 // 4
+  static let loudness: UInt8 = 1 << 3 // 8
+  static let balanced: UInt8 = 1 << 4 // 16
+  static let all: UInt8      = 0x1F   // 31
+}
+
 internal struct DvaAudioDspParams: Equatable, Sendable {
   var enabled: Bool = false
   var aiEnabled: Bool = false
+  var aiAuto: Bool = true
+  var aiModesMask: UInt8 = DvaAudioAiModeBit.all
   var aiStrength: Int = 1 // 0=light, 1=medium, 2=strong(TikTok)
+  var subtitleSpeaking: Bool = false
   var clarity: Float = 0       // 0..100
   var ambience: Float = 0      // 0..100
   var surround: Float = 0      // 0..100
@@ -47,6 +59,15 @@ internal struct DvaAudioDspParams: Equatable, Sendable {
           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
       return out
     }
+    func readBool(_ key: String, _ def: Bool) -> Bool {
+      if let b = obj[key] as? Bool { return b }
+      if let n = obj[key] as? NSNumber { return n.boolValue }
+      if let s = (obj[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        if s == "true" || s == "1" || s == "yes" { return true }
+        if s == "false" || s == "0" || s == "no" { return false }
+      }
+      return def
+    }
     func readFloat(_ key: String, _ lo: Float, _ hi: Float, _ def: Float = 0) -> Float {
       let raw: Double
       if let n = obj[key] as? NSNumber {
@@ -59,8 +80,35 @@ internal struct DvaAudioDspParams: Equatable, Sendable {
       if !raw.isFinite { return def }
       return max(lo, min(hi, Float(raw)))
     }
-    out.enabled = (obj["enabled"] as? Bool) ?? ((obj["enabled"] as? NSNumber)?.boolValue ?? false)
-    out.aiEnabled = (obj["aiEnabled"] as? Bool) ?? ((obj["aiEnabled"] as? NSNumber)?.boolValue ?? false)
+    out.enabled = readBool("enabled", false)
+    out.aiEnabled = readBool("aiEnabled", false)
+    out.aiAuto = readBool("aiAuto", true)
+    out.subtitleSpeaking = readBool("subtitleSpeaking", false)
+
+    var parsedMask: UInt8 = 0
+    if let modesArr = obj["aiModes"] as? [Any] {
+      for item in modesArr {
+        guard let mode = (item as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+          continue
+        }
+        switch mode {
+        case "dialogue": parsedMask |= DvaAudioAiModeBit.dialogue
+        case "reverb": parsedMask |= DvaAudioAiModeBit.reverb
+        case "bass": parsedMask |= DvaAudioAiModeBit.bass
+        case "loudness": parsedMask |= DvaAudioAiModeBit.loudness
+        case "balanced": parsedMask |= DvaAudioAiModeBit.balanced
+        default: break
+        }
+      }
+    }
+    if out.aiAuto {
+      out.aiModesMask = DvaAudioAiModeBit.all
+    } else if parsedMask != 0 {
+      out.aiModesMask = parsedMask
+    } else {
+      out.aiModesMask = 0
+    }
+
     if let sStr = obj["aiStrength"] as? String {
       switch sStr.lowercased() {
       case "light", "nhe": out.aiStrength = 0
@@ -137,6 +185,7 @@ internal struct DvaAudioTelemetry: Sendable {
   var engineMode: String = "bypass" // "mp4_tap" | "hls_engine" | "hls_preparing" | "fallback" | "bypass"
   var route: String = "speaker"     // "speaker" | "headphones" | "airplay"
   var aiScene: String = "balanced"  // "dialogue" | "action" | "quiet" | "balanced"
+  var aiActiveModes: [String] = []  // ["dialogue", "reverb", "bass", "loudness", "balanced"]
   var gainBoostDb: Double = 0.0
 }
 
@@ -373,6 +422,7 @@ internal final class DvaAudioDspCore: @unchecked Sendable {
 
   private let telemetryLock = NSLock()
   private var telemetry = DvaAudioTelemetry()
+  private var telemetryActiveModesMask: UInt8 = 0
 
   // Audio-thread-only state (never touched outside render thread)
   private var sampleRate: Double = 48000.0
@@ -401,61 +451,125 @@ internal final class DvaAudioDspCore: @unchecked Sendable {
   private var compEnv: Double = 0.0
   private var limiterGain: Double = 1.0
 
-  // On-device AI scene analysis state (zero-alloc 4-band crossover RMS tracker)
+  // On-device AI scene & multi-mode analysis state (zero-alloc crossover + syllable/stereo tracker)
   private var aiLp180: Double = 0.0
+  private var aiLp280: Double = 0.0
   private var aiLp550: Double = 0.0
   private var aiLp3600: Double = 0.0
+  private var aiVocalEnvFast: Double = 0.0
+  private var aiVocalEnvSlow: Double = 0.0
+  private var aiVocalPeak: Double = 0.0
+  private var aiTotalPeak: Double = 0.0
   private var aiSumSub: Double = 0.0
   private var aiSumLowMid: Double = 0.0
   private var aiSumVocal: Double = 0.0
+  private var aiSumVocalCore: Double = 0.0
   private var aiSumHigh: Double = 0.0
   private var aiSumTotal: Double = 0.0
+  private var aiSumSide: Double = 0.0
+  private var aiSumVocalMod: Double = 0.0
   private var aiSampleCounter: Int = 0
   private var aiWeightDialogue: Double = 0.0
-  private var aiWeightAction: Double = 0.0
-  private var aiWeightQuiet: Double = 0.0
+  private var aiWeightReverb: Double = 0.0
+  private var aiWeightBass: Double = 0.0
+  private var aiWeightLoudness: Double = 0.0
+  private var aiWeightBalanced: Double = 0.0
   private var aiCurrentScene: String = "balanced"
   private var aiLastAppliedTick: Int = 0
   private var aiTelemetryTick: Int = 0
   private var lastEffectiveGainDb: Double = 0.0
 
-  // Effective live macro values (user base + smooth AI adaptive delta)
+  // Effective live macro values (user base + smooth AI adaptive delta + voice-priority ducking)
   private var effClarity: Float = 0
   private var effAmbience: Float = 0
   private var effSurround: Float = 0
   private var effDynamic: Float = 0
   private var effBass: Float = 0
+  private var effExtraLoudnessDb: Double = 0.0
+
+  private static func activeModesList(from mask: UInt8) -> [String] {
+    if mask == 0 { return [] }
+    var out: [String] = []
+    out.reserveCapacity(5)
+    if (mask & DvaAudioAiModeBit.dialogue) != 0 { out.append("dialogue") }
+    if (mask & DvaAudioAiModeBit.reverb) != 0 { out.append("reverb") }
+    if (mask & DvaAudioAiModeBit.bass) != 0 { out.append("bass") }
+    if (mask & DvaAudioAiModeBit.loudness) != 0 { out.append("loudness") }
+    if (mask & DvaAudioAiModeBit.balanced) != 0 { out.append("balanced") }
+    return out
+  }
 
   func updateConfig(_ params: DvaAudioDspParams, route: DvaAudioOutputRoute) {
+    var changed = false
     configLock.lock()
     if sharedParams != params || sharedRoute != route {
       sharedParams = params
       sharedRoute = route
       sharedConfigVersion &+= 1
+      changed = true
     }
     configLock.unlock()
+
+    if changed {
+      telemetryLock.lock()
+      telemetry.route = route.rawValue
+      if !params.enabled || !params.aiEnabled || params.aiModesMask == 0 {
+        telemetry.aiScene = "balanced"
+        telemetryActiveModesMask = 0
+        if !params.enabled {
+          telemetry.gainBoostDb = 0.0
+        }
+      } else if !params.aiAuto {
+        telemetryActiveModesMask = params.aiModesMask
+        if (params.aiModesMask & DvaAudioAiModeBit.dialogue) != 0 && params.subtitleSpeaking {
+          telemetry.aiScene = "dialogue"
+        }
+      } else {
+        telemetryActiveModesMask &= params.aiModesMask
+        if params.subtitleSpeaking && (params.aiModesMask & DvaAudioAiModeBit.dialogue) != 0 {
+          telemetryActiveModesMask |= DvaAudioAiModeBit.dialogue
+          telemetry.aiScene = "dialogue"
+        }
+      }
+      telemetryLock.unlock()
+    }
   }
 
   func updateRoute(_ route: DvaAudioOutputRoute) {
+    var changed = false
     configLock.lock()
     if sharedRoute != route {
       sharedRoute = route
       sharedConfigVersion &+= 1
+      changed = true
     }
     configLock.unlock()
+
+    if changed {
+      telemetryLock.lock()
+      telemetry.route = route.rawValue
+      telemetryLock.unlock()
+    }
   }
 
   func setTelemetryMode(_ mode: String, active: Bool) {
     telemetryLock.lock()
     telemetry.engineMode = mode
     telemetry.active = active
+    if !active && mode == "bypass" {
+      telemetry.aiScene = "balanced"
+      telemetry.gainBoostDb = 0.0
+      telemetryActiveModesMask = 0
+    }
     telemetryLock.unlock()
   }
 
   func snapshotTelemetry() -> DvaAudioTelemetry {
     telemetryLock.lock()
-    let snap = telemetry
+    var snap = telemetry
+    let mask = telemetryActiveModesMask
     telemetryLock.unlock()
+    snap.aiActiveModes = Self.activeModesList(from: mask)
     return snap
   }
 
@@ -485,9 +599,61 @@ internal final class DvaAudioDspCore: @unchecked Sendable {
     clarityHpStateR = 0
     compEnv = 0
     limiterGain = 1.0
-    aiLp180 = 0; aiLp550 = 0; aiLp3600 = 0
-    aiSumSub = 0; aiSumLowMid = 0; aiSumVocal = 0; aiSumHigh = 0; aiSumTotal = 0
+    aiLp180 = 0; aiLp280 = 0; aiLp550 = 0; aiLp3600 = 0
+    aiVocalEnvFast = 0; aiVocalEnvSlow = 0; aiVocalPeak = 0; aiTotalPeak = 0
+    aiSumSub = 0; aiSumLowMid = 0; aiSumVocal = 0; aiSumVocalCore = 0
+    aiSumHigh = 0; aiSumTotal = 0; aiSumSide = 0; aiSumVocalMod = 0
     aiSampleCounter = 0
+    aiWeightDialogue = 0; aiWeightReverb = 0; aiWeightBass = 0
+    aiWeightLoudness = 0; aiWeightBalanced = 0
+    aiCurrentScene = "balanced"
+    aiLastAppliedTick = 0
+    aiTelemetryTick = 0
+    effExtraLoudnessDb = 0
+  }
+
+  @inline(__always)
+  private func clamp01(_ v: Double) -> Double {
+    return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v)
+  }
+
+  private func enforceModeConstraintsOnWeights() {
+    guard activeParams.aiEnabled && activeParams.aiModesMask != 0 else {
+      aiWeightDialogue = 0.0
+      aiWeightReverb = 0.0
+      aiWeightBass = 0.0
+      aiWeightLoudness = 0.0
+      aiWeightBalanced = 0.0
+      aiCurrentScene = "balanced"
+      return
+    }
+    let mask = activeParams.aiModesMask
+    let isManual = !activeParams.aiAuto
+    if (mask & DvaAudioAiModeBit.dialogue) == 0 {
+      aiWeightDialogue = 0.0
+    } else if isManual && aiWeightDialogue < 0.35 {
+      aiWeightDialogue = 0.38
+    }
+    if (mask & DvaAudioAiModeBit.reverb) == 0 {
+      aiWeightReverb = 0.0
+    } else if isManual && aiWeightReverb < 0.35 {
+      aiWeightReverb = 0.38
+    }
+    if (mask & DvaAudioAiModeBit.bass) == 0 {
+      aiWeightBass = 0.0
+    } else if isManual && aiWeightBass < 0.35 {
+      aiWeightBass = 0.38
+    }
+    if (mask & DvaAudioAiModeBit.loudness) == 0 {
+      aiWeightLoudness = 0.0
+    } else if isManual && aiWeightLoudness < 0.35 {
+      aiWeightLoudness = 0.38
+    }
+    if (mask & DvaAudioAiModeBit.balanced) == 0 {
+      aiWeightBalanced = 0.0
+    } else if isManual && aiWeightBalanced < 0.35 {
+      aiWeightBalanced = 0.38
+    }
   }
 
   private func rebuildFilters() {
@@ -495,7 +661,7 @@ internal final class DvaAudioDspCore: @unchecked Sendable {
     let isSpeaker = (activeRoute == .speaker)
 
     let aiScale: Double
-    if !p.aiEnabled {
+    if !p.aiEnabled || p.aiModesMask == 0 {
       aiScale = 0.0
     } else {
       switch p.aiStrength {
@@ -505,51 +671,73 @@ internal final class DvaAudioDspCore: @unchecked Sendable {
       }
     }
 
-    // Smooth AI adaptive deltas blended onto user base sliders
-    let dClarity = Float((aiWeightDialogue * 20.0 + aiWeightQuiet * 10.0 + aiWeightAction * 6.0) * aiScale)
-    let dAmbience = Float((aiWeightAction * 14.0 - aiWeightDialogue * 16.0) * aiScale)
-    let dSurround = Float((aiWeightAction * 18.0 - aiWeightDialogue * 8.0) * aiScale)
-    let dDynamic = Float((aiWeightQuiet * 26.0 + aiWeightAction * 14.0 + aiWeightDialogue * 12.0) * aiScale)
-    let dBass = Float((aiWeightAction * 18.0 + aiWeightQuiet * 8.0 - aiWeightDialogue * 6.0) * aiScale)
+    let dialogueEnabled = p.aiEnabled && ((p.aiModesMask & DvaAudioAiModeBit.dialogue) != 0)
+    let voicePriorityActive = dialogueEnabled && (aiWeightDialogue > 0.15)
+    let wD = voicePriorityActive ? aiWeightDialogue : 0.0
+    let wR = p.aiEnabled ? aiWeightReverb : 0.0
+    let wB = p.aiEnabled ? aiWeightBass : 0.0
+    let wL = p.aiEnabled ? aiWeightLoudness : 0.0
+    let wBal = p.aiEnabled ? aiWeightBalanced : 0.0
 
+    // Strict Voice Priority Ducking: never let reverb/ambience or heavy sub-bass smear dialogue
+    let reverbDuck = voicePriorityActive ? max(0.32, 1.0 - 0.58 * wD) : 1.0
+    let bassSpeechDuck = voicePriorityActive ? max(0.52, 1.0 - 0.38 * wD) : 1.0
+
+    // Smooth AI adaptive deltas blended onto user base sliders
+    let dClarity = Float((wD * 24.0 + wL * 11.0 + wBal * 6.0 + wB * 4.0) * aiScale)
+    let dAmbience = Float((wR * 22.0 + wBal * 4.0) * aiScale)
+    let dSurround = Float((wR * 18.0 + wB * 8.0 + wBal * 6.0 - wD * 10.0) * aiScale)
+    let dDynamic = Float((wL * 26.0 + wD * 14.0 + wB * 10.0 + wBal * 6.0) * aiScale)
+    let dBass = Float((wB * 22.0 + wL * 6.0 + wBal * 4.0) * aiScale)
+
+    let surroundFocusScale = voicePriorityActive ? (1.0 - 0.16 * wD) : 1.0
     effClarity = max(0, min(100, p.clarity + dClarity))
-    effAmbience = max(0, min(100, p.ambience + dAmbience))
-    effSurround = max(0, min(100, p.surround + dSurround))
+    effAmbience = max(0, min(100, (p.ambience + dAmbience) * Float(reverbDuck)))
+    effSurround = max(0, min(100, (p.surround + dSurround) * Float(surroundFocusScale)))
     effDynamic = max(0, min(100, p.dynamicBoost + dDynamic))
-    effBass = max(0, min(100, p.bassBoost + dBass))
+    effBass = max(0, min(100, (p.bassBoost + dBass) * Float(bassSpeechDuck)))
+    effExtraLoudnessDb = (p.aiEnabled && ((p.aiModesMask & DvaAudioAiModeBit.loudness) != 0))
+      ? (wL * (isSpeaker ? 3.2 : 2.6) * aiScale)
+      : 0.0
 
     // Output-aware protective high-pass
     safetyHp.setHighPass(freq: isSpeaker ? 56.0 : 24.0, q: 0.72, sampleRate: sampleRate)
 
-    // Bass Boost shelf + psychoacoustic harmonic bandpass
+    // Bass Boost shelf + psychoacoustic harmonic bandpass (scaled down cleanly during active speech)
     let bassNorm = Double(effBass) / 100.0
     let bassShelfDb = bassNorm * (isSpeaker ? 6.2 : 8.8)
     let bassShelfFreq = isSpeaker ? 115.0 : 88.0
     bassShelf.setLowShelf(freq: bassShelfFreq, slope: 0.82, gainDb: bassShelfDb, sampleRate: sampleRate)
     bassHarmonicBp.setBandPass(freq: isSpeaker ? 95.0 : 72.0, q: 1.05, sampleRate: sampleRate)
 
-    // Clarity chain (de-mud + vocal presence + air shelf)
+    // Clarity chain (de-mud 290Hz + vocal presence + air shelf, prioritized when dialogue is active)
     let clarNorm = Double(effClarity) / 100.0
-    clarityDemud.setPeaking(freq: 290.0, q: 1.25, gainDb: -clarNorm * 2.4, sampleRate: sampleRate)
-    clarityPresence.setPeaking(freq: 3300.0, q: 1.1, gainDb: clarNorm * 5.2, sampleRate: sampleRate)
-    clarityAir.setHighShelf(freq: 8200.0, slope: 0.85, gainDb: clarNorm * 4.4, sampleRate: sampleRate)
+    let voiceDemudExtra = voicePriorityActive ? (wD * 1.1 * aiScale) : 0.0
+    let voicePresenceExtra = voicePriorityActive ? (wD * 1.2 * aiScale) : 0.0
+    clarityDemud.setPeaking(freq: 290.0, q: 1.25, gainDb: -(clarNorm * 2.4 + voiceDemudExtra), sampleRate: sampleRate)
+    clarityPresence.setPeaking(freq: 3300.0, q: 1.1, gainDb: clarNorm * 5.2 + voicePresenceExtra, sampleRate: sampleRate)
+    clarityAir.setHighShelf(freq: 8200.0, slope: 0.85, gainDb: clarNorm * 4.4 + (wR * 0.6 * aiScale), sampleRate: sampleRate)
 
-    // 9-band EQ with smooth AI tonal micro-contour
+    // 9-band EQ with smooth multi-mode AI tonal micro-contour
     let aiEqDeltas: [Double] = [
-      (aiWeightAction * 1.8 - aiWeightDialogue * 0.8) * aiScale,                       // 86 Hz
-      (aiWeightAction * 1.4 + aiWeightQuiet * 0.8) * aiScale,                          // 160 Hz
-      (aiWeightDialogue * 1.1 - aiWeightAction * 0.5) * aiScale,                       // 280 Hz warmth
-      (-aiWeightAction * 0.6) * aiScale,                                               // 500 Hz anti-boxy
-      (aiWeightDialogue * 0.6) * aiScale,                                              // 900 Hz
-      (aiWeightDialogue * 1.2 + aiWeightAction * 0.5) * aiScale,                       // 1.8 kHz
-      (aiWeightDialogue * 2.2 + aiWeightQuiet * 1.0 + aiWeightAction * 0.6) * aiScale, // 3.5 kHz vocal clarity
-      (aiWeightAction * 1.2 + aiWeightQuiet * 0.8) * aiScale,                          // 7 kHz air
-      (aiWeightAction * 1.0 + aiWeightQuiet * 0.6) * aiScale                           // 14 kHz crisp
+      (wB * 2.0 + wBal * 0.3) * aiScale,                                     // 86 Hz
+      (wB * 1.6 + wL * 0.6 + wBal * 0.3) * aiScale,                          // 160 Hz
+      (wD * 1.2 + wR * 0.4 + wBal * 0.3 - wB * 0.4) * aiScale,               // 280 Hz warm chest
+      (-wB * 0.7 - wR * 0.3 + wBal * 0.2) * aiScale,                         // 500 Hz anti-boxy
+      (wD * 0.7 + wBal * 0.3) * aiScale,                                     // 900 Hz
+      (wD * 1.5 + wL * 0.5 + wBal * 0.4) * aiScale,                          // 1.8 kHz vocal presence
+      (wD * 2.4 + wL * 1.0 + wBal * 0.5 + wB * 0.4) * aiScale,               // 3.5 kHz vocal clarity
+      (wR * 1.2 + wB * 0.8 + wL * 0.7 + wBal * 0.4) * aiScale,               // 7 kHz air
+      (wR * 1.0 + wB * 0.8 + wL * 0.5 + wBal * 0.3) * aiScale                // 14 kHz crisp
     ]
 
     func clampEq(_ idx: Int) -> Double {
       let base = Double(p.eqBand(idx))
       var combined = base + aiEqDeltas[idx]
+      if voicePriorityActive && (idx == 0 || idx == 1) && combined > 0.0 {
+        // Moderate ducking on positive 86Hz-160Hz boost during active speech
+        combined *= bassSpeechDuck
+      }
       if isSpeaker && idx == 0 && combined > 5.0 {
         combined = 5.0 + (combined - 5.0) * 0.45
       }
@@ -571,51 +759,159 @@ internal final class DvaAudioDspCore: @unchecked Sendable {
     let n = Double(max(1, aiSampleCounter))
     let rmsTotal = sqrt(aiSumTotal / n)
     let rmsDb = 20.0 * log10(max(1e-6, rmsTotal))
+    let peakLevelDb = 20.0 * log10(max(1e-6, aiTotalPeak))
 
     let eSub = aiSumSub / n
     let eLowMid = aiSumLowMid / n
-    let eVocal = aiSumVocal / n
+    let eVocal280 = aiSumVocal / n
+    let eVocalCore = aiSumVocalCore / n
     let eHigh = aiSumHigh / n
-    let eSum = max(1e-10, eSub + eLowMid + eVocal + eHigh)
+    let eTotal = max(1e-10, aiSumTotal / n)
+    let eSide = aiSumSide / n
+    let eSum = max(1e-10, eSub + eLowMid + eVocalCore + eHigh)
 
     let bassRatio = eSub / eSum
-    let vocalRatio = (eVocal + eLowMid * 0.35) / eSum
-    let highRatio = eHigh / eSum
+    let warmthRatio = eLowMid / eSum
+    let vocalBandRatio = min(1.0, eVocal280 / eTotal)
+    let vocalRms = sqrt(max(0.0, eVocal280))
+    let vocalCrest = aiVocalPeak / max(1e-5, vocalRms)
+    let vocalModRatio = (aiSumVocalMod / n) / max(1e-5, vocalRms)
+    let totalCrest = aiTotalPeak / max(1e-5, rmsTotal)
+    let stereoWidthRatio = min(1.0, eSide / max(1e-10, eTotal + eSide))
 
-    aiSumSub = 0; aiSumLowMid = 0; aiSumVocal = 0; aiSumHigh = 0; aiSumTotal = 0
+    aiSumSub = 0; aiSumLowMid = 0; aiSumVocal = 0; aiSumVocalCore = 0
+    aiSumHigh = 0; aiSumTotal = 0; aiSumSide = 0; aiSumVocalMod = 0
+    aiVocalPeak = 0; aiTotalPeak = 0
     aiSampleCounter = 0
 
-    // Freeze scene changes during near-silence gaps so noise floor is never pumped
-    if rmsDb > -50.0 {
-      let targetQuiet: Double
-      if rmsDb < -20.0 {
-        targetQuiet = max(0.0, min(1.0, (-20.0 - rmsDb) / 16.0))
+    let mask = activeParams.aiEnabled ? activeParams.aiModesMask : 0
+    let isManual = !activeParams.aiAuto
+
+    if !activeParams.aiEnabled || mask == 0 {
+      aiWeightDialogue = 0.0
+      aiWeightReverb = 0.0
+      aiWeightBass = 0.0
+      aiWeightLoudness = 0.0
+      aiWeightBalanced = 0.0
+      aiCurrentScene = "balanced"
+    } else if rmsDb > -50.0 {
+      // 1. Dialogue target: 280Hz-3.6kHz vocal band + syllable modulation/crest + center focus + subtitle boost
+      let vocalScore = clamp01((vocalBandRatio - 0.34) / 0.34)
+      let syllableScore = clamp01((vocalModRatio - 0.15) / 0.36) * 0.62
+        + clamp01((vocalCrest - 2.1) / 2.6) * 0.38
+      let centerBonus = (stereoWidthRatio < 0.28) ? 1.0 : max(0.45, 1.0 - (stereoWidthRatio - 0.28) * 1.6)
+      let subPenalty = (bassRatio > 0.34) ? max(0.25, 1.0 - (bassRatio - 0.34) * 2.5) : 1.0
+      let acousticDialogue = clamp01(vocalScore * (0.58 + 0.42 * syllableScore) * centerBonus * subPenalty)
+      let subtitleFloor = activeParams.subtitleSpeaking ? (0.56 + 0.34 * vocalScore) : 0.0
+      let sceneDialogue = clamp01(max(acousticDialogue, subtitleFloor))
+
+      // 2. Reverb/Ambience target: wide stereo score moments + low-mid/music warmth
+      let widthScore = clamp01((stereoWidthRatio - 0.08) / 0.24)
+      let warmthScore = clamp01((warmthRatio - 0.14) / 0.24)
+      let sceneReverb = clamp01(widthScore * 0.65 + warmthScore * 0.35)
+
+      // 3. Bass/Action target: sub/low-mid (<180Hz) + high-energy peaks
+      let subScore = clamp01((bassRatio - 0.16) / 0.26)
+      let peakScore = clamp01((peakLevelDb + 24.0) / 18.0) * max(0.35, clamp01((totalCrest - 1.8) / 3.0))
+      let energyGate = max(0.15, clamp01((rmsDb + 38.0) / 18.0))
+      let subDominanceBonus = (bassRatio > 0.28) ? (bassRatio - 0.28) * 1.4 : 0.0
+      let sceneBass = clamp01((subScore * 0.72 + peakScore * 0.28) * energyGate + subDominanceBonus)
+
+      // 4. Loudness target: quiet RMS passages (-50 dB < rmsDb < -18 dB) needing upward makeup
+      let sceneLoudness: Double = (rmsDb < -18.0) ? clamp01((-18.0 - rmsDb) / 16.0) : 0.0
+
+      // 5. Balanced target: full-spectrum tonal balancing & smooth scene bridging
+      let dominance = max(sceneDialogue, max(sceneBass, sceneLoudness))
+      let fullSpec = max(0.20, clamp01(1.0 - abs(vocalBandRatio - 0.45) * 1.4))
+        * max(0.25, clamp01(1.0 - abs(bassRatio - 0.20) * 2.0))
+      let sceneBalanced: Double
+      if dominance > 0.72 {
+        sceneBalanced = clamp01((0.88 - dominance) / 0.30) * 0.40
       } else {
-        targetQuiet = 0.0
+        sceneBalanced = clamp01(0.45 + fullSpec * 0.40 - dominance * 0.25)
       }
 
-      let targetDialogue: Double = (vocalRatio > 0.45 && bassRatio < 0.28)
-        ? min(1.0, (vocalRatio - 0.42) * 3.0)
-        : 0.0
-
-      let targetAction: Double = (bassRatio > 0.27 || (highRatio > 0.22 && rmsDb > -23.0))
-        ? min(1.0, max((bassRatio - 0.22) * 3.2, (highRatio - 0.18) * 2.8))
-        : 0.0
-
-      // Smooth 1.3s anti-pumping envelope (inspired by Shorts AI Gimbal smoothing)
-      let alpha = 0.055
-      aiWeightQuiet += (targetQuiet - aiWeightQuiet) * alpha
-      aiWeightDialogue += (targetDialogue - aiWeightDialogue) * alpha
-      aiWeightAction += (targetAction - aiWeightAction) * alpha
-
-      if aiWeightQuiet > 0.52 && aiWeightQuiet >= aiWeightAction {
-        aiCurrentScene = "quiet"
-      } else if aiWeightDialogue > 0.44 && aiWeightDialogue >= aiWeightAction {
-        aiCurrentScene = "dialogue"
-      } else if aiWeightAction > 0.42 {
-        aiCurrentScene = "action"
+      // Smooth per-mode envelope updates (strictly 0.0 if unticked; >= 0.35 baseline + modulation if manual)
+      if (mask & DvaAudioAiModeBit.dialogue) != 0 {
+        let targetD = isManual ? (0.38 + 0.62 * sceneDialogue) : sceneDialogue
+        let alphaD = (targetD > aiWeightDialogue) ? (activeParams.subtitleSpeaking ? 0.24 : 0.18) : 0.045
+        aiWeightDialogue += (targetD - aiWeightDialogue) * alphaD
+        aiWeightDialogue = isManual ? max(0.35, min(1.0, aiWeightDialogue)) : clamp01(aiWeightDialogue)
       } else {
-        aiCurrentScene = "balanced"
+        aiWeightDialogue = 0.0
+      }
+
+      if (mask & DvaAudioAiModeBit.reverb) != 0 {
+        let targetR = isManual ? (0.38 + 0.62 * sceneReverb) : sceneReverb
+        let alphaR = 0.065
+        aiWeightReverb += (targetR - aiWeightReverb) * alphaR
+        aiWeightReverb = isManual ? max(0.35, min(1.0, aiWeightReverb)) : clamp01(aiWeightReverb)
+      } else {
+        aiWeightReverb = 0.0
+      }
+
+      if (mask & DvaAudioAiModeBit.bass) != 0 {
+        let targetB = isManual ? (0.38 + 0.62 * sceneBass) : sceneBass
+        let alphaB = (targetB > aiWeightBass) ? 0.12 : 0.055
+        aiWeightBass += (targetB - aiWeightBass) * alphaB
+        aiWeightBass = isManual ? max(0.35, min(1.0, aiWeightBass)) : clamp01(aiWeightBass)
+      } else {
+        aiWeightBass = 0.0
+      }
+
+      if (mask & DvaAudioAiModeBit.loudness) != 0 {
+        let targetL = isManual ? (0.38 + 0.62 * sceneLoudness) : sceneLoudness
+        let alphaL = (targetL > aiWeightLoudness) ? 0.07 : 0.045
+        aiWeightLoudness += (targetL - aiWeightLoudness) * alphaL
+        aiWeightLoudness = isManual ? max(0.35, min(1.0, aiWeightLoudness)) : clamp01(aiWeightLoudness)
+      } else {
+        aiWeightLoudness = 0.0
+      }
+
+      if (mask & DvaAudioAiModeBit.balanced) != 0 {
+        let targetBal = isManual ? (0.38 + 0.62 * sceneBalanced) : sceneBalanced
+        let alphaBal = 0.065
+        aiWeightBalanced += (targetBal - aiWeightBalanced) * alphaBal
+        aiWeightBalanced = isManual ? max(0.35, min(1.0, aiWeightBalanced)) : clamp01(aiWeightBalanced)
+      } else {
+        aiWeightBalanced = 0.0
+      }
+    } else {
+      // Near-silence gap (<= -50 dB): freeze auto scene weights so noise floor is never pumped,
+      // while strictly keeping disabled modes at 0.0 and manual modes at >= 0.35.
+      enforceModeConstraintsOnWeights()
+    }
+
+    // Update primary scene label (strictly prioritizing dialogue when aiWeightDialogue > 0.35)
+    if !activeParams.aiEnabled || mask == 0 {
+      aiCurrentScene = "balanced"
+    } else if (mask & DvaAudioAiModeBit.dialogue) != 0 && aiWeightDialogue > 0.35 {
+      aiCurrentScene = "dialogue"
+    } else if (mask & DvaAudioAiModeBit.loudness) != 0 && aiWeightLoudness > 0.48 && aiWeightLoudness >= aiWeightBass {
+      aiCurrentScene = "quiet"
+    } else if (mask & DvaAudioAiModeBit.bass) != 0 && aiWeightBass > 0.38 {
+      aiCurrentScene = "action"
+    } else if (mask & DvaAudioAiModeBit.reverb) != 0 && aiWeightReverb > 0.45 && aiWeightBass > 0.25 {
+      aiCurrentScene = "action"
+    } else {
+      aiCurrentScene = "balanced"
+    }
+
+    // Compute multi-mode simultaneous bitmask (zero heap allocation on audio thread)
+    var activeMask: UInt8 = 0
+    if activeParams.aiEnabled && mask != 0 {
+      if isManual {
+        if (mask & DvaAudioAiModeBit.dialogue) != 0 && aiWeightDialogue >= 0.18 { activeMask |= DvaAudioAiModeBit.dialogue }
+        if (mask & DvaAudioAiModeBit.reverb) != 0 && aiWeightReverb >= 0.18 { activeMask |= DvaAudioAiModeBit.reverb }
+        if (mask & DvaAudioAiModeBit.bass) != 0 && aiWeightBass >= 0.18 { activeMask |= DvaAudioAiModeBit.bass }
+        if (mask & DvaAudioAiModeBit.loudness) != 0 && aiWeightLoudness >= 0.18 { activeMask |= DvaAudioAiModeBit.loudness }
+        if (mask & DvaAudioAiModeBit.balanced) != 0 && aiWeightBalanced >= 0.18 { activeMask |= DvaAudioAiModeBit.balanced }
+      } else {
+        if (mask & DvaAudioAiModeBit.dialogue) != 0 && aiWeightDialogue > 0.20 { activeMask |= DvaAudioAiModeBit.dialogue }
+        if (mask & DvaAudioAiModeBit.reverb) != 0 && aiWeightReverb > 0.20 { activeMask |= DvaAudioAiModeBit.reverb }
+        if (mask & DvaAudioAiModeBit.bass) != 0 && aiWeightBass > 0.22 { activeMask |= DvaAudioAiModeBit.bass }
+        if (mask & DvaAudioAiModeBit.loudness) != 0 && aiWeightLoudness > 0.22 { activeMask |= DvaAudioAiModeBit.loudness }
+        if (mask & DvaAudioAiModeBit.balanced) != 0 && aiWeightBalanced > 0.20 { activeMask |= DvaAudioAiModeBit.balanced }
       }
     }
 
@@ -629,9 +925,10 @@ internal final class DvaAudioDspCore: @unchecked Sendable {
     if aiTelemetryTick >= 6 {
       aiTelemetryTick = 0
       if telemetryLock.try() {
-        telemetry.aiScene = activeParams.aiEnabled ? aiCurrentScene : "balanced"
+        telemetry.aiScene = (activeParams.aiEnabled && mask != 0) ? aiCurrentScene : "balanced"
         telemetry.route = activeRoute.rawValue
         telemetry.gainBoostDb = (lastEffectiveGainDb * 10.0).rounded() / 10.0
+        telemetryActiveModesMask = activeMask
         telemetryLock.unlock()
       }
     }
@@ -653,7 +950,9 @@ internal final class DvaAudioDspCore: @unchecked Sendable {
         activeRoute = sharedRoute
         appliedConfigVersion = ver
         configLock.unlock()
+        enforceModeConstraintsOnWeights()
         rebuildFilters()
+        aiTelemetryTick = 5
       } else {
         configLock.unlock()
       }
@@ -664,8 +963,11 @@ internal final class DvaAudioDspCore: @unchecked Sendable {
     let isSpeaker = (activeRoute == .speaker)
     let sr = sampleRate
     let a180 = 1.0 - exp(-2.0 * Double.pi * 180.0 / sr)
+    let a280 = 1.0 - exp(-2.0 * Double.pi * 280.0 / sr)
     let a550 = 1.0 - exp(-2.0 * Double.pi * 550.0 / sr)
     let a3600 = 1.0 - exp(-2.0 * Double.pi * 3600.0 / sr)
+    let aVocalFast = 1.0 - exp(-1.0 / (0.012 * sr))
+    let aVocalSlow = 1.0 - exp(-1.0 / (0.280 * sr))
     let aSideHp = 1.0 - exp(-2.0 * Double.pi * 145.0 / sr)
     let aClarHp = 1.0 - exp(-2.0 * Double.pi * 2800.0 / sr)
 
@@ -674,12 +976,13 @@ internal final class DvaAudioDspCore: @unchecked Sendable {
     let surroundWidth = 1.0 + (Double(effSurround) / 100.0) * (isSpeaker ? 0.42 : 0.78)
     let ambAmount = effAmbience / 100.0
 
-    // TikTok-style Dynamic Boost: soft-knee compressor + upward loudness + brickwall true-peak limiter
+    // TikTok-style Dynamic Boost + AI upward loudness leveling + brickwall true-peak limiter
     let dynNorm = Double(effDynamic) / 100.0
     let compThresholdDb = -12.0 - dynNorm * 14.0      // -12 dB down to -26 dB
     let compRatio = 1.0 + dynNorm * 3.1               // 1:1 up to 4.1:1
-    let makeupDb = dynNorm * (isSpeaker ? 6.8 : 6.0)  // punchy, loud, full TikTok density
+    let makeupDb = dynNorm * (isSpeaker ? 6.8 : 6.0) + effExtraLoudnessDb
     let makeupLin = pow(10.0, makeupDb / 20.0)
+    let applyDynamics = dynNorm > 0.01 || effExtraLoudnessDb > 0.05
     let compAtt = 1.0 - exp(-1.0 / (0.007 * sr))
     let compRel = 1.0 - exp(-1.0 / (0.140 * sr))
     let limAtt = 1.0 - exp(-1.0 / (0.0003 * sr))
@@ -699,20 +1002,33 @@ internal final class DvaAudioDspCore: @unchecked Sendable {
         sR = right != nil ? Double(right![i]) : sL
       }
 
-      // 0. On-device AI spectral & loudness observation on raw input
+      // 0. On-device AI spectral, syllable & stereo observation on raw input
       let mono = 0.5 * (sL + sR)
+      let sideRaw = 0.5 * (sL - sR)
       aiLp180 += (mono - aiLp180) * a180
+      aiLp280 += (mono - aiLp280) * a280
       aiLp550 += (mono - aiLp550) * a550
       aiLp3600 += (mono - aiLp3600) * a3600
       let bSub = aiLp180
       let bLowMid = aiLp550 - aiLp180
-      let bVocal = aiLp3600 - aiLp550
+      let bVocalBand = aiLp3600 - aiLp280
+      let bVocalCore = aiLp3600 - aiLp550
       let bHigh = mono - aiLp3600
+      let absVocal = abs(bVocalBand)
+      aiVocalEnvFast += (absVocal - aiVocalEnvFast) * aVocalFast
+      aiVocalEnvSlow += (absVocal - aiVocalEnvSlow) * aVocalSlow
+      if absVocal > aiVocalPeak { aiVocalPeak = absVocal }
+      let absMono = abs(mono)
+      if absMono > aiTotalPeak { aiTotalPeak = absMono }
+
       aiSumSub += bSub * bSub
       aiSumLowMid += bLowMid * bLowMid
-      aiSumVocal += bVocal * bVocal
+      aiSumVocal += bVocalBand * bVocalBand
+      aiSumVocalCore += bVocalCore * bVocalCore
       aiSumHigh += bHigh * bHigh
       aiSumTotal += mono * mono
+      aiSumSide += sideRaw * sideRaw
+      aiSumVocalMod += abs(aiVocalEnvFast - aiVocalEnvSlow)
       aiSampleCounter += 1
       if aiSampleCounter >= 1024 {
         updateAiWindow()
@@ -773,8 +1089,8 @@ internal final class DvaAudioDspCore: @unchecked Sendable {
         sR = Double(aR)
       }
 
-      // 7. Dynamic Boost (TikTok-style dense loudness maximizer + soft-knee compressor)
-      if dynNorm > 0.01 {
+      // 7. Dynamic Boost (dense loudness maximizer + upward dialogue leveling + soft-knee compressor)
+      if applyDynamics {
         let level = max(abs(sL), abs(sR))
         let coeff = level > compEnv ? compAtt : compRel
         compEnv += (level - compEnv) * coeff
@@ -825,7 +1141,7 @@ internal final class DvaAudioDspCore: @unchecked Sendable {
       }
     }
 
-    if dynNorm > 0.01 {
+    if applyDynamics {
       lastEffectiveGainDb = avgMakeupDbAcc / Double(frameCount)
     } else {
       lastEffectiveGainDb = 0.0
@@ -2288,6 +2604,7 @@ internal final class DvaPlayerAudioController: @unchecked Sendable {
       "engineMode": t.engineMode,
       "route": t.route,
       "aiScene": t.aiScene,
+      "aiActiveModes": t.aiActiveModes,
       "gainBoostDb": t.gainBoostDb
     ]
   }

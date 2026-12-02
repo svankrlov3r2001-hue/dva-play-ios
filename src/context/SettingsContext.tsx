@@ -5,8 +5,10 @@ import {
   cloneAudioProfile,
   cloneDefaultAudioProfiles,
   cloneDefaultVideoColorProfiles,
+  DEFAULT_AUDIO_AI_MODES,
   DEFAULT_AUDIO_PROFILES,
   DEFAULT_VIDEO_COLOR_PROFILES,
+  sanitizeAudioAiModes,
   sanitizeAudioProfile,
   sanitizeVideoColorProfile,
 } from '../constants/mediaEnhancePresets';
@@ -91,6 +93,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   audioEnhanceEnabled: false,
   audioPreset: 'tiktok',
   audioAiEnabled: true,
+  audioAiAuto: true,
+  audioAiModes: [...DEFAULT_AUDIO_AI_MODES],
   audioAiStrength: 'medium',
   audioProfiles: cloneDefaultAudioProfiles(),
   resumeOnHome: true,
@@ -139,6 +143,16 @@ const SettingsContext = createContext<SettingsContextValue>({
   resetAllSettings: async () => {},
 });
 
+const FAST_PLAYER_TOGGLE_KEYS = new Set<keyof AppSettings>([
+  'contrastLevel',
+  'highContrastMode',
+  'audioEnhanceEnabled',
+  'audioAiEnabled',
+  'audioAiAuto',
+  'audioAiModes',
+  'audioAiStrength',
+]);
+
 function syncDerivedContrastFields(
   prev: AppSettings,
   patch: Partial<AppSettings>
@@ -149,6 +163,9 @@ function syncDerivedContrastFields(
       patch.contrastLevel === 'Cao' || patch.contrastLevel === 'Rất cao';
   } else if ('highContrastMode' in patch && !('contrastLevel' in patch)) {
     next.contrastLevel = patch.highContrastMode ? 'Cao' : 'Mặc định';
+  }
+  if ('audioAiModes' in patch) {
+    next.audioAiModes = sanitizeAudioAiModes(patch.audioAiModes);
   }
   if ('subShowVi' in patch || 'subShowEn' in patch) {
     next.subtitleEnabled = Boolean(next.subShowVi || next.subShowEn);
@@ -214,6 +231,8 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
               if (!validAudioPresets.includes(merged.audioPreset)) {
                 merged.audioPreset = 'tiktok';
               }
+              merged.audioAiAuto = parsed.audioAiAuto !== false;
+              merged.audioAiModes = sanitizeAudioAiModes(parsed.audioAiModes);
               if (merged.audioAiStrength !== 'light' && merged.audioAiStrength !== 'medium' && merged.audioAiStrength !== 'strong') {
                 merged.audioAiStrength = 'medium';
               }
@@ -315,17 +334,26 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
   const updateSetting = useCallback(
     async <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => {
       const next = syncDerivedContrastFields(settingsRef.current, { [key]: value });
+      if (FAST_PLAYER_TOGGLE_KEYS.has(key)) {
+        persistDebounced(next);
+        return;
+      }
       await persistNext(next);
     },
-    [persistNext]
+    [persistDebounced, persistNext]
   );
 
   const updateSettingsBatch = useCallback(
     async (patch: Partial<AppSettings>) => {
       const next = syncDerivedContrastFields(settingsRef.current, patch);
+      const patchKeys = Object.keys(patch) as (keyof AppSettings)[];
+      if (patchKeys.length > 0 && patchKeys.every((k) => FAST_PLAYER_TOGGLE_KEYS.has(k))) {
+        persistDebounced(next);
+        return;
+      }
       await persistNext(next);
     },
-    [persistNext]
+    [persistDebounced, persistNext]
   );
 
   const resetSubtitleSettings = useCallback(async () => {
@@ -418,6 +446,7 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
       ...DEFAULT_SETTINGS,
       videoColorProfiles: cloneDefaultVideoColorProfiles(),
       audioProfiles: cloneDefaultAudioProfiles(),
+      audioAiModes: [...DEFAULT_AUDIO_AI_MODES],
     };
     await persistNext(freshDefaults);
   }, [persistNext]);

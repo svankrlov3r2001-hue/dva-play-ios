@@ -407,23 +407,6 @@ export function getCachedOfflineMediaServerPort(): number {
   return cachedPort;
 }
 
-async function pingLocalMediaServer(port: number, timeoutMs = 3200): Promise<boolean> {
-  if (!port || port <= 0) return false;
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    const res = await fetch(`http://127.0.0.1:${port}/hls-pip/ping`, {
-      method: 'GET',
-      signal: ctrl.signal,
-    });
-    return Boolean(res && res.ok);
-  } catch {
-    return false;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 function enqueueServerOp(task: () => Promise<number>): Promise<number> {
   const prev = serverOpPromise ?? Promise.resolve(0);
   const next = prev.catch(() => 0).then(task);
@@ -443,21 +426,18 @@ export async function restartOfflineMediaServer(
   const bridge = getNativeMediaBridge();
   if (!bridge) return 0;
   return enqueueServerOp(async () => {
+    const previousRoot = cachedRootDir;
     cachedRootDir = rootDirUri;
     try {
-      // Check native self-healed port first so concurrent callers never kill a live server
-      if (!forceHardRebind) {
-        let candidatePort = cachedPort;
+      // Trust live native socket port first so concurrent/foreground callers never tear down an active socket
+      if (!forceHardRebind && (!previousRoot || previousRoot === rootDirUri)) {
         try {
           const nativePort = await bridge.dvaGetOfflineMediaServerPort();
           if (typeof nativePort === 'number' && nativePort > 0 && nativePort <= 65535) {
-            candidatePort = Math.trunc(nativePort);
+            cachedPort = Math.trunc(nativePort);
+            return cachedPort;
           }
         } catch {}
-        if (candidatePort > 0 && (await pingLocalMediaServer(candidatePort))) {
-          cachedPort = candidatePort;
-          return cachedPort;
-        }
       }
 
       let port = 0;
@@ -492,46 +472,18 @@ export async function ensureOfflineMediaServer(rootDirUri: string): Promise<numb
     const previousRoot = cachedRootDir;
     cachedRootDir = rootDirUri;
     try {
-      let candidatePort = previousRoot === rootDirUri ? cachedPort : 0;
-      if (candidatePort <= 0 || previousRoot === rootDirUri) {
+      // If native bridge already reports a live healthy socket port, trust it directly
+      // without running fetch ping or triggering destructive restarts on foreground wake.
+      if (!previousRoot || previousRoot === rootDirUri) {
         try {
           const nativePort = await bridge.dvaGetOfflineMediaServerPort();
           if (typeof nativePort === 'number' && nativePort > 0 && nativePort <= 65535) {
-            candidatePort = Math.trunc(nativePort);
-          }
-        } catch {}
-      }
-      if (candidatePort > 0 && (!previousRoot || previousRoot === rootDirUri)) {
-        const alive = await pingLocalMediaServer(candidatePort, 3200);
-        if (alive) {
-          cachedPort = candidatePort;
-          return cachedPort;
-        }
-        // Re-verify native kernel socket health before ever forcing a destructive rebind,
-        // preventing false-positive port kills when JS fetch wakes up slowly from Control Center / Face ID.
-        try {
-          const verifiedNativePort = await bridge.dvaGetOfflineMediaServerPort();
-          if (
-            typeof verifiedNativePort === 'number' &&
-            verifiedNativePort > 0 &&
-            verifiedNativePort <= 65535
-          ) {
-            const normalizedPort = Math.trunc(verifiedNativePort);
-            const secondAlive = await pingLocalMediaServer(normalizedPort, 3500);
-            if (secondAlive || normalizedPort === candidatePort) {
-              cachedPort = normalizedPort;
-              return cachedPort;
-            }
-          }
-        } catch {}
-        if (typeof bridge.dvaRestartOfflineMediaServer === 'function') {
-          const restartedPort = await bridge.dvaRestartOfflineMediaServer(rootDirUri);
-          if (typeof restartedPort === 'number' && restartedPort > 0 && restartedPort <= 65535) {
-            cachedPort = Math.trunc(restartedPort);
+            cachedPort = Math.trunc(nativePort);
             return cachedPort;
           }
-        }
+        } catch {}
       }
+
       const port = await bridge.dvaStartOfflineMediaServer(rootDirUri);
       if (typeof port === 'number' && port > 0 && port <= 65535) {
         cachedPort = Math.trunc(port);
