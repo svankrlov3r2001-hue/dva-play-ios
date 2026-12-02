@@ -1,7 +1,8 @@
-import React, { useEffect, useRef } from 'react';
+import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import {
   Animated,
   Easing,
+  LayoutChangeEvent,
   StyleProp,
   StyleSheet,
   TouchableOpacity,
@@ -9,16 +10,31 @@ import {
   View,
   ViewStyle,
 } from 'react-native';
+import MaskedViewRaw from '@react-native-masked-view/masked-view';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { COLORS, RADII } from '../constants/config';
+
+const MaskedView = MaskedViewRaw as unknown as React.ComponentType<
+  React.ComponentProps<typeof View> & {
+    maskElement: React.ReactElement;
+    androidRenderingMode?: 'software' | 'hardware';
+    children?: React.ReactNode;
+  }
+>;
+
+const SkeletonMaskContext = createContext(false);
+
+export function useSkeletonMaskPass(): boolean {
+  return useContext(SkeletonMaskContext);
+}
 
 /**
  * Per-skeleton-instance native 60fps shimmer loop.
  * Starts via requestAnimationFrame after mount/activation so RN 0.88 Fabric
  * always binds the native driver animation to mounted views.
  */
-export function useShimmerProgress(active = true): Animated.Value {
+export function useShimmerProgress(active = true, durationMs = 1150): Animated.Value {
   const progress = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
@@ -37,7 +53,7 @@ export function useShimmerProgress(active = true): Animated.Value {
       loopAnim = Animated.loop(
         Animated.timing(progress, {
           toValue: 1,
-          duration: 1150,
+          duration: durationMs,
           easing: Easing.inOut(Easing.ease),
           useNativeDriver: true,
         })
@@ -53,33 +69,174 @@ export function useShimmerProgress(active = true): Animated.Value {
       }
       progress.stopAnimation();
     };
-  }, [active, progress]);
+  }, [active, durationMs, progress]);
 
   return progress;
 }
 
-export function SkeletonBox({
+function ShimmerSweepCanvas({
+  width,
+  height,
   progress,
+}: {
+  width: number;
+  height: number;
+  progress: Animated.Value;
+}) {
+  const safeW = Math.max(120, width);
+  const safeH = Math.max(120, height);
+  // Span wider than the container diagonal so the -15deg beam never clips at edges
+  const beamWidth = Math.ceil(safeW * 1.45 + safeH * 0.35);
+  const beamHeight = Math.max(165, Math.min(290, Math.round(safeH * 0.42)));
+  const edgePad = Math.ceil(safeW * 0.24 + 36);
+  const startY = -(beamHeight + edgePad);
+  const endY = safeH + edgePad;
+
+  const translateY = progress.interpolate({
+    inputRange: [0, 1],
+    outputRange: [startY, endY],
+  });
+
+  return (
+    <View pointerEvents="none" style={styles.shimmerCanvas}>
+      <Animated.View
+        pointerEvents="none"
+        style={[
+          styles.shimmerBeamWrap,
+          {
+            width: beamWidth,
+            height: beamHeight,
+            left: (safeW - beamWidth) / 2,
+            transform: [{ translateY }, { rotate: '-15deg' }],
+          },
+        ]}
+      >
+        <LinearGradient
+          colors={[
+            'rgba(255,255,255,0)',
+            'rgba(255,255,255,0.065)',
+            'rgba(255,255,255,0.23)',
+            'rgba(255,255,255,0.065)',
+            'rgba(255,255,255,0)',
+          ]}
+          locations={[0, 0.25, 0.5, 0.75, 1]}
+          start={{ x: 0.5, y: 0 }}
+          end={{ x: 0.5, y: 1 }}
+          style={StyleSheet.absoluteFill}
+        />
+      </Animated.View>
+    </View>
+  );
+}
+
+/**
+ * Facebook-style unified MaskedView container: renders static skeleton shapes once for
+ * accurate Yoga sizing & touch handling, plus ONE slightly-diagonal (-15deg) shimmer
+ * wave masked across every skeleton box in sync.
+ */
+export function SkeletonShimmerContainer({
+  active = true,
+  style,
+  initialWidth,
+  initialHeight,
+  children,
+}: {
+  active?: boolean;
+  style?: StyleProp<ViewStyle>;
+  initialWidth?: number;
+  initialHeight?: number;
+  children: React.ReactNode;
+}) {
+  const { width: winWidth, height: winHeight } = useWindowDimensions();
+  const [measured, setMeasured] = useState<{ width: number; height: number } | null>(null);
+
+  const effectiveWidth = measured?.width ?? initialWidth ?? Math.max(240, winWidth);
+  const effectiveHeight = measured?.height ?? initialHeight ?? Math.max(200, winHeight);
+  const sweepDurationMs = Math.max(
+    1100,
+    Math.min(1520, Math.round(920 + effectiveHeight * 0.65))
+  );
+  const progress = useShimmerProgress(active, sweepDurationMs);
+
+  const handleLayout = (ev: LayoutChangeEvent) => {
+    const { width, height } = ev.nativeEvent.layout;
+    if (width <= 0 || height <= 0) return;
+    setMeasured((prev) => {
+      if (
+        prev &&
+        Math.abs(prev.width - width) < 2 &&
+        Math.abs(prev.height - height) < 2
+      ) {
+        return prev;
+      }
+      return { width, height };
+    });
+  };
+
+  return (
+    <View style={[styles.shimmerHost, style]} onLayout={handleLayout}>
+      <SkeletonMaskContext.Provider value={false}>
+        {children}
+      </SkeletonMaskContext.Provider>
+
+      {active ? (
+        <MaskedView
+          pointerEvents="none"
+          style={StyleSheet.absoluteFill}
+          maskElement={
+            <SkeletonMaskContext.Provider value={true}>
+              <View pointerEvents="none" style={styles.maskPassRoot}>
+                {children}
+              </View>
+            </SkeletonMaskContext.Provider>
+          }
+        >
+          <ShimmerSweepCanvas
+            width={effectiveWidth}
+            height={effectiveHeight}
+            progress={progress}
+          />
+        </MaskedView>
+      ) : null}
+    </View>
+  );
+}
+
+export function SkeletonBox({
+  progress: _progress,
   width,
   height,
   radius = 14,
-  maxSweep = 460,
+  maxSweep: _maxSweep,
   style,
 }: {
-  progress: Animated.Value;
+  progress?: Animated.Value;
   width?: number | `${number}%`;
   height?: number;
   radius?: number;
   maxSweep?: number;
   style?: StyleProp<ViewStyle>;
 }) {
-  const translateX = progress.interpolate({
-    inputRange: [0, 1],
-    outputRange: [-220, maxSweep],
-  });
+  const isMask = useSkeletonMaskPass();
+
+  if (isMask) {
+    return (
+      <View
+        pointerEvents="none"
+        style={[
+          width !== undefined ? { width } : null,
+          height !== undefined ? { height } : null,
+          style,
+          styles.skMaskSolid,
+          { borderRadius: radius },
+        ]}
+      />
+    );
+  }
 
   return (
     <View
+      pointerEvents="none"
       style={[
         styles.skBase,
         width !== undefined ? { width } : null,
@@ -87,29 +244,126 @@ export function SkeletonBox({
         { borderRadius: radius },
         style,
       ]}
-    >
-      <Animated.View
-        pointerEvents="none"
-        style={[
-          styles.skSweep,
-          {
-            transform: [{ translateX }],
-          },
-        ]}
-      >
-        <LinearGradient
-          colors={[
-            'transparent',
-            'rgba(255,255,255,0.06)',
-            'rgba(255,255,255,0.22)',
-            'rgba(255,255,255,0.06)',
-            'transparent',
-          ]}
-          start={{ x: 0, y: 0.5 }}
-          end={{ x: 1, y: 0.5 }}
-          style={StyleSheet.absoluteFill}
-        />
-      </Animated.View>
+    />
+  );
+}
+
+const HERO_SIDE_DECK_SLOTS = [
+  { key: 'far-l', cardStyleKey: 'skHeroCardFar' as const, opacity: 0.56, zIndex: 10, tx: -128, ty: 16, skewY: '9deg', scale: 0.72 },
+  { key: 'far-r', cardStyleKey: 'skHeroCardFar' as const, opacity: 0.56, zIndex: 10, tx: 128, ty: 16, skewY: '-9deg', scale: 0.72 },
+  { key: 'near-l', cardStyleKey: 'skHeroCardNear' as const, opacity: 0.9, zIndex: 20, tx: -76, ty: 8, skewY: '3.2deg', scale: 0.86 },
+  { key: 'near-r', cardStyleKey: 'skHeroCardNear' as const, opacity: 0.9, zIndex: 20, tx: 76, ty: 8, skewY: '-3.2deg', scale: 0.86 },
+];
+
+function HomeHubSkeletonContent({ topInset }: { topInset: number }) {
+  const isMask = useSkeletonMaskPass();
+  const { width: winWidth, height: winHeight } = useWindowDimensions();
+  const portraitWidth = Math.min(winWidth, winHeight);
+  const cardW = Math.min(208, portraitWidth * 0.54);
+  const cardH = Math.round(cardW * 1.44);
+
+  return (
+    <View style={[styles.hubContainer, { paddingTop: topInset + 104 }]}>
+      <View style={styles.skHeroShell}>
+        <View style={[styles.skHeroStage, { height: cardH + 22 }]}>
+          {HERO_SIDE_DECK_SLOTS.map((slot) => (
+            <View
+              key={slot.key}
+              style={[
+                styles.skHeroDeckCard,
+                isMask ? styles.skMaskTransparentShell : styles[slot.cardStyleKey],
+                {
+                  width: cardW,
+                  height: cardH,
+                  opacity: slot.opacity,
+                  zIndex: slot.zIndex,
+                  transform: [
+                    { translateX: slot.tx },
+                    { translateY: slot.ty },
+                    { skewY: slot.skewY },
+                    { scale: slot.scale },
+                  ],
+                },
+              ]}
+            >
+              <SkeletonBox
+                style={isMask ? StyleSheet.absoluteFill : [StyleSheet.absoluteFill, styles.skHeroCardFill]}
+                radius={22}
+              />
+            </View>
+          ))}
+          <View
+            style={[
+              styles.skHeroDeckCard,
+              isMask ? styles.skMaskTransparentShell : styles.skHeroCardCenter,
+              {
+                width: cardW,
+                height: cardH,
+                zIndex: 100,
+              },
+            ]}
+          >
+            <SkeletonBox
+              style={isMask ? StyleSheet.absoluteFill : [StyleSheet.absoluteFill, styles.skHeroCardFill]}
+              radius={22}
+            />
+            {!isMask ? <View style={styles.skHeroPlayDot} /> : null}
+          </View>
+        </View>
+
+        <View style={styles.skHeroInfo}>
+          <View style={styles.skHeroInfoBody}>
+            <SkeletonBox width={72} height={24} radius={24} />
+            <SkeletonBox width="74%" height={30} radius={10} />
+            <SkeletonBox width="36%" height={16} radius={7} />
+            <SkeletonBox width="44%" height={16} radius={7} />
+            <View style={{ width: '100%', gap: 6, marginTop: 1 }}>
+              <SkeletonBox width="96%" height={13} radius={6} />
+              <SkeletonBox width="92%" height={13} radius={6} />
+              <SkeletonBox width="84%" height={13} radius={6} />
+            </View>
+          </View>
+          <View style={[styles.rowGap10, { marginTop: 4 }]}>
+            <SkeletonBox width={138} height={42} radius={24} />
+            <SkeletonBox width={42} height={42} radius={21} />
+            <SkeletonBox width={42} height={42} radius={21} />
+          </View>
+          <View style={styles.skHeroNavRow}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+              {[0, 1, 2, 3, 4, 5, 6, 7, 8].map((dotIdx) => (
+                <SkeletonBox key={dotIdx} width={dotIdx === 0 ? 22 : 7} height={7} radius={4} />
+              ))}
+            </View>
+            <View style={styles.rowGap8}>
+              <SkeletonBox width={32} height={32} radius={16} />
+              <SkeletonBox width={32} height={32} radius={16} />
+            </View>
+          </View>
+        </View>
+      </View>
+
+      <View style={styles.skSection}>
+        <SkeletonBox width={108} height={22} radius={8} />
+        <View style={styles.skCardRow}>
+          {[0, 1].map((idx) => (
+            <View key={`watched-${idx}`} style={{ width: 268 }}>
+              <SkeletonBox
+                width={268}
+                height={151}
+                radius={40}
+                style={{ marginBottom: 9 }}
+              />
+              <View style={styles.skWatchedFooter}>
+                <SkeletonBox width={38} height={38} radius={19} />
+                <View style={{ flex: 1, gap: 5 }}>
+                  <SkeletonBox width="76%" height={13} radius={6} />
+                  <SkeletonBox width="54%" height={11} radius={5} />
+                </View>
+              </View>
+            </View>
+          ))}
+        </View>
+      </View>
     </View>
   );
 }
@@ -124,193 +378,10 @@ export function HomeHubSkeleton({
   topInset: number;
   active?: boolean;
 }) {
-  const progress = useShimmerProgress(active);
-  const { width: winWidth, height: winHeight } = useWindowDimensions();
-  const portraitWidth = Math.min(winWidth, winHeight);
-  const cardW = Math.min(208, portraitWidth * 0.54);
-  const cardH = Math.round(cardW * 1.44);
-
   return (
-    <View style={[styles.hubContainer, { paddingTop: topInset + 104 }]}>
-      <View style={styles.skHeroShell}>
-        <View style={[styles.skHeroStage, { height: cardH + 22 }]}>
-          <View
-            style={[
-              styles.skHeroDeckCard,
-              styles.skHeroCardFar,
-              {
-                width: cardW,
-                height: cardH,
-                opacity: 0.56,
-                zIndex: 10,
-                transform: [
-                  { translateX: -128 },
-                  { translateY: 16 },
-                  { skewY: '9deg' },
-                  { scale: 0.72 },
-                ],
-              },
-            ]}
-          >
-            <SkeletonBox
-              progress={progress}
-              style={[StyleSheet.absoluteFill, styles.skHeroCardFill]}
-              radius={22}
-            />
-          </View>
-          <View
-            style={[
-              styles.skHeroDeckCard,
-              styles.skHeroCardFar,
-              {
-                width: cardW,
-                height: cardH,
-                opacity: 0.56,
-                zIndex: 10,
-                transform: [
-                  { translateX: 128 },
-                  { translateY: 16 },
-                  { skewY: '-9deg' },
-                  { scale: 0.72 },
-                ],
-              },
-            ]}
-          >
-            <SkeletonBox
-              progress={progress}
-              style={[StyleSheet.absoluteFill, styles.skHeroCardFill]}
-              radius={22}
-            />
-          </View>
-          <View
-            style={[
-              styles.skHeroDeckCard,
-              styles.skHeroCardNear,
-              {
-                width: cardW,
-                height: cardH,
-                opacity: 0.9,
-                zIndex: 20,
-                transform: [
-                  { translateX: -76 },
-                  { translateY: 8 },
-                  { skewY: '3.2deg' },
-                  { scale: 0.86 },
-                ],
-              },
-            ]}
-          >
-            <SkeletonBox
-              progress={progress}
-              style={[StyleSheet.absoluteFill, styles.skHeroCardFill]}
-              radius={22}
-            />
-          </View>
-          <View
-            style={[
-              styles.skHeroDeckCard,
-              styles.skHeroCardNear,
-              {
-                width: cardW,
-                height: cardH,
-                opacity: 0.9,
-                zIndex: 20,
-                transform: [
-                  { translateX: 76 },
-                  { translateY: 8 },
-                  { skewY: '-3.2deg' },
-                  { scale: 0.86 },
-                ],
-              },
-            ]}
-          >
-            <SkeletonBox
-              progress={progress}
-              style={[StyleSheet.absoluteFill, styles.skHeroCardFill]}
-              radius={22}
-            />
-          </View>
-          <View
-            style={[
-              styles.skHeroDeckCard,
-              styles.skHeroCardCenter,
-              {
-                width: cardW,
-                height: cardH,
-                zIndex: 100,
-              },
-            ]}
-          >
-            <SkeletonBox
-              progress={progress}
-              style={[StyleSheet.absoluteFill, styles.skHeroCardFill]}
-              radius={22}
-            />
-            <View style={styles.skHeroPlayDot} />
-          </View>
-        </View>
-
-        <View style={styles.skHeroInfo}>
-          <View style={styles.skHeroInfoBody}>
-            <SkeletonBox progress={progress} width={72} height={24} radius={24} />
-            <SkeletonBox progress={progress} width="74%" height={30} radius={10} />
-            <SkeletonBox progress={progress} width="36%" height={16} radius={7} />
-            <SkeletonBox progress={progress} width="44%" height={16} radius={7} />
-            <View style={{ width: '100%', gap: 6, marginTop: 1 }}>
-              <SkeletonBox progress={progress} width="96%" height={13} radius={6} />
-              <SkeletonBox progress={progress} width="92%" height={13} radius={6} />
-              <SkeletonBox progress={progress} width="84%" height={13} radius={6} />
-            </View>
-          </View>
-          <View style={[styles.rowGap10, { marginTop: 4 }]}>
-            <SkeletonBox progress={progress} width={138} height={42} radius={24} />
-            <SkeletonBox progress={progress} width={42} height={42} radius={21} />
-            <SkeletonBox progress={progress} width={42} height={42} radius={21} />
-          </View>
-          <View style={styles.skHeroNavRow}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-              <SkeletonBox progress={progress} width={22} height={7} radius={4} />
-              <SkeletonBox progress={progress} width={7} height={7} radius={4} />
-              <SkeletonBox progress={progress} width={7} height={7} radius={4} />
-              <SkeletonBox progress={progress} width={7} height={7} radius={4} />
-              <SkeletonBox progress={progress} width={7} height={7} radius={4} />
-              <SkeletonBox progress={progress} width={7} height={7} radius={4} />
-              <SkeletonBox progress={progress} width={7} height={7} radius={4} />
-              <SkeletonBox progress={progress} width={7} height={7} radius={4} />
-              <SkeletonBox progress={progress} width={7} height={7} radius={4} />
-            </View>
-            <View style={styles.rowGap8}>
-              <SkeletonBox progress={progress} width={32} height={32} radius={16} />
-              <SkeletonBox progress={progress} width={32} height={32} radius={16} />
-            </View>
-          </View>
-        </View>
-      </View>
-
-      <View style={styles.skSection}>
-        <SkeletonBox progress={progress} width={108} height={22} radius={8} />
-        <View style={styles.skCardRow}>
-          {[0, 1].map((idx) => (
-            <View key={`watched-${idx}`} style={{ width: 268 }}>
-              <SkeletonBox
-                progress={progress}
-                width={268}
-                height={151}
-                radius={40}
-                style={{ marginBottom: 9 }}
-              />
-              <View style={styles.skWatchedFooter}>
-                <SkeletonBox progress={progress} width={38} height={38} radius={19} />
-                <View style={{ flex: 1, gap: 5 }}>
-                  <SkeletonBox progress={progress} width="76%" height={13} radius={6} />
-                  <SkeletonBox progress={progress} width="54%" height={11} radius={5} />
-                </View>
-              </View>
-            </View>
-          ))}
-        </View>
-      </View>
-    </View>
+    <SkeletonShimmerContainer active={active} style={styles.hubContainer}>
+      <HomeHubSkeletonContent topInset={topInset} />
+    </SkeletonShimmerContainer>
   );
 }
 
@@ -324,21 +395,27 @@ export function ExploreGridSkeleton({
   cardWidth: number;
   active?: boolean;
 }) {
-  const progress = useShimmerProgress(active);
   const { width: winWidth, height: winHeight } = useWindowDimensions();
   const portraitWidth = Math.min(winWidth, winHeight);
   const safeCardW = Math.min(cardWidth, Math.floor((portraitWidth - 32 - 20) / 3));
   const cardH = Math.round(safeCardW * 1.48);
 
   return (
-    <View style={[styles.gridWrap, { width: portraitWidth }]}>
-      {[0, 1, 2, 3, 4, 5, 6, 7, 8].map((idx) => (
-        <View key={idx} style={{ width: safeCardW, gap: 6, marginBottom: 14 }}>
-          <SkeletonBox progress={progress} width={safeCardW} height={cardH} radius={16} />
-          <SkeletonBox progress={progress} width="82%" height={12} radius={6} />
-        </View>
-      ))}
-    </View>
+    <SkeletonShimmerContainer
+      active={active}
+      initialWidth={portraitWidth}
+      initialHeight={Math.max(360, (cardH + 38) * 3)}
+      style={{ width: portraitWidth }}
+    >
+      <View style={[styles.gridWrap, { width: portraitWidth }]}>
+        {[0, 1, 2, 3, 4, 5, 6, 7, 8].map((idx) => (
+          <View key={idx} style={{ width: safeCardW, gap: 6, marginBottom: 14 }}>
+            <SkeletonBox width={safeCardW} height={cardH} radius={16} />
+            <SkeletonBox width="82%" height={12} radius={6} />
+          </View>
+        ))}
+      </View>
+    </SkeletonShimmerContainer>
   );
 }
 
@@ -346,28 +423,148 @@ export function ExploreGridSkeleton({
  * Sheet skeleton matching PreviewSheetModal
  */
 export function PreviewSheetSkeleton({ active = true }: { active?: boolean }) {
-  const progress = useShimmerProgress(active);
   const { width: winWidth, height: winHeight } = useWindowDimensions();
   const portraitWidth = Math.min(winWidth, winHeight);
   const playW = Math.max(130, Math.round(portraitWidth * 0.38));
+
   return (
-    <View style={styles.previewWrap}>
-      <SkeletonBox progress={progress} width="64%" height={28} radius={10} />
-      <View style={styles.rowGap10}>
-        <SkeletonBox progress={progress} width={96} height={18} radius={9} />
-        <SkeletonBox progress={progress} width={44} height={18} radius={9} />
-        <SkeletonBox progress={progress} width={60} height={18} radius={9} />
+    <SkeletonShimmerContainer active={active} initialWidth={portraitWidth} initialHeight={220}>
+      <View style={styles.previewWrap}>
+        <SkeletonBox width="64%" height={28} radius={10} />
+        <View style={styles.rowGap10}>
+          <SkeletonBox width={96} height={18} radius={9} />
+          <SkeletonBox width={44} height={18} radius={9} />
+          <SkeletonBox width={60} height={18} radius={9} />
+        </View>
+        <View style={{ gap: 8, marginTop: 4 }}>
+          <SkeletonBox width="96%" height={13} radius={6} />
+          <SkeletonBox width="90%" height={13} radius={6} />
+          <SkeletonBox width="68%" height={13} radius={6} />
+        </View>
+        <View style={[styles.rowGap10, { marginTop: 10 }]}>
+          <SkeletonBox width={playW} height={46} radius={18} style={{ flex: 1 }} />
+          <SkeletonBox width={46} height={46} radius={18} />
+          <SkeletonBox width={92} height={46} radius={18} />
+        </View>
       </View>
-      <View style={{ gap: 8, marginTop: 4 }}>
-        <SkeletonBox progress={progress} width="96%" height={13} radius={6} />
-        <SkeletonBox progress={progress} width="90%" height={13} radius={6} />
-        <SkeletonBox progress={progress} width="68%" height={13} radius={6} />
+    </SkeletonShimmerContainer>
+  );
+}
+
+function MovieDetailSkeletonContent({ topInset }: { topInset: number }) {
+  const isMask = useSkeletonMaskPass();
+
+  return (
+    <View style={styles.detailWrap}>
+      {/* Hero Banner matching MovieDetailScreen styles.heroBox (height: 360) */}
+      <View style={styles.detailHeroBox}>
+        {isMask ? (
+          <LinearGradient
+            colors={[
+              'rgba(255,255,255,0.52)',
+              'rgba(255,255,255,0.72)',
+              'rgba(255,255,255,0.08)',
+              'rgba(255,255,255,0)',
+            ]}
+            locations={[0, 0.42, 0.86, 1]}
+            style={StyleSheet.absoluteFill}
+            pointerEvents="none"
+          />
+        ) : (
+          <>
+            <SkeletonBox
+              width="100%"
+              height={360}
+              radius={0}
+              style={StyleSheet.absoluteFill}
+            />
+            <LinearGradient
+              colors={['rgba(7,9,15,0.38)', 'rgba(7,9,15,0.14)', 'rgba(7,9,15,0.88)', COLORS.bg]}
+              locations={[0, 0.42, 0.86, 1]}
+              style={StyleSheet.absoluteFill}
+              pointerEvents="none"
+            />
+          </>
+        )}
+        <View style={styles.detailPosterSummary}>
+          <View style={[styles.detailMiniPosterShell, isMask && styles.skMaskTransparentShell]}>
+            <SkeletonBox style={StyleSheet.absoluteFill} radius={18} />
+          </View>
+          <View style={{ flex: 1 }}>
+            <View style={{ gap: 5, marginBottom: 8 }}>
+              <SkeletonBox width="94%" height={21} radius={7} />
+              <SkeletonBox width="72%" height={21} radius={7} />
+            </View>
+            <View style={styles.detailBadgeRow}>
+              <SkeletonBox width={40} height={20} radius={8} />
+              <SkeletonBox width={36} height={16} radius={6} />
+              <SkeletonBox width={44} height={16} radius={6} />
+              <SkeletonBox width={48} height={19} radius={7} />
+              <SkeletonBox width={64} height={20} radius={999} />
+            </View>
+            <View style={{ gap: 4 }}>
+              <SkeletonBox width="92%" height={12} radius={5} />
+              <SkeletonBox width="44%" height={12} radius={5} />
+            </View>
+          </View>
+        </View>
       </View>
-      <View style={[styles.rowGap10, { marginTop: 10 }]}>
-        <SkeletonBox progress={progress} width={playW} height={46} radius={18} style={{ flex: 1 }} />
-        <SkeletonBox progress={progress} width={46} height={46} radius={18} />
-        <SkeletonBox progress={progress} width={92} height={46} radius={18} />
+
+      {/* Watch Progress matching styles.progressBox */}
+      <View style={styles.detailProgressBox}>
+        <View style={styles.detailProgressRow}>
+          <SkeletonBox width={108} height={13} radius={6} />
+          <SkeletonBox width={72} height={12} radius={6} />
+        </View>
+        <SkeletonBox width="100%" height={4} radius={2} />
       </View>
+
+      {/* Primary Actions matching styles.actionsSection */}
+      <View style={styles.detailActionsSection}>
+        <SkeletonBox width="100%" height={50} radius={RADII.md} />
+        <View style={[styles.detailQuickActionRow, isMask && styles.skMaskTransparentShell]}>
+          {[0, 1, 2].map((q) => (
+            <View key={q} style={styles.detailQuickBtn}>
+              <SkeletonBox width={22} height={22} radius={11} />
+              <SkeletonBox width={52} height={11} radius={5} />
+            </View>
+          ))}
+        </View>
+      </View>
+
+      {/* Detail Tabs matching styles.tabsRow */}
+      <View style={styles.detailTabsRow}>
+        <SkeletonBox width={154} height={34} radius={999} />
+        <SkeletonBox width={88} height={34} radius={999} />
+        <SkeletonBox width={92} height={34} radius={999} />
+      </View>
+
+      {/* Tab Body matching styles.tabBody */}
+      <View style={styles.detailTabBody}>
+        <View style={{ gap: 8, marginBottom: 18 }}>
+          <SkeletonBox width="98%" height={13} radius={6} />
+          <SkeletonBox width="94%" height={13} radius={6} />
+          <SkeletonBox width="96%" height={13} radius={6} />
+          <SkeletonBox width="91%" height={13} radius={6} />
+          <SkeletonBox width="95%" height={13} radius={6} />
+          <SkeletonBox width="62%" height={13} radius={6} />
+        </View>
+        <View style={styles.detailEpHeadingRow}>
+          <SkeletonBox width={148} height={19} radius={7} />
+          <SkeletonBox width={68} height={21} radius={999} />
+        </View>
+        <View style={styles.detailEpGrid}>
+          {[0, 1, 2, 3, 4, 5, 6, 7].map((i) => (
+            <SkeletonBox
+              key={i}
+              height={40}
+              radius={12}
+              style={styles.detailEpCell}
+            />
+          ))}
+        </View>
+      </View>
+      <View style={{ height: topInset }} />
     </View>
   );
 }
@@ -382,104 +579,98 @@ export function MovieDetailSkeleton({
   topInset: number;
   active?: boolean;
 }) {
-  const progress = useShimmerProgress(active);
   return (
-    <View style={styles.detailWrap}>
-      {/* Hero Banner matching MovieDetailScreen styles.heroBox (height: 360) */}
-      <View style={styles.detailHeroBox}>
-        <SkeletonBox
-          progress={progress}
-          width="100%"
-          height={360}
-          radius={0}
-          style={StyleSheet.absoluteFill}
-        />
-        <LinearGradient
-          colors={['rgba(7,9,15,0.38)', 'rgba(7,9,15,0.14)', 'rgba(7,9,15,0.88)', COLORS.bg]}
-          locations={[0, 0.42, 0.86, 1]}
-          style={StyleSheet.absoluteFill}
-          pointerEvents="none"
-        />
-        <View style={styles.detailPosterSummary}>
-          <View style={styles.detailMiniPosterShell}>
-            <SkeletonBox progress={progress} style={StyleSheet.absoluteFill} radius={18} />
+    <SkeletonShimmerContainer active={active} style={styles.detailWrap}>
+      <MovieDetailSkeletonContent topInset={topInset} />
+    </SkeletonShimmerContainer>
+  );
+}
+
+function PlayerLandscapeSkeletonContent({
+  leftInset,
+  rightInset,
+  onBack,
+}: {
+  leftInset: number;
+  rightInset: number;
+  onBack?: () => void;
+}) {
+  const isMask = useSkeletonMaskPass();
+  const effectiveLeft = Math.max(18, leftInset);
+  const effectiveRight = Math.max(18, rightInset);
+
+  return (
+    <View
+      style={[
+        styles.playerWrap,
+        StyleSheet.absoluteFill,
+        {
+          paddingLeft: effectiveLeft,
+          paddingRight: effectiveRight,
+          paddingTop: 12,
+          paddingBottom: 14,
+        },
+      ]}
+    >
+      {/* Top Bar Skeleton */}
+      <View style={styles.playerTop}>
+        <View style={styles.rowGap12}>
+          {onBack ? (
+            isMask ? (
+              <View style={styles.playerBackMaskSpacer} />
+            ) : (
+              <TouchableOpacity onPress={onBack} style={styles.playerBackBtn}>
+                <Ionicons name="chevron-back" size={23} color="#FFF" />
+              </TouchableOpacity>
+            )
+          ) : (
+            <SkeletonBox width={44} height={44} radius={22} />
+          )}
+          <View style={{ gap: 6 }}>
+            <SkeletonBox width={220} height={18} radius={8} />
+            <SkeletonBox width={116} height={12} radius={6} />
           </View>
-          <View style={{ flex: 1 }}>
-            <View style={{ gap: 5, marginBottom: 8 }}>
-              <SkeletonBox progress={progress} width="94%" height={21} radius={7} />
-              <SkeletonBox progress={progress} width="72%" height={21} radius={7} />
-            </View>
-            <View style={styles.detailBadgeRow}>
-              <SkeletonBox progress={progress} width={40} height={20} radius={8} />
-              <SkeletonBox progress={progress} width={36} height={16} radius={6} />
-              <SkeletonBox progress={progress} width={44} height={16} radius={6} />
-              <SkeletonBox progress={progress} width={48} height={19} radius={7} />
-              <SkeletonBox progress={progress} width={64} height={20} radius={999} />
-            </View>
-            <View style={{ gap: 4 }}>
-              <SkeletonBox progress={progress} width="92%" height={12} radius={5} />
-              <SkeletonBox progress={progress} width="44%" height={12} radius={5} />
-            </View>
+        </View>
+        {/* 3 separate rounded Liquid Glass top-right capsules */}
+        <View style={styles.rowGap8}>
+          <SkeletonBox width={148} height={50} radius={25} />
+          <SkeletonBox width={102} height={50} radius={25} />
+          <SkeletonBox width={50} height={50} radius={25} />
+        </View>
+      </View>
+
+      {/* Right Vertical Capsule Skeleton */}
+      <View style={[styles.playerSide, { right: 14 }]}>
+        <SkeletonBox width={48} height={138} radius={24} />
+      </View>
+
+      {/* True Vertical & Horizontal Center Controls Skeleton */}
+      <View pointerEvents="none" style={styles.playerCenterWrap}>
+        <View style={styles.playerCenterRow}>
+          <SkeletonBox width={56} height={56} radius={28} />
+          <SkeletonBox width={78} height={78} radius={26} />
+          <SkeletonBox width={56} height={56} radius={28} />
+        </View>
+      </View>
+
+      {/* Bottom Scrubber & Icon Pills Skeleton */}
+      <View style={styles.playerBottom}>
+        <SkeletonBox width={92} height={14} radius={7} />
+        <SkeletonBox width="100%" height={6} radius={3} />
+        <View style={styles.playerActionsRow}>
+          <View style={styles.rowGap8}>
+            <SkeletonBox width={68} height={42} radius={21} />
+            <SkeletonBox width={42} height={42} radius={21} />
+            <SkeletonBox width={42} height={42} radius={21} />
+            <SkeletonBox width={42} height={42} radius={21} />
+            <SkeletonBox width={42} height={42} radius={21} />
+          </View>
+          <View style={styles.rowGap8}>
+            <SkeletonBox width={72} height={42} radius={21} />
+            <SkeletonBox width={126} height={42} radius={21} />
           </View>
         </View>
       </View>
-
-      {/* Watch Progress matching styles.progressBox */}
-      <View style={styles.detailProgressBox}>
-        <View style={styles.detailProgressRow}>
-          <SkeletonBox progress={progress} width={108} height={13} radius={6} />
-          <SkeletonBox progress={progress} width={72} height={12} radius={6} />
-        </View>
-        <SkeletonBox progress={progress} width="100%" height={4} radius={2} />
-      </View>
-
-      {/* Primary Actions matching styles.actionsSection */}
-      <View style={styles.detailActionsSection}>
-        <SkeletonBox progress={progress} width="100%" height={50} radius={RADII.md} />
-        <View style={styles.detailQuickActionRow}>
-          {[0, 1, 2].map((q) => (
-            <View key={q} style={styles.detailQuickBtn}>
-              <SkeletonBox progress={progress} width={22} height={22} radius={11} />
-              <SkeletonBox progress={progress} width={52} height={11} radius={5} />
-            </View>
-          ))}
-        </View>
-      </View>
-
-      {/* Detail Tabs matching styles.tabsRow */}
-      <View style={styles.detailTabsRow}>
-        <SkeletonBox progress={progress} width={154} height={34} radius={999} />
-        <SkeletonBox progress={progress} width={88} height={34} radius={999} />
-        <SkeletonBox progress={progress} width={92} height={34} radius={999} />
-      </View>
-
-      {/* Tab Body matching styles.tabBody */}
-      <View style={styles.detailTabBody}>
-        <View style={{ gap: 8, marginBottom: 18 }}>
-          <SkeletonBox progress={progress} width="98%" height={13} radius={6} />
-          <SkeletonBox progress={progress} width="94%" height={13} radius={6} />
-          <SkeletonBox progress={progress} width="96%" height={13} radius={6} />
-          <SkeletonBox progress={progress} width="91%" height={13} radius={6} />
-          <SkeletonBox progress={progress} width="95%" height={13} radius={6} />
-          <SkeletonBox progress={progress} width="62%" height={13} radius={6} />
-        </View>
-        <View style={styles.detailEpHeadingRow}>
-          <SkeletonBox progress={progress} width={148} height={19} radius={7} />
-          <SkeletonBox progress={progress} width={68} height={21} radius={999} />
-        </View>
-        <View style={styles.detailEpGrid}>
-          {[0, 1, 2, 3, 4, 5, 6, 7].map((i) => (
-            <SkeletonBox
-              key={i}
-              progress={progress}
-              height={40}
-              radius={12}
-              style={styles.detailEpCell}
-            />
-          ))}
-        </View>
-      </View>
-      <View style={{ height: topInset }} />
     </View>
   );
 }
@@ -498,89 +689,60 @@ export function PlayerLandscapeSkeleton({
   active?: boolean;
   onBack?: () => void;
 }) {
-  const progress = useShimmerProgress(active);
   const { width: winWidth, height: winHeight } = useWindowDimensions();
   const landscapeWidth = Math.max(winWidth, winHeight);
-  const sweepMax = Math.max(540, Math.round(landscapeWidth));
-  const effectiveLeft = Math.max(18, leftInset);
-  const effectiveRight = Math.max(18, rightInset);
+  const landscapeHeight = Math.min(winWidth, winHeight);
 
   return (
     <View style={styles.playerRoot}>
-      <View
-        style={[
-          styles.playerWrap,
-          StyleSheet.absoluteFill,
-          {
-            paddingLeft: effectiveLeft,
-            paddingRight: effectiveRight,
-            paddingTop: 12,
-            paddingBottom: 14,
-          },
-        ]}
+      <SkeletonShimmerContainer
+        active={active}
+        initialWidth={landscapeWidth}
+        initialHeight={landscapeHeight}
+        style={styles.hubContainer}
       >
-        {/* Top Bar Skeleton */}
-        <View style={styles.playerTop}>
-          <View style={styles.rowGap12}>
-            {onBack ? (
-              <TouchableOpacity onPress={onBack} style={styles.playerBackBtn}>
-                <Ionicons name="chevron-back" size={23} color="#FFF" />
-              </TouchableOpacity>
-            ) : (
-              <SkeletonBox progress={progress} width={44} height={44} radius={22} />
-            )}
-            <View style={{ gap: 6 }}>
-              <SkeletonBox progress={progress} width={220} height={18} radius={8} />
-              <SkeletonBox progress={progress} width={116} height={12} radius={6} />
-            </View>
-          </View>
-          {/* 3 separate rounded Liquid Glass top-right capsules */}
-          <View style={styles.rowGap8}>
-            <SkeletonBox progress={progress} width={148} height={50} radius={25} />
-            <SkeletonBox progress={progress} width={102} height={50} radius={25} />
-            <SkeletonBox progress={progress} width={50} height={50} radius={25} />
-          </View>
-        </View>
+        <PlayerLandscapeSkeletonContent
+          leftInset={leftInset}
+          rightInset={rightInset}
+          onBack={onBack}
+        />
+      </SkeletonShimmerContainer>
+    </View>
+  );
+}
 
-        {/* Right Vertical Capsule Skeleton */}
-        <View style={[styles.playerSide, { right: 14 }]}>
-          <SkeletonBox progress={progress} width={48} height={138} radius={24} />
-        </View>
+function EpisodeGridSkeletonContent({
+  cardWidth,
+  numCols,
+  rowCount = 2,
+}: {
+  cardWidth: number;
+  numCols: number;
+  rowCount?: number;
+}) {
+  const isMask = useSkeletonMaskPass();
+  const safeCardW = Math.max(88, cardWidth);
+  const thumbH = Math.max(50, Math.round((safeCardW * 9) / 16));
+  const totalCards = Math.max(2, numCols * rowCount);
 
-        {/* True Vertical & Horizontal Center Controls Skeleton */}
-        <View pointerEvents="none" style={styles.playerCenterWrap}>
-          <View style={styles.playerCenterRow}>
-            <SkeletonBox progress={progress} width={56} height={56} radius={28} />
-            <SkeletonBox progress={progress} width={78} height={78} radius={26} />
-            <SkeletonBox progress={progress} width={56} height={56} radius={28} />
+  return (
+    <View style={styles.epGridWrap}>
+      {Array.from({ length: totalCards }, (_, idx) => (
+        <View
+          key={idx}
+          style={[
+            styles.epSkCard,
+            { width: safeCardW },
+            isMask && styles.skMaskTransparentShell,
+          ]}
+        >
+          <SkeletonBox width={safeCardW} height={thumbH} radius={0} />
+          <View style={styles.epSkMeta}>
+            <SkeletonBox width="58%" height={13} radius={6} />
+            <SkeletonBox width="78%" height={10} radius={5} />
           </View>
         </View>
-
-        {/* Bottom Scrubber & Icon Pills Skeleton */}
-        <View style={styles.playerBottom}>
-          <SkeletonBox progress={progress} width={92} height={14} radius={7} />
-          <SkeletonBox
-            progress={progress}
-            width="100%"
-            height={6}
-            radius={3}
-            maxSweep={sweepMax}
-          />
-          <View style={styles.playerActionsRow}>
-            <View style={styles.rowGap8}>
-              <SkeletonBox progress={progress} width={68} height={42} radius={21} />
-              <SkeletonBox progress={progress} width={42} height={42} radius={21} />
-              <SkeletonBox progress={progress} width={42} height={42} radius={21} />
-              <SkeletonBox progress={progress} width={42} height={42} radius={21} />
-              <SkeletonBox progress={progress} width={42} height={42} radius={21} />
-            </View>
-            <View style={styles.rowGap8}>
-              <SkeletonBox progress={progress} width={72} height={42} radius={21} />
-              <SkeletonBox progress={progress} width={126} height={42} radius={21} />
-            </View>
-          </View>
-        </View>
-      </View>
+      ))}
     </View>
   );
 }
@@ -599,43 +761,52 @@ export function EpisodeGridSkeleton({
   rowCount?: number;
   active?: boolean;
 }) {
-  const progress = useShimmerProgress(active);
-  const safeCardW = Math.max(88, cardWidth);
-  const thumbH = Math.max(50, Math.round((safeCardW * 9) / 16));
-  const totalCards = Math.max(2, numCols * rowCount);
-  const sweepMax = safeCardW + 140;
-
   return (
-    <View style={styles.epGridWrap}>
-      {Array.from({ length: totalCards }, (_, idx) => (
-        <View key={idx} style={[styles.epSkCard, { width: safeCardW }]}>
-          <SkeletonBox
-            progress={progress}
-            width={safeCardW}
-            height={thumbH}
-            radius={0}
-            maxSweep={sweepMax}
-          />
-          <View style={styles.epSkMeta}>
-            <SkeletonBox progress={progress} width="58%" height={13} radius={6} maxSweep={sweepMax} />
-            <SkeletonBox progress={progress} width="78%" height={10} radius={5} maxSweep={sweepMax} />
-          </View>
-        </View>
-      ))}
-    </View>
+    <SkeletonShimmerContainer active={active} style={styles.hubContainer}>
+      <EpisodeGridSkeletonContent
+        cardWidth={cardWidth}
+        numCols={numCols}
+        rowCount={rowCount}
+      />
+    </SkeletonShimmerContainer>
   );
 }
 
 const styles = StyleSheet.create({
+  shimmerHost: {
+    position: 'relative',
+  },
+  maskPassRoot: {
+    flex: 1,
+    backgroundColor: 'transparent',
+  },
+  shimmerCanvas: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    overflow: 'hidden',
+    backgroundColor: 'transparent',
+  },
+  shimmerBeamWrap: {
+    position: 'absolute',
+    top: 0,
+  },
   skBase: {
     overflow: 'hidden',
     backgroundColor: 'rgba(255,255,255,0.065)',
   },
-  skSweep: {
-    position: 'absolute',
-    top: 0,
-    bottom: 0,
-    width: 200,
+  skMaskSolid: {
+    backgroundColor: '#FFFFFF',
+  },
+  skMaskTransparentShell: {
+    backgroundColor: 'transparent',
+    borderColor: 'transparent',
+  },
+  playerBackMaskSpacer: {
+    width: 44,
+    height: 44,
   },
   hubContainer: {
     flex: 1,

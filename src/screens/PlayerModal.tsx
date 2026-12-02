@@ -1213,6 +1213,7 @@ function PlayerModalSession({
       const dur = Math.floor(durationRef.current || 0);
       if (pos < 3) return;
 
+      const shouldSyncHomeResume = settingsRef.current.resumeOnHome;
       const jobs: Promise<unknown>[] = [];
 
       if (matchedOfflineItem?.id) {
@@ -1222,7 +1223,7 @@ function PlayerModalSession({
             flushDisk: forceFlush,
           })
             .then(() => {
-              if (forceFlush) {
+              if (forceFlush && shouldSyncHomeResume) {
                 return syncOfflineItemProgressToServer(offId);
               }
               return undefined;
@@ -1247,7 +1248,7 @@ function PlayerModalSession({
           params.seasonId,
           params.episodeId
         );
-        if (matchesResolvedMovie && codeBelongsToCurrentMovie) {
+        if (shouldSyncHomeResume && matchesResolvedMovie && codeBelongsToCurrentMovie) {
           jobs.push(
             saveWatchProgressApi({
               videos_id: params.videosId,
@@ -4400,7 +4401,9 @@ function PlayerModalSession({
           new Promise<void>((r) => setTimeout(r, 900)),
         ]);
       } catch {}
-      onWatchProgressSavedRef.current?.();
+      if (settingsRef.current.resumeOnHome) {
+        onWatchProgressSavedRef.current?.();
+      }
       onClose();
     })();
   }, [cancelEpisodeCrossfade, persistCurrentProgress, clearHudTimer, playerA, playerB, onClose]);

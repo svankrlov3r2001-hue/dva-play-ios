@@ -33,7 +33,12 @@ import {
   JwSubtitleIcon,
   WaterDropPopupView,
 } from '../components/GlassSurface';
-import { SkeletonBox, useShimmerProgress } from '../components/SkeletonLoaders';
+import {
+  SkeletonBox,
+  SkeletonShimmerContainer,
+  useShimmerProgress,
+  useSkeletonMaskPass,
+} from '../components/SkeletonLoaders';
 import { COLORS } from '../constants/config';
 import { useAuth } from '../context/AuthContext';
 import { toggleWishlistApi } from '../services/api';
@@ -206,44 +211,46 @@ function ShortsBufferingSkeletonButton() {
   );
 }
 
-/**
- * Full-screen shimmering Skeleton shown while the initial Shorts batch is loading.
- */
-function ShortsLoadingSkeleton({ onClose }: { onClose: () => void }) {
+function ShortsLoadingSkeletonContent({ onClose }: { onClose: () => void }) {
   const insets = useSafeAreaInsets();
-  const shimmer = useShimmerProgress(true);
+  const isMask = useSkeletonMaskPass();
 
   return (
-    <View style={styles.skeletonRoot}>
+    <View style={StyleSheet.absoluteFill}>
       {/* Top Bar */}
       <View style={[styles.topBar, { top: Math.max(insets.top + 8, 16) }]}>
-        <BouncyButton onPress={onClose} accessibilityLabel="Đóng Shorts" style={styles.topCircleBtnWrap}>
-          <ShortsGlass radius={40} style={styles.topCircleBtn} contentStyle={styles.centeredFill}>
-            <Ionicons name="close" size={22} color="#FFFFFF" />
-          </ShortsGlass>
-        </BouncyButton>
+        {isMask ? (
+          <View style={styles.topCircleBtnWrap} />
+        ) : (
+          <BouncyButton onPress={onClose} accessibilityLabel="Đóng Shorts" style={styles.topCircleBtnWrap}>
+            <ShortsGlass radius={40} style={styles.topCircleBtn} contentStyle={styles.centeredFill}>
+              <Ionicons name="close" size={22} color="#FFFFFF" />
+            </ShortsGlass>
+          </BouncyButton>
+        )}
 
-        <SkeletonBox progress={shimmer} width={96} height={34} radius={40} />
-        <SkeletonBox progress={shimmer} width={92} height={34} radius={40} />
+        <SkeletonBox width={96} height={34} radius={40} />
+        <SkeletonBox width={92} height={34} radius={40} />
       </View>
 
       {/* Center Buffering Play Skeleton */}
-      <View pointerEvents="none" style={styles.centerOverlay}>
-        <ShortsBufferingSkeletonButton />
-      </View>
+      {!isMask ? (
+        <View pointerEvents="none" style={styles.centerOverlay}>
+          <ShortsBufferingSkeletonButton />
+        </View>
+      ) : null}
 
       {/* Right Action Column Skeleton */}
       <View style={[styles.rightActionColumn, { bottom: Math.max(insets.bottom + 42, 48) }]}>
         {[0, 1, 2, 3, 4, 5].map((idx) => (
           <View key={idx} style={styles.actionBtnItem}>
             <SkeletonBox
-              progress={shimmer}
               width={idx === 0 ? 46 : 36}
               height={idx === 0 ? 46 : 36}
               radius={idx === 0 ? 23 : 12}
               style={{ marginBottom: 6 }}
             />
-            <SkeletonBox progress={shimmer} width={42} height={10} radius={5} />
+            <SkeletonBox width={42} height={10} radius={5} />
           </View>
         ))}
       </View>
@@ -251,18 +258,31 @@ function ShortsLoadingSkeleton({ onClose }: { onClose: () => void }) {
       {/* Bottom-Left Info Skeleton */}
       <View style={[styles.bottomLeftInfo, { bottom: Math.max(insets.bottom + 44, 50) }]}>
         <View style={styles.metaPillsRow}>
-          <SkeletonBox progress={shimmer} width={64} height={24} radius={40} />
-          <SkeletonBox progress={shimmer} width={132} height={24} radius={40} />
+          <SkeletonBox width={64} height={24} radius={40} />
+          <SkeletonBox width={132} height={24} radius={40} />
         </View>
-        <SkeletonBox progress={shimmer} width="82%" height={22} radius={10} style={{ marginBottom: 8 }} />
-        <SkeletonBox progress={shimmer} width="64%" height={14} radius={7} style={{ marginBottom: 6 }} />
-        <SkeletonBox progress={shimmer} width="48%" height={14} radius={7} />
+        <SkeletonBox width="82%" height={22} radius={10} style={{ marginBottom: 8 }} />
+        <SkeletonBox width="64%" height={14} radius={7} style={{ marginBottom: 6 }} />
+        <SkeletonBox width="48%" height={14} radius={7} />
       </View>
 
       {/* Bottom Seek Bar Skeleton */}
       <View style={[styles.portraitSeekWrap, { bottom: Math.max(insets.bottom + 8, 10) }]}>
-        <SkeletonBox progress={shimmer} width="100%" height={7} radius={40} />
+        <SkeletonBox width="100%" height={7} radius={40} />
       </View>
+    </View>
+  );
+}
+
+/**
+ * Full-screen shimmering Skeleton shown while the initial Shorts batch is loading.
+ */
+function ShortsLoadingSkeleton({ onClose }: { onClose: () => void }) {
+  return (
+    <View style={styles.skeletonRoot}>
+      <SkeletonShimmerContainer active style={StyleSheet.absoluteFill}>
+        <ShortsLoadingSkeletonContent onClose={onClose} />
+      </SkeletonShimmerContainer>
     </View>
   );
 }

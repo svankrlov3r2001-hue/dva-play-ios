@@ -473,6 +473,7 @@ export interface AppSettings {
   audioProfiles: Record<AudioPresetId, AudioProfile>;
   resumeOnHome: boolean;
   seekWarningEnabled: boolean;
+  playerDefaultsV2Migrated?: boolean;
   holdSeekSpeed: HoldSeekSpeedOption;
   nextEpisodeDelaySec: number;
   seamlessPreloadEnabled: boolean;

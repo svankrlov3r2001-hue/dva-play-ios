@@ -92,8 +92,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   audioAiEnabled: true,
   audioAiStrength: 'medium',
   audioProfiles: cloneDefaultAudioProfiles(),
-  resumeOnHome: false,
-  seekWarningEnabled: false,
+  resumeOnHome: true,
+  seekWarningEnabled: true,
+  playerDefaultsV2Migrated: true,
   holdSeekSpeed: 2,
   nextEpisodeDelaySec: 0,
   seamlessPreloadEnabled: true,
@@ -190,6 +191,13 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
               } else {
                 normalizedParsed.autoDownloadNextCustomized = true;
               }
+              const needsPlayerDefaultsV2 = parsed.playerDefaultsV2Migrated !== true;
+              if (needsPlayerDefaultsV2) {
+                normalizedParsed.seekWarningEnabled = true;
+                normalizedParsed.resumeOnHome = true;
+                normalizedParsed.autoOptimalServer = true;
+                normalizedParsed.playerDefaultsV2Migrated = true;
+              }
               const merged = syncDerivedContrastFields(DEFAULT_SETTINGS, normalizedParsed);
               const rawColorMap =
                 parsed.videoColorProfiles && typeof parsed.videoColorProfiles === 'object'
@@ -243,6 +251,9 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
               );
               settingsRef.current = merged;
               setSettings(merged);
+              if (needsPlayerDefaultsV2 && FileSystem.documentDirectory) {
+                FileSystem.writeAsStringAsync(SETTINGS_FILE, JSON.stringify(merged)).catch(() => {});
+              }
             }
           }
         }
