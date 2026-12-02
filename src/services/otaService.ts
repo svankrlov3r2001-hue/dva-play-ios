@@ -13,13 +13,20 @@ import {
   fetchDirectInstallStatusApi,
   fetchDirectInstallUrlApi,
 } from './api';
-import { AppSigningInfo, getAppSigningInfo } from './localMediaServer';
+import {
+  AppSigningInfo,
+  getAppSigningInfo,
+  scheduleNativeUpdateReminder,
+} from './localMediaServer';
 import { VersionManifest } from '../types/models';
 
 type DirectInstallStatusPayload = {
   success?: boolean;
   signed_ipa_ready?: boolean;
   user_signed_ready?: boolean;
+  custom_ipa_exists?: boolean;
+  cert_enabled?: boolean;
+  is_custom_ipa?: boolean;
   user_id?: number;
   direct_page_url?: string;
   versionName?: string;
@@ -174,18 +181,36 @@ export async function checkAndFetchOtaCombinedAsync(): Promise<CombinedUpdateChe
         directPageUrl = status.direct_page_url;
       }
       const userSignedReady = Boolean(status?.user_signed_ready);
-      const serverIpaReady = Boolean(status?.signed_ipa_ready || userSignedReady);
-      const deviceCertEligible =
-        Boolean(signingInfo.canDirectInstall || signingInfo.isP12Signed) ||
-        (userSignedReady && signingInfo.ttlDays > 30);
+      const customIpaExists = Boolean(status?.custom_ipa_exists);
+      const serverIpaReady = Boolean(
+        status?.signed_ipa_ready || userSignedReady || customIpaExists
+      );
+      const installedBundle = (signingInfo.bundleId || '').trim().toLowerCase();
+      const expectedSignedBundle = (status?.signed_bundle_id || '').trim().toLowerCase();
+      const bundleMatchesUserIpa = Boolean(
+        installedBundle &&
+          expectedSignedBundle &&
+          installedBundle === expectedSignedBundle
+      );
+      const isStandaloneSignedApp =
+        !state.isExpoGo &&
+        (Boolean(
+          signingInfo.canDirectInstall ||
+            signingInfo.isP12Signed ||
+            signingInfo.hasEmbeddedProfile
+        ) ||
+          bundleMatchesUserIpa ||
+          ((userSignedReady || customIpaExists) && signingInfo.ttlDays > 7));
 
-      if (deviceCertEligible && serverIpaReady) {
+      if (isStandaloneSignedApp && serverIpaReady) {
         canDirectInstall = true;
         directInstallReady = true;
       }
     } catch {
       directInstallReady = false;
     }
+  } else if (manifest) {
+    scheduleNativeUpdateReminder(false);
   }
 
   return {

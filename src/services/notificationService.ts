@@ -11,12 +11,13 @@ import {
   openNativeAppNotificationSettings,
   postNativeLocalNotification,
   requestNativeNotificationPermission,
+  scheduleNativeUpdateReminder,
 } from './localMediaServer';
 
 export const NOTIFICATIONS_API_URL = `${API_BASE_URL}/notifications.php`;
 
 export interface NotificationTapPayload {
-  kind: 'download' | 'movie' | 'test' | 'info';
+  kind: 'download' | 'movie' | 'test' | 'update' | 'info';
   videosId: number;
   title: string;
   url: string;
@@ -224,7 +225,10 @@ export function consumePendingNotificationTap(): NotificationTapPayload | null {
   try {
     const parsed = JSON.parse(raw);
     const kind =
-      parsed?.kind === 'download' || parsed?.kind === 'movie' || parsed?.kind === 'test'
+      parsed?.kind === 'download' ||
+      parsed?.kind === 'movie' ||
+      parsed?.kind === 'test' ||
+      parsed?.kind === 'update'
         ? parsed.kind
         : 'info';
     return {
@@ -236,4 +240,18 @@ export function consumePendingNotificationTap(): NotificationTapPayload | null {
   } catch {
     return null;
   }
+}
+
+export function syncDeferredUpdateNotificationReminder(opts: {
+  enabled: boolean;
+  versionName?: string;
+  changelog?: string;
+  url?: string;
+}): void {
+  scheduleNativeUpdateReminder(
+    Boolean(opts.enabled),
+    opts.versionName || '',
+    opts.changelog || '',
+    opts.url || ''
+  );
 }

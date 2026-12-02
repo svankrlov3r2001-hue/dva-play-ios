@@ -41,7 +41,6 @@ interface ResetOptionMeta {
   subtitle: string;
   confirmWarning: string;
   confirmActionLabel: string;
-  icon: keyof typeof Ionicons.glyphMap;
   accentColor: string;
   gradient: [string, string];
 }
@@ -49,40 +48,34 @@ interface ResetOptionMeta {
 const RESET_OPTIONS: ResetOptionMeta[] = [
   {
     mode: 'full_reset',
-    badgeText: 'Lựa chọn 1 • Toàn diện',
-    title: 'Đặt lại toàn bộ ứng dụng',
-    subtitle:
-      'Xoá toàn bộ bộ nhớ đệm, dữ liệu tạm, kho phim ngoại tuyến và đưa mọi tuỳ chỉnh về trạng thái mới cài đặt.',
+    badgeText: 'Lựa chọn 1',
+    title: 'Đặt lại toàn bộ',
+    subtitle: 'Xoá sạch bộ nhớ đệm, phim ngoại tuyến và đưa cài đặt về mặc định.',
     confirmWarning:
-      'Toàn bộ bộ nhớ đệm, thiết lập cá nhân và các tập phim đã lưu ngoại tuyến trong máy sẽ bị xoá vĩnh viễn. Tài khoản đăng nhập của bạn vẫn được giữ nguyên.',
-    confirmActionLabel: 'Xác nhận đặt lại toàn bộ',
-    icon: 'TrashIconPlaceholder' as any,
+      'Bộ nhớ đệm, tuỳ chỉnh cá nhân và toàn bộ phim ngoại tuyến sẽ bị xoá vĩnh viễn. Tài khoản đăng nhập vẫn được giữ nguyên.',
+    confirmActionLabel: 'Đặt lại toàn bộ',
     accentColor: '#FF453A',
     gradient: ['#FF5E57', '#D92638'],
   },
   {
     mode: 'keep_offline',
-    badgeText: 'Lựa chọn 2 • Khuyên dùng',
+    badgeText: 'Lựa chọn 2 · Khuyên dùng',
     title: 'Đặt lại & Giữ phim ngoại tuyến',
-    subtitle:
-      'Làm sạch bộ nhớ đệm và khôi phục cài đặt mặc định nhưng giữ nguyên phim đã tải; tự động xoá phụ đề cũ và cập nhật bản mới nhất.',
+    subtitle: 'Dọn bộ nhớ đệm, khôi phục cài đặt; giữ phim đã tải và cập nhật lại phụ đề mới.',
     confirmWarning:
-      'Bộ nhớ đệm hệ thống và tuỳ chỉnh cài đặt sẽ trở về mặc định. Các tập phim ngoại tuyến được giữ nguyên và tự động tải lại phụ đề mới nhất.',
-    confirmActionLabel: 'Đặt lại & Làm mới phụ đề',
-    icon: 'refresh-circle',
+      'Bộ nhớ đệm và tuỳ chỉnh sẽ về mặc định. Phim ngoại tuyến được giữ nguyên và tự động tải lại phụ đề mới nhất.',
+    confirmActionLabel: 'Đặt lại ngay',
     accentColor: '#0A84FF',
     gradient: ['#38BDF8', '#0A84FF'],
   },
   {
     mode: 'subtitles_only',
-    badgeText: 'Lựa chọn 3 • Chuyên biệt',
-    title: 'Làm mới bộ nhớ đệm phụ đề ngoại tuyến',
-    subtitle:
-      'Giữ nguyên phim đã lưu và mọi cài đặt cá nhân; xoá triệt để dữ liệu đệm phụ đề cũ rồi tự động đồng bộ lại phụ đề mới nhất.',
+    badgeText: 'Lựa chọn 3',
+    title: 'Làm mới phụ đề ngoại tuyến',
+    subtitle: 'Giữ nguyên phim và cài đặt; xoá đệm phụ đề cũ rồi đồng bộ lại bản mới nhất.',
     confirmWarning:
-      'Toàn bộ tệp phụ đề và âm thanh thuyết minh tạm thời sẽ được dọn sạch, sau đó ứng dụng tự động tải lại phụ đề mới nhất cho từng tập phim ngoại tuyến.',
-    confirmActionLabel: 'Bắt đầu làm mới phụ đề',
-    icon: 'captions-placeholder' as any,
+      'Toàn bộ đệm phụ đề và thuyết minh cũ sẽ được xoá sạch, sau đó tự động cập nhật phụ đề mới cho từng tập phim.',
+    confirmActionLabel: 'Làm mới ngay',
     accentColor: '#30D158',
     gradient: ['#34D399', '#16A34A'],
   },
@@ -104,26 +97,26 @@ function getToneVisual(tone: AppResetLogEntry['tone']): {
       return {
         icon: 'sparkles',
         color: '#38BDF8',
-        bg: 'rgba(56, 189, 248, 0.16)',
+        bg: 'rgba(56, 189, 248, 0.18)',
       };
     case 'updated':
       return {
         icon: 'cloud-done',
         color: '#30D158',
-        bg: 'rgba(48, 209, 88, 0.16)',
+        bg: 'rgba(48, 209, 88, 0.18)',
       };
     case 'restored':
       return {
         icon: 'options',
         color: '#BF5AF2',
-        bg: 'rgba(191, 90, 242, 0.16)',
+        bg: 'rgba(191, 90, 242, 0.18)',
       };
     case 'preserved':
     default:
       return {
         icon: 'shield-checkmark',
         color: '#FBBF24',
-        bg: 'rgba(251, 191, 36, 0.16)',
+        bg: 'rgba(251, 191, 36, 0.18)',
       };
   }
 }
@@ -235,7 +228,7 @@ export function AppResetModal({
     setFinalResult(null);
     progressAnim.setValue(0);
     setDisplayPercent(0);
-    setStageLabel('Đang khởi tạo tiến trình làm sạch ứng dụng...');
+    setStageLabel('Đang khởi tạo...');
 
     try {
       const res = await runAppResetFlow({
@@ -304,24 +297,24 @@ export function AppResetModal({
         />
 
         <WaterDropPopupView visible={visible} style={{ width: cardWidth }}>
-          <GlassSurface variant="liquid" radius={34} intensity={46} style={styles.cardShell}>
+          <GlassSurface variant="liquid" radius={36} intensity={46} style={styles.cardShell}>
             {/* Header */}
             <View style={styles.headerRow}>
               <View style={[styles.headerBadge, { backgroundColor: activeMeta.accentColor }]}>
                 <Ionicons
                   name={step === 'done' ? 'checkmark-done' : 'sparkles'}
-                  size={18}
+                  size={17}
                   color="#FFFFFF"
                 />
               </View>
               <View style={{ flex: 1 }}>
-                <Text style={styles.headerTitle}>Đặt lại ứng dụng Đặng Việt Anh</Text>
+                <Text style={styles.headerTitle}>Đặt lại ứng dụng</Text>
                 <Text style={styles.headerSub}>
                   {step === 'running'
-                    ? 'Đang tối ưu & dọn sạch dữ liệu tạm...'
+                    ? 'Đang làm sạch dữ liệu tạm...'
                     : step === 'done'
-                      ? 'Ứng dụng đã sẵn sàng hoạt động mượt mà'
-                      : 'Làm sạch bộ nhớ đệm chuyên sâu • Giữ nguyên đăng nhập'}
+                      ? 'Hoàn tất tối ưu'
+                      : 'Dọn bộ nhớ đệm • Giữ nguyên đăng nhập'}
                 </Text>
               </View>
               {canDismissBackdrop ? (
@@ -332,30 +325,23 @@ export function AppResetModal({
                     onClose();
                   }}
                 >
-                  <Ionicons name="close" size={18} color="rgba(255,255,255,0.75)" />
+                  <Ionicons name="close" size={18} color="rgba(255,255,255,0.78)" />
                 </BouncyButton>
               ) : null}
             </View>
 
             <ScrollView
-              style={{ maxHeight: maxBodyHeight }}
+              style={[styles.bodyScroll, { maxHeight: maxBodyHeight }]}
               contentContainerStyle={styles.bodyScrollContent}
               showsVerticalScrollIndicator={false}
             >
-              {/* Account Preservation Guarantee Pill */}
+              {/* Compact Account Preservation Pill */}
               {step === 'select' || step === 'confirm' ? (
                 <View style={styles.safeAccountBanner}>
-                  <View style={styles.safeAccountIconWrap}>
-                    <Ionicons name="shield-checkmark" size={16} color="#30D158" />
-                  </View>
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.safeAccountTitle}>
-                      Bảo toàn phiên đăng nhập{accountName ? ` (${accountName})` : ''}
-                    </Text>
-                    <Text style={styles.safeAccountDesc}>
-                      Tài khoản và quyền truy cập của bạn được giữ nguyên tuyệt đối, không cần đăng nhập lại.
-                    </Text>
-                  </View>
+                  <Ionicons name="shield-checkmark" size={15} color="#30D158" />
+                  <Text style={styles.safeAccountText} numberOfLines={1}>
+                    Giữ nguyên tài khoản{accountName ? ` (${accountName})` : ''} • Không cần đăng nhập lại
+                  </Text>
                 </View>
               ) : null}
 
@@ -370,13 +356,20 @@ export function AppResetModal({
                         <BouncyButton
                           key={opt.mode}
                           bounciness="gentle"
-                          activeOpacity={0.86}
+                          pressScale={0.96}
+                          activeOpacity={0.92}
                           style={[
                             styles.optionCard,
-                            active && {
-                              borderColor: opt.accentColor,
-                              backgroundColor: 'rgba(255, 255, 255, 0.09)',
-                            },
+                            active
+                              ? {
+                                  backgroundColor: 'rgba(255, 255, 255, 0.13)',
+                                  shadowColor: opt.accentColor,
+                                  shadowOffset: { width: 0, height: 8 },
+                                  shadowOpacity: 0.34,
+                                  shadowRadius: 16,
+                                  elevation: 10,
+                                }
+                              : null,
                           ]}
                           onPress={() => {
                             Haptics.selectionAsync();
@@ -413,17 +406,16 @@ export function AppResetModal({
                             </View>
                             <View
                               style={[
-                                styles.radioOuter,
-                                active && { borderColor: opt.accentColor },
+                                styles.radioDotWrap,
+                                {
+                                  backgroundColor: active
+                                    ? opt.accentColor
+                                    : 'rgba(255, 255, 255, 0.12)',
+                                },
                               ]}
                             >
                               {active ? (
-                                <View
-                                  style={[
-                                    styles.radioInner,
-                                    { backgroundColor: opt.accentColor },
-                                  ]}
-                                />
+                                <Ionicons name="checkmark" size={12} color="#FFFFFF" />
                               ) : null}
                             </View>
                           </View>
@@ -437,7 +429,7 @@ export function AppResetModal({
                     <View style={styles.offlineInfoHint}>
                       <Ionicons name="film-outline" size={14} color="#93C5FD" />
                       <Text style={styles.offlineInfoHintTxt}>
-                        Kho ngoại tuyến hiện có {offlineCount} mục ({formatBytes(offlineBytes)}).
+                        Đang lưu {offlineCount} phim ngoại tuyến ({formatBytes(offlineBytes)})
                       </Text>
                     </View>
                   ) : null}
@@ -480,7 +472,7 @@ export function AppResetModal({
                   <View
                     style={[
                       styles.confirmIconHero,
-                      { backgroundColor: `${activeMeta.accentColor}22`, borderColor: `${activeMeta.accentColor}55` },
+                      { backgroundColor: `${activeMeta.accentColor}26` },
                     ]}
                   >
                     <Ionicons
@@ -564,7 +556,7 @@ export function AppResetModal({
 
                   {liveEntries.length > 0 ? (
                     <View style={styles.logSection}>
-                      <Text style={styles.logSectionTitle}>HẠNG MỤC ĐÃ XỬ LÝ</Text>
+                      <Text style={styles.logSectionTitle}>ĐÃ XỬ LÝ</Text>
                       {liveEntries.map((item) => {
                         const vis = getToneVisual(item.tone);
                         return (
@@ -604,19 +596,19 @@ export function AppResetModal({
                     </LinearGradient>
                   </Animated.View>
 
-                  <Text style={styles.doneHeadline}>Hoàn tất 100%!</Text>
+                  <Text style={styles.doneHeadline}>Hoàn tất 100%</Text>
                   <Text style={styles.doneSubtext}>
                     {finalResult.totalFreedBytes > 0
                       ? `Đã giải phóng ${
                           finalResult.totalFreedBytes < 1024 * 100
                             ? `${Math.max(1, Math.round(finalResult.totalFreedBytes / 1024))} KB`
                             : formatBytes(finalResult.totalFreedBytes)
-                        } dung lượng tạm & đồng bộ hoàn tất.`
-                      : 'Toàn bộ bộ nhớ đệm đã được làm sạch và đồng bộ hoàn tất.'}
+                        } dung lượng tạm.`
+                      : 'Bộ nhớ đệm đã được làm sạch.'}
                   </Text>
 
                   <View style={styles.logSection}>
-                    <Text style={styles.logSectionTitle}>CHI TIẾT CÁC HẠNG MỤC ĐÃ THỰC HIỆN</Text>
+                    <Text style={styles.logSectionTitle}>CHI TIẾT ĐÃ THỰC HIỆN</Text>
                     {finalResult.entries.map((item) => {
                       const vis = getToneVisual(item.tone);
                       return (
@@ -648,7 +640,7 @@ export function AppResetModal({
                       style={styles.primaryBtnGradient}
                     >
                       <Ionicons name="checkmark-done" size={17} color="#FFFFFF" />
-                      <Text style={styles.primaryBtnTxt}>Hoàn tất & Quay lại Cài đặt</Text>
+                      <Text style={styles.primaryBtnTxt}>Hoàn tất</Text>
                     </LinearGradient>
                   </BouncyButton>
                 </View>
@@ -679,18 +671,14 @@ const styles = StyleSheet.create({
   cardShell: {
     width: '100%',
     paddingTop: 18,
-    paddingBottom: 18,
-    paddingHorizontal: 16,
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.14)',
+    paddingBottom: 14,
   },
   headerRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 11,
+    paddingHorizontal: 20,
     paddingBottom: 12,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: 'rgba(255, 255, 255, 0.12)',
   },
   headerBadge: {
     width: 36,
@@ -701,7 +689,7 @@ const styles = StyleSheet.create({
   },
   headerTitle: {
     color: '#FFFFFF',
-    fontSize: 16.5,
+    fontSize: 17,
     fontWeight: '800',
     letterSpacing: -0.2,
   },
@@ -714,60 +702,54 @@ const styles = StyleSheet.create({
     width: 30,
     height: 30,
     borderRadius: 15,
-    backgroundColor: 'rgba(255, 255, 255, 0.09)',
+    backgroundColor: 'rgba(255, 255, 255, 0.1)',
     alignItems: 'center',
     justifyContent: 'center',
   },
+  bodyScroll: {
+    width: '100%',
+    overflow: 'visible',
+  },
   bodyScrollContent: {
-    paddingTop: 14,
-    paddingBottom: 4,
+    paddingHorizontal: 20,
+    paddingTop: 6,
+    paddingBottom: 8,
     gap: 12,
   },
   safeAccountBanner: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
+    gap: 8,
+    paddingHorizontal: 13,
+    paddingVertical: 9,
     borderRadius: 16,
-    backgroundColor: 'rgba(48, 209, 88, 0.11)',
-    borderWidth: 1,
-    borderColor: 'rgba(48, 209, 88, 0.28)',
+    backgroundColor: 'rgba(48, 209, 88, 0.12)',
   },
-  safeAccountIconWrap: {
-    width: 28,
-    height: 28,
-    borderRadius: 14,
-    backgroundColor: 'rgba(48, 209, 88, 0.18)',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  safeAccountTitle: {
+  safeAccountText: {
+    flex: 1,
     color: '#D8FFE2',
-    fontSize: 12.5,
-    fontWeight: '700',
-  },
-  safeAccountDesc: {
-    color: 'rgba(220, 252, 231, 0.8)',
-    fontSize: 11.5,
-    lineHeight: 16,
-    marginTop: 1,
+    fontSize: 12,
+    fontWeight: '600',
   },
   optionList: {
-    gap: 10,
+    gap: 12,
+    overflow: 'visible',
   },
   optionCard: {
-    borderRadius: 20,
-    padding: 13,
-    backgroundColor: 'rgba(255, 255, 255, 0.045)',
-    borderWidth: 1.2,
-    borderColor: 'rgba(255, 255, 255, 0.1)',
+    borderRadius: 22,
+    padding: 15,
+    backgroundColor: 'rgba(255, 255, 255, 0.065)',
+    shadowColor: '#000000',
+    shadowOffset: { width: 0, height: 8 },
+    shadowOpacity: 0.3,
+    shadowRadius: 14,
+    elevation: 6,
     gap: 7,
   },
   optionTopRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
+    gap: 11,
   },
   optionIconCircle: {
     width: 34,
@@ -784,41 +766,34 @@ const styles = StyleSheet.create({
   },
   optionTitle: {
     color: '#FFFFFF',
-    fontSize: 14.5,
+    fontSize: 15,
     fontWeight: '700',
     marginTop: 1,
   },
   optionDesc: {
-    color: 'rgba(255, 255, 255, 0.68)',
-    fontSize: 12,
-    lineHeight: 17,
+    color: 'rgba(255, 255, 255, 0.7)',
+    fontSize: 12.5,
+    lineHeight: 17.5,
   },
-  radioOuter: {
-    width: 20,
-    height: 20,
-    borderRadius: 10,
-    borderWidth: 1.8,
-    borderColor: 'rgba(255, 255, 255, 0.28)',
+  radioDotWrap: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  radioInner: {
-    width: 10,
-    height: 10,
-    borderRadius: 5,
   },
   offlineInfoHint: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 7,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
-    borderRadius: 12,
-    backgroundColor: 'rgba(56, 189, 248, 0.09)',
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+    borderRadius: 14,
+    backgroundColor: 'rgba(56, 189, 248, 0.1)',
   },
   offlineInfoHintTxt: {
     color: '#BFDBFE',
-    fontSize: 11.5,
+    fontSize: 12,
     fontWeight: '600',
   },
   footerBtnRow: {
@@ -828,12 +803,10 @@ const styles = StyleSheet.create({
     marginTop: 4,
   },
   secondaryBtn: {
-    paddingHorizontal: 18,
-    height: 44,
-    borderRadius: 22,
-    backgroundColor: 'rgba(255, 255, 255, 0.09)',
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.14)',
+    paddingHorizontal: 20,
+    height: 46,
+    borderRadius: 23,
+    backgroundColor: 'rgba(255, 255, 255, 0.1)',
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -844,14 +817,14 @@ const styles = StyleSheet.create({
   },
   primaryBtnWrap: {
     flex: 1,
-    height: 44,
-    borderRadius: 22,
+    height: 46,
+    borderRadius: 23,
     overflow: 'hidden',
   },
   primaryBtnGradient: {
     flex: 1,
-    height: 44,
-    borderRadius: 22,
+    height: 46,
+    borderRadius: 23,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
@@ -860,34 +833,33 @@ const styles = StyleSheet.create({
   },
   primaryBtnTxt: {
     color: '#FFFFFF',
-    fontSize: 13.5,
+    fontSize: 14,
     fontWeight: '800',
   },
   confirmBox: {
     alignItems: 'center',
     paddingTop: 6,
-    gap: 10,
+    gap: 11,
   },
   confirmIconHero: {
     width: 60,
     height: 60,
     borderRadius: 30,
-    borderWidth: 1.5,
     alignItems: 'center',
     justifyContent: 'center',
   },
   confirmHeadline: {
     color: '#FFFFFF',
-    fontSize: 16.5,
+    fontSize: 17,
     fontWeight: '800',
     textAlign: 'center',
   },
   confirmBodyText: {
-    color: 'rgba(255, 255, 255, 0.76)',
+    color: 'rgba(255, 255, 255, 0.78)',
     fontSize: 13,
     lineHeight: 19,
     textAlign: 'center',
-    paddingHorizontal: 4,
+    paddingHorizontal: 6,
     marginBottom: 4,
   },
   runningWrap: {
@@ -923,9 +895,7 @@ const styles = StyleSheet.create({
     width: 84,
     height: 84,
     borderRadius: 42,
-    backgroundColor: 'rgba(255, 255, 255, 0.06)',
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.12)',
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -980,12 +950,10 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
-    paddingHorizontal: 11,
-    paddingVertical: 9,
-    borderRadius: 14,
-    backgroundColor: 'rgba(255, 255, 255, 0.05)',
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.08)',
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 16,
+    backgroundColor: 'rgba(255, 255, 255, 0.065)',
   },
   logIconCircle: {
     width: 28,
@@ -1000,7 +968,7 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
   logRowDetail: {
-    color: 'rgba(255, 255, 255, 0.66)',
+    color: 'rgba(255, 255, 255, 0.68)',
     fontSize: 11.5,
     marginTop: 1,
     lineHeight: 15.5,
@@ -1028,7 +996,7 @@ const styles = StyleSheet.create({
     letterSpacing: -0.3,
   },
   doneSubtext: {
-    color: 'rgba(255, 255, 255, 0.75)',
+    color: 'rgba(255, 255, 255, 0.76)',
     fontSize: 12.5,
     lineHeight: 18,
     textAlign: 'center',

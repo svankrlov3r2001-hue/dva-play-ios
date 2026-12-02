@@ -16,6 +16,7 @@ import { AppAlertInlineHost } from './AppAlertModal';
 import { BouncyButton } from './BouncyButton';
 import { GlassSurface, WaterDropPopupView } from './GlassSurface';
 import { APP_VERSION, COLORS } from '../constants/config';
+import { syncDeferredUpdateNotificationReminder } from '../services/notificationService';
 import {
   getDirectInstallFallbackUrl,
   triggerDirectP12InstallNow,
@@ -26,6 +27,7 @@ export interface AppUpdateModalProps {
   visible: boolean;
   manifest: VersionManifest | null;
   directPageUrl?: string | null;
+  canDirectInstall?: boolean;
   onDismiss: () => void;
 }
 
@@ -33,6 +35,7 @@ export function AppUpdateModal({
   visible,
   manifest,
   directPageUrl,
+  canDirectInstall = true,
   onDismiss,
 }: AppUpdateModalProps) {
   const { width: winWidth } = useWindowDimensions();
@@ -70,10 +73,15 @@ export function AppUpdateModal({
   const handleInstallPress = async () => {
     if (installing) return;
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+    if (!canDirectInstall) {
+      await handleOpenSafariFallback();
+      return;
+    }
     setInstalling(true);
     setStatusMsg(null);
     try {
       await triggerDirectP12InstallNow();
+      syncDeferredUpdateNotificationReminder({ enabled: false });
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       setStatusMsg({
         ok: true,
@@ -211,7 +219,7 @@ export function AppUpdateModal({
                 <Ionicons name="compass-outline" size={17} color="#E2E8F0" />
                 <Text style={styles.safariFallbackBtnTxt}>Mở trang cài đặt bằng Safari</Text>
               </BouncyButton>
-            ) : statusMsg?.ok ? (
+            ) : (
               <Pressable
                 style={styles.safariHintLink}
                 onPress={handleOpenSafariFallback}
@@ -220,7 +228,7 @@ export function AppUpdateModal({
                   Không thấy hộp thoại cài đặt? Mở bằng Safari
                 </Text>
               </Pressable>
-            ) : null}
+            )}
           </View>
         </GlassSurface>
         </WaterDropPopupView>

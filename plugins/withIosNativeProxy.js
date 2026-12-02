@@ -3,7 +3,7 @@ const path = require('path');
 const { withDangerousMod } = require('expo/config-plugins');
 const { DVA_AUDIO_DSP_SWIFT } = require('./dvaIosAudioDspSwift');
 
-const SWIFT_PATCH_MARKER = 'DVA_NATIVE_PROXY_PATCHED_V3';
+const SWIFT_PATCH_MARKER = 'DVA_NATIVE_PROXY_PATCHED_V4';
 const OBJC_PATCH_MARKER = 'DVA_NATIVE_PROXY_WEBVIEW_PATCHED';
 const VIDEO_MODULE_PATCH_MARKER = 'DVA_IOS_VIDEO_CONTRAST_MODULE_V3';
 const VIDEO_VIEW_PATCH_MARKER = 'DVA_IOS_VIDEO_CONTRAST_VIEW_V3';
@@ -3227,14 +3227,15 @@ private func dvaRunProxyProbe(
     `private func dvaReadEmbeddedMobileProvision() -> [String: Any]? {
   guard let provUrl = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
         let data = try? Data(contentsOf: provUrl),
-        let latin = String(data: data, encoding: .isoLatin1),
-        let startRange = latin.range(of: "<?xml"),
-        let endRange = latin.range(of: "</plist>") else {
+        let startMarker = "<?xml".data(using: .utf8),
+        let endMarker = "</plist>".data(using: .utf8),
+        let startRange = data.range(of: startMarker),
+        let endRange = data.range(of: endMarker, options: .backwards, in: startRange.lowerBound..<data.endIndex),
+        startRange.lowerBound < endRange.upperBound else {
     return nil
   }
-  let xmlSub = String(latin[startRange.lowerBound..<endRange.upperBound])
-  guard let xmlData = xmlSub.data(using: .utf8),
-        let plistObj = try? PropertyListSerialization.propertyList(from: xmlData, options: [], format: nil),
+  let xmlData = data.subdata(in: startRange.lowerBound..<endRange.upperBound)
+  guard let plistObj = try? PropertyListSerialization.propertyList(from: xmlData, options: [], format: nil),
         let dict = plistObj as? [String: Any] else {
     return nil
   }
@@ -3269,15 +3270,18 @@ private func dvaBuildSigningInfoJson() -> String {
         ttl = max(0, Int(expDate.timeIntervalSince(baseDate) / 86400.0))
       }
     } else {
-      notExpired = ttl > 30
+      notExpired = ttl > 7
     }
   }
 
-  let isP12Signed = hasEmbeddedProfile && ttl > 30 && notExpired
+  let isCustomSignedBundle = !bundleId.isEmpty && bundleId != "com.dangvietanh.dvaplay" && bundleId != "host.exp.Exponent"
+  let isP12Signed = hasEmbeddedProfile && notExpired && (ttl > 7 || isCustomSignedBundle)
 
   let payload: [String: Any] = [
     "isP12Signed": isP12Signed,
     "canDirectInstall": isP12Signed,
+    "hasEmbeddedProfile": hasEmbeddedProfile,
+    "notExpired": notExpired,
     "bundleId": bundleId,
     "teamId": teamId,
     "teamName": teamName,
@@ -3288,7 +3292,7 @@ private func dvaBuildSigningInfoJson() -> String {
      let str = String(data: data, encoding: .utf8) {
     return str
   }
-  return "{\\"isP12Signed\\":false,\\"canDirectInstall\\":false,\\"bundleId\\":\\"\\",\\"teamId\\":\\"\\",\\"teamName\\":\\"\\",\\"expiresAt\\":\\"\\",\\"ttlDays\\":0}"
+  return "{\\"isP12Signed\\":false,\\"canDirectInstall\\":false,\\"hasEmbeddedProfile\\":false,\\"notExpired\\":false,\\"bundleId\\":\\"\\",\\"teamId\\":\\"\\",\\"teamName\\":\\"\\",\\"expiresAt\\":\\"\\",\\"ttlDays\\":0}"
 }
 
 private func dvaMakeSilentWavData() -> Data {
@@ -3665,6 +3669,7 @@ private final class DvaWebAuthSessionManager: NSObject, ASWebAuthenticationPrese
 internal final class DvaNotificationCenter: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
   static let shared = DvaNotificationCenter()
   static let bgRefreshId = "com.dangvietanh.dvaplay.notif-refresh"
+  private static let updateReminderId = "dva-app-update-reminder"
   private static let prefEnabledKey = "dva_movie_notif_enabled"
   private static let prefLastIdKey = "dva_movie_notif_last_id"
   private static let prefApiUrlKey = "dva_movie_notif_api_url"
@@ -3842,6 +3847,57 @@ internal final class DvaNotificationCenter: NSObject, UNUserNotificationCenterDe
     return true
   }
 
+  func scheduleUpdateReminder(enabled: Bool, versionName: String, body: String, url: String) -> Bool {
+    ensureInitialized()
+    let center = UNUserNotificationCenter.current()
+    center.removePendingNotificationRequests(withIdentifiers: [Self.updateReminderId])
+    center.removeDeliveredNotifications(withIdentifiers: [Self.updateReminderId])
+    if !enabled {
+      return true
+    }
+
+    let cleanVer = versionName.trimmingCharacters(in: .whitespacesAndNewlines)
+    let title = cleanVer.isEmpty ? "Có bản cập nhật mới" : "Có bản cập nhật mới v\\(cleanVer)"
+    let cleanBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
+    let finalBody = cleanBody.isEmpty
+      ? "Phiên bản mới của Đặng Việt Anh đã sẵn sàng cài đặt trực tiếp trên iPhone của bạn."
+      : cleanBody
+    let cleanUrl = url.trimmingCharacters(in: .whitespacesAndNewlines)
+
+    let enqueueRequest = {
+      let content = UNMutableNotificationContent()
+      content.title = title
+      content.body = finalBody
+      content.sound = .default
+      content.interruptionLevel = .timeSensitive
+      content.userInfo = [
+        "kind": "update",
+        "videosId": 0,
+        "title": title,
+        "url": cleanUrl
+      ]
+      let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 5 * 3600, repeats: true)
+      let req = UNNotificationRequest(identifier: Self.updateReminderId, content: content, trigger: trigger)
+      center.add(req, withCompletionHandler: nil)
+    }
+
+    center.getNotificationSettings { settings in
+      switch settings.authorizationStatus {
+      case .authorized, .provisional, .ephemeral:
+        enqueueRequest()
+      case .notDetermined:
+        center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
+          if granted {
+            enqueueRequest()
+          }
+        }
+      default:
+        break
+      }
+    }
+    return true
+  }
+
   private func prepareAttachment(from imageUrl: String) -> UNNotificationAttachment? {
     let trimmed = imageUrl.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return nil }
@@ -4002,7 +4058,7 @@ internal final class DvaNotificationCenter: NSObject, UNUserNotificationCenterDe
     withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
   ) {
     let kind = (notification.request.content.userInfo["kind"] as? String) ?? ""
-    if kind == "download" {
+    if kind == "download" || kind == "update" {
       completionHandler([])
     } else {
       completionHandler([.banner, .list, .sound])
@@ -4256,6 +4312,14 @@ public final class ExpoFetchModule: Module {
     Function("dvaOpenAppNotificationSettings") { () -> Bool in
 #if os(iOS) && canImport(UserNotifications) && canImport(UIKit)
       return DvaNotificationCenter.shared.openAppSettings()
+#else
+      return false
+#endif
+    }
+
+    Function("dvaScheduleUpdateReminder") { (enabled: Bool, versionName: String, body: String, url: String) -> Bool in
+#if os(iOS) && canImport(UserNotifications) && canImport(UIKit)
+      return DvaNotificationCenter.shared.scheduleUpdateReminder(enabled: enabled, versionName: versionName, body: body, url: url)
 #else
       return false
 #endif

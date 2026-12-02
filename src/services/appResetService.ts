@@ -126,7 +126,7 @@ export async function runAppResetFlow(opts: {
   };
 
   if (mode === 'subtitles_only') {
-    emit(8, 'Đang xoá bộ nhớ đệm phụ đề & giọng đọc thuyết minh...');
+    emit(10, 'Đang dọn bộ nhớ đệm phụ đề...');
     await sleepMs(180);
 
     setNativePipSubtitleCues('');
@@ -137,29 +137,22 @@ export async function runAppResetFlow(opts: {
 
     entries.push({
       id: 'sub_runtime_cache',
-      label: 'Bộ nhớ đệm phụ đề & thuyết minh tạm thời',
-      detail: `${formatCleanedSizeBadge(subMemBytes)} • Đã dọn sạch dữ liệu phụ đề & âm thanh tạm`,
+      label: 'Đệm phụ đề & thuyết minh',
+      detail: formatCleanedSizeBadge(subMemBytes),
       tone: 'cleaned',
     });
 
-    emit(28, 'Đang dọn phụ đề ngoại tuyến cũ trong máy...');
+    emit(30, 'Đang xoá phụ đề cũ trong máy...');
     await sleepMs(160);
 
-    let deleteLogged = false;
     const refreshStats = await refreshAllOfflineSubtitles((prog) => {
       if (prog.phase === 'deleting') {
-        const pct = 28 + Math.round((prog.current / Math.max(1, prog.total)) * 22);
-        emit(pct, `Đang xoá tệp phụ đề cũ (${prog.current}/${prog.total})...`);
+        const pct = 30 + Math.round((prog.current / Math.max(1, prog.total)) * 22);
+        emit(pct, `Đang xoá phụ đề cũ (${prog.current}/${prog.total})...`);
       } else {
-        if (!deleteLogged) {
-          deleteLogged = true;
-        }
-        const pct = 52 + Math.round((prog.current / Math.max(1, prog.total)) * 42);
-        const suffix = prog.itemTitle ? `: ${prog.itemTitle}` : '';
-        emit(
-          pct,
-          `Đang cập nhật phụ đề mới (${prog.current}/${prog.total})${suffix}`
-        );
+        const pct = 54 + Math.round((prog.current / Math.max(1, prog.total)) * 40);
+        const suffix = prog.itemTitle ? ` • ${prog.itemTitle}` : '';
+        emit(pct, `Cập nhật phụ đề mới (${prog.current}/${prog.total})${suffix}`);
       }
     });
 
@@ -167,51 +160,51 @@ export async function runAppResetFlow(opts: {
 
     entries.push({
       id: 'offline_sub_purged',
-      label: 'Tệp phụ đề ngoại tuyến cũ',
+      label: 'Phụ đề ngoại tuyến cũ',
       detail:
         refreshStats.deletedSubtitleFiles > 0
           ? `Đã xoá ${refreshStats.deletedSubtitleFiles} tệp (${formatCleanedSizeBadge(refreshStats.freedBytes)})`
-          : 'Không có tệp phụ đề cũ tồn đọng',
+          : 'Không có tệp phụ đề cũ',
       tone: 'cleaned',
     });
 
     if (refreshStats.totalOfflineItems === 0) {
       entries.push({
         id: 'offline_sub_update',
-        label: 'Đồng bộ phụ đề ngoại tuyến mới',
-        detail: 'Hiện chưa có tập phim nào lưu ngoại tuyến trong máy',
+        label: 'Phụ đề ngoại tuyến mới',
+        detail: 'Chưa có phim lưu ngoại tuyến',
         tone: 'updated',
       });
     } else if (refreshStats.skippedOfflineNoNetwork) {
       entries.push({
         id: 'offline_sub_update',
-        label: 'Đồng bộ phụ đề ngoại tuyến mới',
-        detail: `Đang ngoại tuyến • Phụ đề của ${refreshStats.totalOfflineItems} tập phim sẽ tự tải mới khi có mạng`,
+        label: 'Phụ đề ngoại tuyến mới',
+        detail: `Chờ kết nối mạng để tải lại cho ${refreshStats.totalOfflineItems} tập`,
         tone: 'updated',
       });
     } else {
       entries.push({
         id: 'offline_sub_update',
-        label: 'Cập nhật phụ đề mới từ máy chủ',
-        detail: `Đã tải mới ${refreshStats.downloadedSubtitleFiles} bản phụ đề cho ${refreshStats.updatedItems}/${refreshStats.totalOfflineItems} tập phim`,
+        label: 'Phụ đề ngoại tuyến mới',
+        detail: `Đã cập nhật ${refreshStats.downloadedSubtitleFiles} bản (${refreshStats.updatedItems}/${refreshStats.totalOfflineItems} tập)`,
         tone: 'updated',
       });
     }
 
     entries.push({
       id: 'account_preserved',
-      label: 'Tài khoản đăng nhập & Cài đặt cá nhân',
-      detail: 'Được bảo toàn nguyên vẹn • Không cần đăng nhập lại',
+      label: 'Tài khoản & Cài đặt',
+      detail: 'Giữ nguyên đăng nhập',
       tone: 'preserved',
     });
 
-    emit(100, 'Hoàn tất làm mới bộ nhớ đệm phụ đề ngoại tuyến!');
+    emit(100, 'Hoàn tất làm mới phụ đề ngoại tuyến');
     await sleepMs(160);
     return { mode, totalFreedBytes, entries };
   }
 
   // Modes 1 & 2 ('full_reset' | 'keep_offline')
-  emit(6, 'Đang dọn bộ nhớ đệm hình ảnh, trình phát & dữ liệu tạm...');
+  emit(8, 'Đang dọn bộ nhớ đệm & dữ liệu tạm...');
   await sleepMs(180);
 
   setNativePipSubtitleCues('');
@@ -228,12 +221,12 @@ export async function runAppResetFlow(opts: {
 
   entries.push({
     id: 'system_cache',
-    label: 'Bộ nhớ đệm trình phát, hình ảnh & xem nhanh',
-    detail: `${formatCleanedSizeBadge(systemCacheFreed)} • Đã xoá toàn bộ dữ liệu đệm tạm thời`,
+    label: 'Bộ nhớ đệm trình phát & hình ảnh',
+    detail: formatCleanedSizeBadge(systemCacheFreed),
     tone: 'cleaned',
   });
 
-  emit(28, 'Đang xoá phiên phát dở dang & cấu hình kết nối tạm...');
+  emit(30, 'Đang xoá phiên phát & cấu hình tạm...');
   await sleepMs(180);
 
   await clearActivePlaybackSession().catch(() => {});
@@ -242,13 +235,13 @@ export async function runAppResetFlow(opts: {
 
   entries.push({
     id: 'session_and_proxy',
-    label: 'Phiên xem dở dang & cấu hình mạng phụ trợ',
-    detail: 'Đã xoá lịch sử phiên tạm và đưa kết nối về trạng thái tiêu chuẩn',
+    label: 'Phiên tạm & kết nối phụ trợ',
+    detail: 'Đã đặt về tiêu chuẩn',
     tone: 'cleaned',
   });
 
   if (mode === 'full_reset') {
-    emit(52, 'Đang xoá toàn bộ kho phim & tệp ngoại tuyến...');
+    emit(54, 'Đang xoá kho phim ngoại tuyến...');
     await sleepMs(200);
 
     const dlStats = await clearAllOfflineDownloadsWithStats();
@@ -256,28 +249,25 @@ export async function runAppResetFlow(opts: {
 
     entries.push({
       id: 'offline_movies_wiped',
-      label: 'Kho phim & phụ đề ngoại tuyến trên thiết bị',
+      label: 'Kho phim & phụ đề ngoại tuyến',
       detail:
         dlStats.deletedItems > 0
-          ? `Đã xoá ${dlStats.deletedItems} mục tải về (${formatCleanedSizeBadge(dlStats.freedBytes)})`
-          : 'Kho ngoại tuyến đã trống sẵn',
+          ? `Đã xoá ${dlStats.deletedItems} mục (${formatCleanedSizeBadge(dlStats.freedBytes)})`
+          : 'Kho ngoại tuyến trống',
       tone: 'cleaned',
     });
   } else {
-    emit(46, 'Đang giữ nguyên phim ngoại tuyến & xoá phụ đề cũ...');
+    emit(48, 'Đang xoá phụ đề ngoại tuyến cũ...');
     await sleepMs(160);
 
     const refreshStats = await refreshAllOfflineSubtitles((prog) => {
       if (prog.phase === 'deleting') {
-        const pct = 46 + Math.round((prog.current / Math.max(1, prog.total)) * 14);
-        emit(pct, `Đang dọn tệp phụ đề cũ (${prog.current}/${prog.total})...`);
+        const pct = 48 + Math.round((prog.current / Math.max(1, prog.total)) * 14);
+        emit(pct, `Đang xoá phụ đề cũ (${prog.current}/${prog.total})...`);
       } else {
-        const pct = 60 + Math.round((prog.current / Math.max(1, prog.total)) * 22);
-        const suffix = prog.itemTitle ? `: ${prog.itemTitle}` : '';
-        emit(
-          pct,
-          `Đang tải lại phụ đề mới (${prog.current}/${prog.total})${suffix}`
-        );
+        const pct = 62 + Math.round((prog.current / Math.max(1, prog.total)) * 22);
+        const suffix = prog.itemTitle ? ` • ${prog.itemTitle}` : '';
+        emit(pct, `Cập nhật phụ đề mới (${prog.current}/${prog.total})${suffix}`);
       }
     });
 
@@ -285,28 +275,28 @@ export async function runAppResetFlow(opts: {
 
     entries.push({
       id: 'offline_movies_kept',
-      label: 'Tệp video ngoại tuyến đã tải',
+      label: 'Phim ngoại tuyến đã tải',
       detail:
         refreshStats.totalOfflineItems > 0
-          ? `Giữ nguyên an toàn ${refreshStats.totalOfflineItems} tập phim trong máy`
-          : 'Chưa có tập phim ngoại tuyến nào trong máy',
+          ? `Giữ nguyên ${refreshStats.totalOfflineItems} tập phim`
+          : 'Chưa có phim lưu ngoại tuyến',
       tone: 'preserved',
     });
 
     entries.push({
       id: 'offline_sub_refreshed',
-      label: 'Làm mới phụ đề ngoại tuyến',
+      label: 'Phụ đề ngoại tuyến mới',
       detail:
         refreshStats.totalOfflineItems === 0
-          ? `Đã xoá ${refreshStats.deletedSubtitleFiles} tệp phụ đề tồn đọng`
+          ? `Đã dọn ${refreshStats.deletedSubtitleFiles} tệp cũ`
           : refreshStats.skippedOfflineNoNetwork
-            ? `Đã xoá ${refreshStats.deletedSubtitleFiles} phụ đề cũ • Sẽ tự cập nhật mới khi có kết nối mạng`
-            : `Đã xoá ${refreshStats.deletedSubtitleFiles} tệp cũ & cập nhật mới ${refreshStats.downloadedSubtitleFiles} phụ đề (${refreshStats.updatedItems}/${refreshStats.totalOfflineItems} tập)`,
+            ? `Đã xoá ${refreshStats.deletedSubtitleFiles} tệp cũ • Chờ mạng để tải mới`
+            : `Xoá ${refreshStats.deletedSubtitleFiles} cũ • Tải mới ${refreshStats.downloadedSubtitleFiles} bản`,
       tone: 'updated',
     });
   }
 
-  emit(86, 'Đang khôi phục tuỳ chỉnh ứng dụng về mặc định ban đầu...');
+  emit(88, 'Đang khôi phục cài đặt mặc định...');
   await sleepMs(200);
 
   await resetAllSettings();
@@ -323,19 +313,19 @@ export async function runAppResetFlow(opts: {
 
   entries.push({
     id: 'settings_factory',
-    label: 'Tuỳ chỉnh giao diện, âm thanh, hình ảnh & phụ đề',
-    detail: 'Đã khôi phục về thiết lập mặc định như mới cài đặt',
+    label: 'Cài đặt ứng dụng',
+    detail: 'Đã khôi phục mặc định',
     tone: 'restored',
   });
 
   entries.push({
     id: 'account_kept',
-    label: 'Tài khoản đăng nhập hiện tại',
-    detail: 'Được giữ nguyên an toàn • Không cần đăng nhập lại',
+    label: 'Tài khoản đăng nhập',
+    detail: 'Giữ nguyên không cần đăng nhập lại',
     tone: 'preserved',
   });
 
-  emit(100, 'Hoàn tất đặt lại ứng dụng Đặng Việt Anh!');
+  emit(100, 'Hoàn tất đặt lại ứng dụng');
   await sleepMs(180);
 
   return { mode, totalFreedBytes, entries };

@@ -1087,6 +1087,8 @@ const ShortItemCard = React.memo(function ShortItemCard({
     (locationX: number) => {
       const t = computeScrubTimeFromX(locationX);
       setScrubPreviewSec(t);
+      currentTimeRef.current = t;
+      setCurrentTime(t);
       isScrubbingRef.current = false;
       setIsScrubbing(false);
       playerControlRef.current?.seekTo(t);
@@ -1100,6 +1102,8 @@ const ShortItemCard = React.memo(function ShortItemCard({
       const start = windowStartRef.current;
       const end = Math.max(start + 1, windowEndRef.current);
       const target = Math.max(start, Math.min(end - 0.5, currentTimeRef.current + deltaSec));
+      currentTimeRef.current = target;
+      setCurrentTime(target);
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
       playerControlRef.current?.seekTo(target);
       scheduleLandscapeHudHide();
@@ -2343,8 +2347,10 @@ function ShortItemPlayerSurface({
   onAutoAdvanceRef.current = onAutoAdvance;
 
   const directFallbackTriedRef = useRef(false);
+  const pendingSeekRef = useRef<{ targetSec: number; expiresAt: number } | null>(null);
   useEffect(() => {
     directFallbackTriedRef.current = false;
+    pendingSeekRef.current = null;
   }, [item.videoUrl]);
 
   const source = useMemo(() => {
@@ -2417,6 +2423,7 @@ function ShortItemPlayerSurface({
         if (clamped < windowEndRef.current - 1) {
           autoAdvancedRef.current = false;
         }
+        pendingSeekRef.current = { targetSec: clamped, expiresAt: Date.now() + 5500 };
         try {
           player.currentTime = clamped;
           onTimeUpdateRef.current(clamped);
@@ -2517,6 +2524,15 @@ function ShortItemPlayerSurface({
 
     const timeSub = player.addListener('timeUpdate', (ev) => {
       const t = Number(ev.currentTime || 0);
+      const pendingSeek = pendingSeekRef.current;
+      if (pendingSeek !== null) {
+        if (Math.abs(t - pendingSeek.targetSec) <= 1.8 || Date.now() > pendingSeek.expiresAt) {
+          pendingSeekRef.current = null;
+        } else {
+          // Skip stale pre-seek ticks so the Shorts scrubber stays at the newly scrubbed position while buffering
+          return;
+        }
+      }
       if (!isScrubbingRef.current) {
         onTimeUpdateRef.current(t);
       }

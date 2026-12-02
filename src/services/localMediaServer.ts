@@ -22,6 +22,12 @@ interface DvaNativeMediaServerBridge {
   dvaGetMovieNotificationLastId?: () => number;
   dvaConsumePendingNotificationTap?: () => string;
   dvaOpenAppNotificationSettings?: () => boolean;
+  dvaScheduleUpdateReminder?: (
+    enabled: boolean,
+    versionName: string,
+    body: string,
+    url: string
+  ) => boolean;
   dvaClearPipSubtitleCaches?: () => number;
   dvaClearNativeCaches?: () => Promise<number>;
 }
@@ -38,6 +44,8 @@ export interface NativeNetworkInfo {
 export interface AppSigningInfo {
   isP12Signed: boolean;
   canDirectInstall: boolean;
+  hasEmbeddedProfile?: boolean;
+  notExpired?: boolean;
   bundleId: string;
   teamId: string;
   teamName: string;
@@ -129,6 +137,8 @@ export function setNativePipSubtitleCues(
 const DEFAULT_SIGNING_INFO: AppSigningInfo = {
   isP12Signed: false,
   canDirectInstall: false,
+  hasEmbeddedProfile: false,
+  notExpired: false,
   bundleId: '',
   teamId: '',
   teamName: '',
@@ -148,6 +158,8 @@ export function getAppSigningInfo(): AppSigningInfo {
     return {
       isP12Signed: Boolean(parsed?.isP12Signed),
       canDirectInstall: Boolean(parsed?.canDirectInstall ?? parsed?.isP12Signed),
+      hasEmbeddedProfile: Boolean(parsed?.hasEmbeddedProfile),
+      notExpired: Boolean(parsed?.notExpired),
       bundleId: String(parsed?.bundleId || ''),
       teamId: String(parsed?.teamId || ''),
       teamName: String(parsed?.teamName || ''),
@@ -337,6 +349,30 @@ export function openNativeAppNotificationSettings(): boolean {
   }
   try {
     return Boolean(bridge.dvaOpenAppNotificationSettings());
+  } catch {
+    return false;
+  }
+}
+
+export function scheduleNativeUpdateReminder(
+  enabled: boolean,
+  versionName = '',
+  body = '',
+  url = ''
+): boolean {
+  const bridge = getNativeMediaBridge();
+  if (!bridge || typeof bridge.dvaScheduleUpdateReminder !== 'function') {
+    return false;
+  }
+  try {
+    return Boolean(
+      bridge.dvaScheduleUpdateReminder(
+        Boolean(enabled),
+        String(versionName || ''),
+        String(body || ''),
+        String(url || '')
+      )
+    );
   } catch {
     return false;
   }

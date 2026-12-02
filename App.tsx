@@ -12,7 +12,6 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import * as ScreenOrientation from 'expo-screen-orientation';
-import * as SecureStore from 'expo-secure-store';
 import { StatusBar } from 'expo-status-bar';
 import {
   EdgeInsets,
@@ -74,11 +73,13 @@ import {
 } from './src/services/networkService';
 import {
   checkAndFetchOtaCombinedAsync,
+  getDirectInstallFallbackUrl,
   runSilentBackgroundOtaSync,
 } from './src/services/otaService';
 import {
   consumePendingNotificationTap,
   pollMovieNotificationsNow,
+  syncDeferredUpdateNotificationReminder,
   syncMovieNotificationsConfig,
 } from './src/services/notificationService';
 import {
@@ -174,8 +175,12 @@ function RootAppContent() {
   const [unifiedQrCastTab, setUnifiedQrCastTab] = useState<UnifiedQrTab>('login');
   const [shortsVisible, setShortsVisible] = useState(false);
   const [updateManifest, setUpdateManifest] = useState<VersionManifest | null>(null);
+  const [updateDirectPageUrl, setUpdateDirectPageUrl] = useState<string | null>(null);
+  const [updateCanDirectInstall, setUpdateCanDirectInstall] = useState(true);
   const [updateModalVisible, setUpdateModalVisible] = useState(false);
   const startupUpdateCheckedRef = useRef(false);
+  const pendingUpdateAfterPlayerRef = useRef(false);
+  const lastUpdateCheckAtRef = useRef(0);
   const [castMovie, setCastMovie] = useState<{
     videosId: number;
     streamCode: string;
@@ -305,20 +310,45 @@ function RootAppContent() {
     void syncMovieNotificationsConfig(settings.movieNotificationsEnabled);
   }, [settingsLoaded, settings.movieNotificationsEnabled]);
 
+  const checkAppUpdateOnEntry = useCallback(async (forceOpen = false) => {
+    const now = Date.now();
+    if (!forceOpen && now - lastUpdateCheckAtRef.current < 1500) return;
+    lastUpdateCheckAtRef.current = now;
+    try {
+      const res = await checkAndFetchOtaCombinedAsync();
+      if (!res.ipaAvailable || !res.manifest) {
+        return;
+      }
+      setUpdateManifest(res.manifest);
+      setUpdateDirectPageUrl(res.directPageUrl || null);
+      setUpdateCanDirectInstall(Boolean(res.canDirectInstall && res.directInstallReady));
+      if (playerPhaseRef.current === 'idle') {
+        setUpdateModalVisible(true);
+      } else {
+        pendingUpdateAfterPlayerRef.current = true;
+      }
+    } catch {}
+  }, []);
+
   useEffect(() => {
     if (!user || isLocked) return;
+    let wasBackground = false;
     const handleNotificationCheck = () => {
       const tap = consumePendingNotificationTap();
-      if (tap && tap.videosId > 0) {
-        setAccountOpen(false);
-        setPreviewId(null);
-        if (tap.kind === 'download') {
-          setDetailId(null);
-          setOfflineDetailId(tap.videosId);
-        } else {
-          setOfflineDetailId(null);
-          setDetailInstant(false);
-          setDetailId(tap.videosId);
+      if (tap) {
+        if (tap.kind === 'update') {
+          void checkAppUpdateOnEntry(true);
+        } else if (tap.videosId > 0) {
+          setAccountOpen(false);
+          setPreviewId(null);
+          if (tap.kind === 'download') {
+            setDetailId(null);
+            setOfflineDetailId(tap.videosId);
+          } else {
+            setOfflineDetailId(null);
+            setDetailInstant(false);
+            setDetailId(tap.videosId);
+          }
         }
       }
       if (settings.movieNotificationsEnabled && !offlineModeActiveRef.current) {
@@ -327,14 +357,21 @@ function RootAppContent() {
     };
     handleNotificationCheck();
     const sub = AppState.addEventListener('change', (state) => {
-      if (state === 'active') {
+      if (state === 'background') {
+        wasBackground = true;
+      } else if (state === 'active') {
         handleNotificationCheck();
+        if (wasBackground && !offlineModeActiveRef.current && serverReady) {
+          wasBackground = false;
+          void checkAppUpdateOnEntry(false);
+        }
+        wasBackground = false;
       }
     });
     return () => {
       sub.remove();
     };
-  }, [user, isLocked, settings.movieNotificationsEnabled]);
+  }, [user, isLocked, serverReady, settings.movieNotificationsEnabled, checkAppUpdateOnEntry]);
 
   useEffect(() => {
     if (!serverReady || !user || offlineModeActive) return;
@@ -370,7 +407,6 @@ function RootAppContent() {
 
   useEffect(() => {
     if (
-      startupUpdateCheckedRef.current ||
       bootstrapping ||
       !serverReady ||
       splashVisible ||
@@ -382,28 +418,16 @@ function RootAppContent() {
     ) {
       return;
     }
+    if (pendingUpdateAfterPlayerRef.current && updateManifest) {
+      pendingUpdateAfterPlayerRef.current = false;
+      setUpdateModalVisible(true);
+      return;
+    }
+    if (startupUpdateCheckedRef.current) {
+      return;
+    }
     startupUpdateCheckedRef.current = true;
-    let active = true;
-    (async () => {
-      try {
-        const res = await checkAndFetchOtaCombinedAsync();
-        if (!active) return;
-        if (!res.canDirectInstall || !res.ipaAvailable || !res.directInstallReady || !res.manifest) {
-          return;
-        }
-        const dismissedCode = await SecureStore.getItemAsync('dva_dismissed_update_code').catch(
-          () => null
-        );
-        if (!active || dismissedCode === String(res.manifest.versionCode)) {
-          return;
-        }
-        setUpdateManifest(res.manifest);
-        setUpdateModalVisible(true);
-      } catch {}
-    })();
-    return () => {
-      active = false;
-    };
+    void checkAppUpdateOnEntry(false);
   }, [
     bootstrapping,
     serverReady,
@@ -413,6 +437,8 @@ function RootAppContent() {
     offlineModeActive,
     isLocked,
     playerPhase,
+    updateManifest,
+    checkAppUpdateOnEntry,
   ]);
 
   const prevAuthTransitionRef = useRef<'login' | 'logout' | null>(null);
@@ -1218,13 +1244,17 @@ function RootAppContent() {
       <AppUpdateModal
         visible={updateModalVisible && playerPhase === 'idle' && !isLocked && !splashVisible}
         manifest={updateManifest}
+        directPageUrl={updateDirectPageUrl}
+        canDirectInstall={updateCanDirectInstall}
         onDismiss={() => {
           setUpdateModalVisible(false);
-          if (updateManifest?.versionCode) {
-            SecureStore.setItemAsync(
-              'dva_dismissed_update_code',
-              String(updateManifest.versionCode)
-            ).catch(() => {});
+          if (updateManifest) {
+            syncDeferredUpdateNotificationReminder({
+              enabled: true,
+              versionName: updateManifest.versionName,
+              changelog: updateManifest.changelog,
+              url: getDirectInstallFallbackUrl(updateManifest, updateDirectPageUrl),
+            });
           }
         }}
       />

@@ -81,6 +81,7 @@ import {
   openNativeAppNotificationSettings,
   requestNativeNotificationPermission,
   sendTestMovieNotification,
+  syncDeferredUpdateNotificationReminder,
   syncMovieNotificationsConfig,
 } from '../services/notificationService';
 import { OfflineDownloadItem, VersionHistoryEntry, VersionManifest } from '../types/models';
@@ -1850,7 +1851,18 @@ export function AccountSettingsScreen({
         visible={directUpdateOpen}
         manifest={manifest}
         directPageUrl={directPageUrl}
-        onDismiss={() => setDirectUpdateOpen(false)}
+        canDirectInstall
+        onDismiss={() => {
+          setDirectUpdateOpen(false);
+          if (manifest) {
+            syncDeferredUpdateNotificationReminder({
+              enabled: true,
+              versionName: manifest.versionName,
+              changelog: manifest.changelog,
+              url: getDirectInstallFallbackUrl(manifest, directPageUrl),
+            });
+          }
+        }}
       />
 
       <AppResetModal

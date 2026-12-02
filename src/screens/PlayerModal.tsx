@@ -880,6 +880,8 @@ function PlayerModalSession({
   const lastLoadedVideosIdRef = useRef<number>(0);
   const userExplicitlyPausedRef = useRef(false);
   const pendingAutoPlayAfterReplaceRef = useRef(false);
+  const pendingSeekRef = useRef<{ targetSec: number; expiresAt: number } | null>(null);
+  const replaceSeqRef = useRef(0);
   const fgStallTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeStreamCodeRef = useRef('');
   activeStreamCodeRef.current = activeStreamCode;
@@ -967,6 +969,7 @@ function PlayerModalSession({
   onEnterOfflineModeRef.current = onEnterOfflineMode;
   const onWatchProgressSavedRef = useRef(onWatchProgressSaved);
   onWatchProgressSavedRef.current = onWatchProgressSaved;
+  const handleActivePlayerErrorRef = useRef<() => Promise<void>>(async () => {});
 
   const isOfflineOnlyMode = Boolean(params?.offlineOnlyMode);
 
@@ -1420,6 +1423,7 @@ function PlayerModalSession({
       });
 
       if (!wrapped.uri) return;
+      const myReplaceSeq = ++replaceSeqRef.current;
       activeMediaUrlRef.current = wrapped.uri;
       activeRawStreamUrlRef.current = srv.streamUrl;
       activeLoadedPreviewTagRef.current = srv.previewTag;
@@ -1436,6 +1440,12 @@ function PlayerModalSession({
 
       if (opts.seekToSec && opts.seekToSec > 0) {
         initialSeekPendingRef.current = { sec: opts.seekToSec, done: false };
+        pendingSeekRef.current = { targetSec: opts.seekToSec, expiresAt: Date.now() + 7000 };
+        currentTimeRef.current = opts.seekToSec;
+        setCurrentTime(opts.seekToSec);
+      } else {
+        initialSeekPendingRef.current = { sec: 0, done: true };
+        pendingSeekRef.current = null;
       }
 
       try {
@@ -1447,6 +1457,9 @@ function PlayerModalSession({
           contentType: wrapped.contentType,
           metadata: { title: opts.title, artist: 'Đặng Việt Anh' },
         });
+        if (replaceSeqRef.current !== myReplaceSeq) {
+          return;
+        }
         player.volume = 1;
         player.muted = false;
         player.playbackRate = playbackRateRef.current;
@@ -1455,7 +1468,9 @@ function PlayerModalSession({
         }
         if (player === getActivePlayer()) {
           if (player.playing) {
-            pendingAutoPlayAfterReplaceRef.current = false;
+            if (initialSeekPendingRef.current.done) {
+              pendingAutoPlayAfterReplaceRef.current = false;
+            }
             setIsPlaying(true);
             setIsBuffering(false);
             setFirstFrameReady(true);
@@ -1469,13 +1484,28 @@ function PlayerModalSession({
                 player.play();
               } catch {}
             }
+            if (initialSeekPendingRef.current.done) {
+              pendingAutoPlayAfterReplaceRef.current = false;
+            }
+            if (!shouldAutoResume || userExplicitlyPausedRef.current || isLockedRef.current) {
+              setIsBuffering(false);
+            } else {
+              setIsBuffering(!player.playing);
+            }
+            setFirstFrameReady(true);
+          } else if (player.status === 'idle' && (!shouldAutoResume || userExplicitlyPausedRef.current)) {
             pendingAutoPlayAfterReplaceRef.current = false;
             setIsBuffering(false);
-            setFirstFrameReady(true);
+          } else if (player.status === 'error') {
+            pendingAutoPlayAfterReplaceRef.current = false;
+            void handleActivePlayerErrorRef.current();
           }
         }
       } catch {
-        pendingAutoPlayAfterReplaceRef.current = false;
+        if (replaceSeqRef.current === myReplaceSeq) {
+          pendingAutoPlayAfterReplaceRef.current = false;
+          void handleActivePlayerErrorRef.current();
+        }
       }
     },
     [cancelEpisodeCrossfade, ensureLiveLocalPort, getActivePlayer, getInactivePlayer]
@@ -1957,6 +1987,7 @@ function PlayerModalSession({
       activeLoadedPreviewTagRef.current = '';
       preloadedNextRef.current = null;
       nextAutoSwitchTriggeredRef.current = false;
+      pendingSeekRef.current = null;
       const isSilentEngineRecovery = recoverySeekRefLocal.current !== null;
       setPreloadState('idle');
       setNextCountdownSec(null);
@@ -1975,6 +2006,7 @@ function PlayerModalSession({
       setIsPlaying(false);
       setIsBuffering(true);
       lastTimeAdvanceRef.current = null;
+      pendingSeekRef.current = null;
       setCurrentTime(0);
       currentTimeRef.current = 0;
       setDuration(0);
@@ -2905,6 +2937,10 @@ function PlayerModalSession({
       setPreloadState('idle');
       setCurrentTime(pkg.skipIntroSec || 0);
       currentTimeRef.current = pkg.skipIntroSec || 0;
+      pendingSeekRef.current =
+        pkg.skipIntroSec && pkg.skipIntroSec > 0
+          ? { targetSec: pkg.skipIntroSec, expiresAt: Date.now() + 5500 }
+          : null;
       lastTimeAdvanceRef.current = null;
       setDuration(promotedPlayer.duration || 0);
       setFirstFrameReady(true);
@@ -2979,9 +3015,21 @@ function PlayerModalSession({
   const handleLayerTimeUpdate = useCallback(
     (layer: 'A' | 'B', pos: number, buf: number) => {
       if (activeLayerRef.current !== layer) return;
+      setBufferedPos(buf);
+
+      const pendingSeek = pendingSeekRef.current;
+      if (pendingSeek !== null) {
+        const withinTarget = Math.abs(pos - pendingSeek.targetSec) <= 2.2;
+        if (withinTarget || Date.now() > pendingSeek.expiresAt) {
+          pendingSeekRef.current = null;
+        } else {
+          // Ignore stale pre-seek AVPlayer ticks so the scrubber stays locked at the new seek target while buffering
+          return;
+        }
+      }
+
       setCurrentTime(pos);
       currentTimeRef.current = pos;
-      setBufferedPos(buf);
 
       const activeP = layer === 'A' ? playerA : playerB;
       const prevTick = lastTimeAdvanceRef.current;
@@ -3204,6 +3252,7 @@ function PlayerModalSession({
     vnSubUrl,
     enSubUrl,
   ]);
+  handleActivePlayerErrorRef.current = handleActivePlayerError;
 
   const handleReloadSubtitles = useCallback(async () => {
     if (isReloadingSubtitles) return;
@@ -3407,14 +3456,18 @@ function PlayerModalSession({
             setIsBuffering(true);
           }
         } else if (st === 'readyToPlay') {
-          setIsBuffering(false);
           setFirstFrameReady(true);
           const dur = player.duration || 0;
           if (dur > 0) setDuration(dur);
+          let performedSeek = false;
           if (!initialSeekPendingRef.current.done && initialSeekPendingRef.current.sec > 0) {
             const endCreds = resolvedRef.current?.end_credits_sec || 0;
             const safe = computeSafeResumeSec(initialSeekPendingRef.current.sec, dur, endCreds);
             initialSeekPendingRef.current.done = true;
+            performedSeek = true;
+            pendingSeekRef.current = { targetSec: safe.sec, expiresAt: Date.now() + 5500 };
+            currentTimeRef.current = safe.sec;
+            setCurrentTime(safe.sec);
             try {
               player.currentTime = safe.sec;
             } catch {}
@@ -3429,10 +3482,9 @@ function PlayerModalSession({
             }
           }
           if (
-            pendingAutoPlayAfterReplaceRef.current &&
+            (pendingAutoPlayAfterReplaceRef.current || performedSeek) &&
             !userExplicitlyPausedRef.current &&
-            !isLockedRef.current &&
-            !player.playing
+            !isLockedRef.current
           ) {
             pendingAutoPlayAfterReplaceRef.current = false;
             try {
@@ -3441,8 +3493,14 @@ function PlayerModalSession({
           } else if (pendingAutoPlayAfterReplaceRef.current) {
             pendingAutoPlayAfterReplaceRef.current = false;
           }
-          if (player.playing && !isPlayingRef.current) {
-            setIsPlaying(true);
+          if (userExplicitlyPausedRef.current || isLockedRef.current) {
+            setIsBuffering(false);
+          } else {
+            setIsBuffering(!player.playing && performedSeek ? false : !player.playing);
+          }
+          if (player.playing) {
+            setIsBuffering(false);
+            if (!isPlayingRef.current) setIsPlaying(true);
           }
         } else if (st === 'idle') {
           setIsBuffering(false);
@@ -3510,6 +3568,51 @@ function PlayerModalSession({
     scheduleHudAutoHide,
     showToast,
   ]);
+
+  // Active buffering reconciler: ensures BufferingSkeletonCenterButton never stays stuck after server switch or seek
+  useEffect(() => {
+    if (!visible || !isBuffering) return;
+    let lastObservedPos = Number(getActivePlayer().currentTime || 0);
+    const iv = setInterval(() => {
+      if (!visible || !isBufferingRef.current) return;
+      const p = getActivePlayer();
+      const rawPos = Number(p.currentTime || 0);
+      const advanced = Math.abs(rawPos - lastObservedPos) >= 0.04;
+      lastObservedPos = rawPos;
+
+      if (userExplicitlyPausedRef.current || isLockedRef.current) {
+        if (p.status === 'readyToPlay' || p.status === 'idle') {
+          setIsBuffering(false);
+        }
+        return;
+      }
+
+      if (p.status === 'error') {
+        void handleActivePlayerErrorRef.current();
+        return;
+      }
+
+      if (p.playing && (p.status === 'readyToPlay' || advanced)) {
+        pendingAutoPlayAfterReplaceRef.current = false;
+        setIsBuffering(false);
+        if (!isPlayingRef.current) setIsPlaying(true);
+        if (!firstFrameReadyRef.current) setFirstFrameReady(true);
+        return;
+      }
+
+      if (p.status === 'readyToPlay' && initialSeekPendingRef.current.done) {
+        if (!p.playing) {
+          try {
+            p.play();
+          } catch {}
+        } else {
+          setIsBuffering(false);
+          if (!isPlayingRef.current) setIsPlaying(true);
+        }
+      }
+    }, 350);
+    return () => clearInterval(iv);
+  }, [visible, isBuffering, getActivePlayer]);
 
   // Countdown tick for Next Episode Delay > 0s
   useEffect(() => {
@@ -3908,6 +4011,7 @@ function PlayerModalSession({
       setIsPlaying(false);
       setIsBuffering(true);
       lastTimeAdvanceRef.current = null;
+      pendingSeekRef.current = null;
       setCurrentTime(0);
       currentTimeRef.current = 0;
       setDuration(0);
@@ -4439,6 +4543,9 @@ function PlayerModalSession({
       }
 
       lastTimeAdvanceRef.current = null;
+      pendingSeekRef.current = { targetSec: clamped, expiresAt: Date.now() + 6500 };
+      currentTimeRef.current = clamped;
+      setCurrentTime(clamped);
       try {
         getActivePlayer().currentTime = clamped;
       } catch {}
@@ -4733,6 +4840,7 @@ function PlayerModalSession({
         onPanResponderGrant: (e) => {
           userInteractedHudRef.current = true;
           clearHudTimer();
+          pendingSeekRef.current = null;
           const bw = barWidthRef.current;
           if (bw <= 0 || durationRef.current <= 0) return;
           setDragRatio(Math.max(0, Math.min(1, e.nativeEvent.locationX / bw)));
@@ -6210,6 +6318,7 @@ function PlayerModalSession({
             void (async () => {
               const target = servers.find((s) => s.id === id);
               if (!target) return;
+              userExplicitlyPausedRef.current = false;
               manualLockedServerRef.current = id;
               setIsManualServerLocked(true);
               lastAutoServerSwitchAtRef.current = Date.now();
@@ -6244,6 +6353,7 @@ function PlayerModalSession({
                 };
                 setServers((prev) => prev.map((s) => (s.id === '99' ? refreshedSrv : s)));
                 setServerModalOpen(false);
+                showHudWithTimer(4000);
                 if (refreshedSrv.streamUrl) {
                   await playServerOnActiveLayer(refreshedSrv, {
                     seekToSec: currentTimeRef.current,
@@ -6251,6 +6361,7 @@ function PlayerModalSession({
                     vnUrl: vnSubUrl,
                     enUrl: enSubUrl,
                     title: displayTitle,
+                    autoResume: true,
                   });
                   showToast(`Đã chọn ${target.label}`, 'Đang phát từ bộ nhớ thiết bị', 'success', {
                     family: 'ionicons',
@@ -6294,6 +6405,7 @@ function PlayerModalSession({
                   color: '#38BDF8',
                 });
                 setServerModalOpen(false);
+                showHudWithTimer(4000);
                 return;
               }
               if (target.streamUrl) {
@@ -6304,12 +6416,14 @@ function PlayerModalSession({
                 };
                 setServers((prev) => prev.map((s) => (s.id === id ? clearedSrv : s)));
                 setServerModalOpen(false);
+                showHudWithTimer(4000);
                 await playServerOnActiveLayer(clearedSrv, {
                   seekToSec: currentTimeRef.current,
                   serverFileKey: sfk,
                   vnUrl: vnSubUrl,
                   enUrl: enSubUrl,
                   title: displayTitle,
+                  autoResume: true,
                 });
                 refreshQualityBadge(sfk, id, loadSeqRef.current, undefined, true);
                 showToast(`Đã chọn ${target.label}`, undefined, 'info', {
