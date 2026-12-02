@@ -640,12 +640,14 @@ function PlayerModalSession({
     p.timeUpdateEventInterval = 0.15;
     p.keepScreenOnWhilePlaying = true;
     p.staysActiveInBackground = Boolean(settings.pipEnabled);
+    p.showNowPlayingNotification = true;
   });
   const playerB = useVideoPlayer(null, (p) => {
     p.allowsExternalPlayback = true;
     p.timeUpdateEventInterval = 0.15;
     p.keepScreenOnWhilePlaying = true;
-    p.staysActiveInBackground = Boolean(settings.pipEnabled);
+    p.staysActiveInBackground = false;
+    p.showNowPlayingNotification = false;
   });
 
   const viewARef = useRef<VideoView | null>(null);
@@ -1107,13 +1109,17 @@ function PlayerModalSession({
       .catch(() => {});
   }, [visible]);
 
-  // Keep player staysActiveInBackground synced with PiP setting
+  // Keep staysActiveInBackground & Now Playing synced exclusively on the active player layer
   useEffect(() => {
+    const pipOn = Boolean(visible && settings.pipEnabled);
+    const activeIsA = activeLayer === 'A';
     try {
-      playerA.staysActiveInBackground = Boolean(settings.pipEnabled);
-      playerB.staysActiveInBackground = Boolean(settings.pipEnabled);
+      playerA.staysActiveInBackground = pipOn && activeIsA;
+      playerA.showNowPlayingNotification = Boolean(visible && activeIsA);
+      playerB.staysActiveInBackground = pipOn && !activeIsA;
+      playerB.showNowPlayingNotification = Boolean(visible && !activeIsA);
     } catch {}
-  }, [playerA, playerB, settings.pipEnabled]);
+  }, [visible, activeLayer, playerA, playerB, settings.pipEnabled]);
 
   // Derive current episode list & next episode seamlessly
   const effectiveEpisodes: EpisodeItem[] = useMemo(() => {
@@ -2012,8 +2018,10 @@ function PlayerModalSession({
       pendingSeekRef.current = null;
       setCurrentTime(0);
       currentTimeRef.current = 0;
-      setDuration(0);
-      durationRef.current = 0;
+      if (!isSilentEngineRecovery) {
+        setDuration(0);
+        durationRef.current = 0;
+      }
       setBufferedPos(0);
       resolvedRef.current = null;
       serversRef.current = [];
@@ -3815,7 +3823,18 @@ function PlayerModalSession({
         const cameFromRealBackground = didEnterBackgroundRef.current;
         preBackgroundPlayingRef.current = null;
         didEnterBackgroundRef.current = false;
-        if (isLockedRef.current || isInPipRef.current || unlockingScreenRef.current) return;
+        if (isLockedRef.current || unlockingScreenRef.current) return;
+        if (isInPipRef.current) {
+          // User returned to the app directly via app icon while PiP is floating: dock PiP back inline smoothly
+          const activeViewRef = activeLayerRef.current === 'A' ? viewARef.current : viewBRef.current;
+          try {
+            activeViewRef?.stopPictureInPicture();
+          } catch {}
+          if (p.status === 'error') {
+            void recoverForegroundPlaybackIfNeeded(false);
+          }
+          return;
+        }
 
         // Transient system overlays (Control Center, Notification Center, Face ID prompt) only trigger
         // 'inactive' -> 'active'. Keep live playback pipeline completely untouched to prevent any stutter.
@@ -4598,14 +4617,8 @@ function PlayerModalSession({
     setMoreMenuOpen(false);
     setHudVisible(false);
     setScreenLocked(true);
-    showLockHintWithTimer(2800);
-    showToast(
-      'Đã khóa màn hình',
-      'Chạm màn hình và xác thực Face ID / Touch ID để mở khóa',
-      'info',
-      { family: 'ionicons', name: 'lock-closed-outline', color: '#FBBF24' }
-    );
-  }, [clearHudTimer, getActivePlayer, showLockHintWithTimer, showToast]);
+    showLockHintWithTimer(3400);
+  }, [clearHudTimer, getActivePlayer, showLockHintWithTimer]);
 
   const handleUnlockPlayerScreen = useCallback(async () => {
     if (unlockingScreenRef.current) return;
@@ -5206,6 +5219,10 @@ function PlayerModalSession({
             } as any)}
             onPictureInPictureStart={() => {
               if (activeLayerRef.current !== 'A') return;
+              if (fgStallTimerRef.current) {
+                clearTimeout(fgStallTimerRef.current);
+                fgStallTimerRef.current = null;
+              }
               isInPipRef.current = true;
               setIsInPip(true);
               clearPipRestoreTimer();
@@ -5215,8 +5232,20 @@ function PlayerModalSession({
               lastPipStopAtRef.current = Date.now();
               isInPipRef.current = false;
               setIsInPip(false);
+              if (AppState.currentState !== 'active') {
+                // Dismissed via X in background: pause cleanly so decoder stops spinning headless
+                userExplicitlyPausedRef.current = true;
+                setIsPlaying(false);
+                setIsBuffering(false);
+                try {
+                  playerA.pause();
+                } catch {}
+                return;
+              }
               setFirstFrameReady(true);
+              playerRevealOpacity.setValue(1);
               setRenderSkeleton(false);
+              setIsBuffering(false);
               if (!userExplicitlyPausedRef.current && playerA.status !== 'error' && !playerA.playing) {
                 try {
                   playerA.play();
@@ -5263,6 +5292,10 @@ function PlayerModalSession({
             } as any)}
             onPictureInPictureStart={() => {
               if (activeLayerRef.current !== 'B') return;
+              if (fgStallTimerRef.current) {
+                clearTimeout(fgStallTimerRef.current);
+                fgStallTimerRef.current = null;
+              }
               isInPipRef.current = true;
               setIsInPip(true);
               clearPipRestoreTimer();
@@ -5272,8 +5305,19 @@ function PlayerModalSession({
               lastPipStopAtRef.current = Date.now();
               isInPipRef.current = false;
               setIsInPip(false);
+              if (AppState.currentState !== 'active') {
+                userExplicitlyPausedRef.current = true;
+                setIsPlaying(false);
+                setIsBuffering(false);
+                try {
+                  playerB.pause();
+                } catch {}
+                return;
+              }
               setFirstFrameReady(true);
+              playerRevealOpacity.setValue(1);
               setRenderSkeleton(false);
+              setIsBuffering(false);
               if (!userExplicitlyPausedRef.current && playerB.status !== 'error' && !playerB.playing) {
                 try {
                   playerB.play();
@@ -5594,7 +5638,6 @@ function PlayerModalSession({
                           }
                           const viewRef =
                             activeLayerRef.current === 'A' ? viewARef.current : viewBRef.current;
-                          setIsInPip(true);
                           await viewRef?.startPictureInPicture();
                         } catch {
                           setIsInPip(false);

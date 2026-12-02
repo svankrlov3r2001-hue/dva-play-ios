@@ -51,6 +51,7 @@ export interface MovieItem {
   time_remaining?: string;
   viewed_info?: string;
   resume_seconds?: number;
+  url_trailer_fallback?: string;
   total_view?: number;
   total_rating?: number;
 }
@@ -265,6 +266,7 @@ export interface NextEpisodeStreamMeta {
   ggdriver_1?: boolean;
   ggdriver_2?: boolean;
   ggdriver_3?: boolean;
+  hanquoc_url?: string;
 }
 
 export interface StreamResolvedData {

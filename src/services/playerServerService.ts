@@ -406,24 +406,46 @@ export function buildOfflineServerUrl(
   return { url: offlineItem.local_uri || httpUrl || '', format: 'mp4' };
 }
 
+export function normalizeWorkerMp4Url(rawUrl: string): string {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return '';
+  const match = trimmed.match(/^(https:\/\/dangvietanh2?\.svankrlov3r2001\.workers\.dev\/0:\/movie\/[BL]\/)(.+)$/i);
+  if (!match) return trimmed;
+  let decodedName = match[2];
+  for (let pass = 0; pass < 2; pass++) {
+    try {
+      const next = decodeURIComponent(decodedName);
+      if (next === decodedName) break;
+      decodedName = next;
+      if (!decodedName.includes('%')) break;
+    } catch {
+      break;
+    }
+  }
+  const nfcName = typeof decodedName.normalize === 'function' ? decodedName.normalize('NFC') : decodedName;
+  return `${match[1]}${encodeURIComponent(nfcName)}`;
+}
+
 export function buildKoreaWorkerUrl(
   serverFileKey: string,
   resolved?: Pick<StreamResolvedData, 'hanquoc_url' | 'server_tap_phim' | 'movie' | 'ggdriver_1' | 'ggdriver_2'> | null,
   ggd?: Pick<GgdriverCheckResult, 'ggdriver_1' | 'ggdriver_2'> | null
 ): string {
   if (resolved?.hanquoc_url) {
-    return resolved.hanquoc_url;
+    return normalizeWorkerMp4Url(resolved.hanquoc_url);
   }
-  const cleanKey = String(serverFileKey || '').trim();
-  if (!cleanKey) return '';
+  const rawKey = String(serverFileKey || '').trim();
+  if (!rawKey) return '';
+  const nfcKey = typeof rawKey.normalize === 'function' ? rawKey.normalize('NFC') : rawKey;
+  const filename = nfcKey.toLowerCase().endsWith('.mp4') ? nfcKey : `${nfcKey}.mp4`;
   const hasGgd1 = Boolean(ggd?.ggdriver_1 ?? resolved?.ggdriver_1);
   const hasGgd2 = Boolean(ggd?.ggdriver_2 ?? resolved?.ggdriver_2);
   const workerBase = !hasGgd1 && hasGgd2 ? KOREA_WORKERS_BASE_2 : KOREA_WORKERS_BASE;
   const isSeries =
-    cleanKey.includes('.Tập.') ||
+    /\.T[ậa]p\.\d+/i.test(filename) ||
     Boolean(resolved?.server_tap_phim) ||
     resolved?.movie?.is_tvseries === 1;
-  return `${workerBase}/${isSeries ? 'B' : 'L'}/${encodeURIComponent(cleanKey)}.mp4`;
+  return `${workerBase}/${isSeries ? 'B' : 'L'}/${encodeURIComponent(filename)}`;
 }
 
 export function buildPhien40Url(

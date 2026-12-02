@@ -54,7 +54,7 @@ export function useShimmerProgress(active = true, durationMs = 1150): Animated.V
         Animated.timing(progress, {
           toValue: 1,
           duration: durationMs,
-          easing: Easing.inOut(Easing.ease),
+          easing: Easing.linear,
           useNativeDriver: true,
         })
       );
@@ -85,12 +85,11 @@ function ShimmerSweepCanvas({
 }) {
   const safeW = Math.max(120, width);
   const safeH = Math.max(120, height);
-  // Span wider than the container diagonal so the -15deg beam never clips at edges
-  const beamWidth = Math.ceil(safeW * 1.45 + safeH * 0.35);
-  const beamHeight = Math.max(165, Math.min(290, Math.round(safeH * 0.42)));
-  const edgePad = Math.ceil(safeW * 0.24 + 36);
-  const startY = -(beamHeight + edgePad);
-  const endY = safeH + edgePad;
+  // Straight top-to-bottom beam: crisp narrow core wrapped in a wide luminous aura
+  const beamWidth = safeW;
+  const beamHeight = Math.max(260, Math.min(480, Math.round(safeH * 0.62)));
+  const startY = -beamHeight;
+  const endY = safeH;
 
   const translateY = progress.interpolate({
     inputRange: [0, 1],
@@ -106,20 +105,22 @@ function ShimmerSweepCanvas({
           {
             width: beamWidth,
             height: beamHeight,
-            left: (safeW - beamWidth) / 2,
-            transform: [{ translateY }, { rotate: '-15deg' }],
+            left: 0,
+            transform: [{ translateY }],
           },
         ]}
       >
         <LinearGradient
           colors={[
             'rgba(255,255,255,0)',
-            'rgba(255,255,255,0.065)',
-            'rgba(255,255,255,0.23)',
-            'rgba(255,255,255,0.065)',
+            'rgba(255,255,255,0.06)',
+            'rgba(255,255,255,0.16)',
+            'rgba(255,255,255,0.36)',
+            'rgba(255,255,255,0.16)',
+            'rgba(255,255,255,0.06)',
             'rgba(255,255,255,0)',
           ]}
-          locations={[0, 0.25, 0.5, 0.75, 1]}
+          locations={[0, 0.24, 0.43, 0.5, 0.57, 0.76, 1]}
           start={{ x: 0.5, y: 0 }}
           end={{ x: 0.5, y: 1 }}
           style={StyleSheet.absoluteFill}
@@ -131,8 +132,8 @@ function ShimmerSweepCanvas({
 
 /**
  * Facebook-style unified MaskedView container: renders static skeleton shapes once for
- * accurate Yoga sizing & touch handling, plus ONE slightly-diagonal (-15deg) shimmer
- * wave masked across every skeleton box in sync.
+ * accurate Yoga sizing & touch handling, plus ONE top-to-bottom shimmer wave with a
+ * narrow bright core and wide luminous glow masked across every skeleton box in sync.
  */
 export function SkeletonShimmerContainer({
   active = true,
@@ -153,8 +154,8 @@ export function SkeletonShimmerContainer({
   const effectiveWidth = measured?.width ?? initialWidth ?? Math.max(240, winWidth);
   const effectiveHeight = measured?.height ?? initialHeight ?? Math.max(200, winHeight);
   const sweepDurationMs = Math.max(
-    1100,
-    Math.min(1520, Math.round(920 + effectiveHeight * 0.65))
+    1150,
+    Math.min(1650, Math.round(900 + effectiveHeight * 0.58))
   );
   const progress = useShimmerProgress(active, sweepDurationMs);
 

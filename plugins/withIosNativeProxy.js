@@ -2824,35 +2824,45 @@ private final class DvaLocalMediaServer: @unchecked Sendable {
 
 #if os(iOS) && canImport(UIKit)
     let nc = NotificationCenter.default
+    let recoverIfNeeded: @Sendable (Bool) -> Void = { [weak self] verifyLoopback in
+      guard let self else { return }
+      if self.isHealthy {
+        if verifyLoopback {
+          DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let portNow = self.localPort
+            if portNow == 0 || !dvaProbeLoopbackPortConnectable(portNow) {
+              _ = self.ensureListening(forceRebind: false)
+            }
+          }
+        }
+        return
+      }
+      DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        guard let self else { return }
+        _ = self.ensureListening(forceRebind: false)
+      }
+    }
     let t1 = nc.addObserver(
       forName: UIApplication.willEnterForegroundNotification,
       object: nil,
       queue: nil
-    ) { [weak self] _ in
-      guard let self else { return }
-      if !self.isHealthy || !dvaProbeLoopbackPortConnectable(self.localPort) {
-        _ = self.ensureListening(forceRebind: true)
-      }
+    ) { _ in
+      recoverIfNeeded(true)
     }
     let t2 = nc.addObserver(
       forName: UIApplication.didBecomeActiveNotification,
       object: nil,
       queue: nil
-    ) { [weak self] _ in
-      guard let self else { return }
-      if !self.isHealthy || !dvaProbeLoopbackPortConnectable(self.localPort) {
-        _ = self.ensureListening(forceRebind: true)
-      }
+    ) { _ in
+      recoverIfNeeded(true)
     }
     let t3 = nc.addObserver(
       forName: Notification.Name("${DVA_ENSURE_MEDIA_SERVERS_NOTIF}"),
       object: nil,
       queue: nil
-    ) { [weak self] _ in
-      guard let self else { return }
-      if !self.isHealthy || !dvaProbeLoopbackPortConnectable(self.localPort) {
-        _ = self.ensureListening(forceRebind: true)
-      }
+    ) { _ in
+      recoverIfNeeded(false)
     }
     self.fgObserverTokens = [t1, t2, t3]
 #endif
@@ -3492,10 +3502,8 @@ private final class DvaBackgroundDownloadGuard: @unchecked Sendable {
     DispatchQueue.main.async {
       MainActor.assumeIsolated {
         if nextPlaying {
-          if UIApplication.shared.applicationState == .active {
-            // Video player owns playback session in foreground; stop silent player without deactivating AVAudioSession
-            self.stopKeepAliveOnMain(deactivateAudio: false)
-          }
+          // Video player owns playback & PiP AVAudioSession exclusively; stop silent WAV without deactivating session
+          self.stopKeepAliveOnMain(deactivateAudio: false)
         } else if self.isActive {
           let inBg = UIApplication.shared.applicationState != .active
           self.ensureKeepAliveOnMain(needBgTask: inBg)
@@ -3524,8 +3532,11 @@ private final class DvaBackgroundDownloadGuard: @unchecked Sendable {
         }
       }
     }
-    if UIApplication.shared.applicationState == .active && self.isVideoPlaybackActive {
-      // Do not reconfigure AVAudioSession or start silentPlayer in foreground while video player owns playback
+    if self.isVideoPlaybackActive {
+      // Never override AVAudioSession with .mixWithOthers or start silentPlayer while video/PiP playback is active
+      if let p = silentPlayer, p.isPlaying {
+        p.stop()
+      }
       return
     }
     do {
@@ -6613,6 +6624,7 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
   #if !os(tvOS)
   private var dvaIsInPip: Bool = false
   private var dvaIsPreparingPip: Bool = false
+  private var dvaPipRestoreRequested: Bool = false
   private let dvaPipSubRenderer = DvaPipSubtitleRenderer()
   private weak var dvaObservedAvPlayer: AVPlayer?
   private weak var dvaCachedLegibleItem: AVPlayerItem?
@@ -6646,10 +6658,14 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
       dvaPersistPipCuesTemp(trimmed, currentUrlStr: currentUrlStr, allowClearActive: isExplicitOff)
       if let vpItem,
          !vpItem.isHls,
+         vpItem.status == .readyToPlay,
          vpItem.dvaInjectedSubCuesCount == 0,
          dvaPipSubRenderer.hasCues,
          !isExplicitOff,
          self.allowPictureInPicture,
+         !self.dvaIsInPip,
+         !self.dvaIsPreparingPip,
+         !self.playerViewController.isInPictureInPicture,
          UIApplication.shared.applicationState == .active {
         let curSec = self.player?.ref.currentTime().seconds ?? 0.0
         if !curSec.isFinite || curSec < 2.0 {
@@ -6657,7 +6673,11 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
           if dvaLateCueReloadedItemId != itemId {
             dvaLateCueReloadedItemId = itemId
             DispatchQueue.main.async { [weak self] in
-              guard let self, UIApplication.shared.applicationState == .active else { return }
+              guard let self,
+                    !self.dvaIsInPip,
+                    !self.dvaIsPreparingPip,
+                    !self.playerViewController.isInPictureInPicture,
+                    UIApplication.shared.applicationState == .active else { return }
               self.player?.reloadCurrentSource()
             }
           }
@@ -6834,7 +6854,9 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
   }
 
   private func dvaPreparePipForEntry() {
-    guard self.player?.ref.currentItem != nil else { return }
+    guard let avPlayer = self.player?.ref, avPlayer.currentItem != nil else { return }
+    avPlayer.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+    dvaPipRestoreRequested = false
     dvaIsPreparingPip = true
     NotificationCenter.default.post(name: Notification.Name("${DVA_ENSURE_MEDIA_SERVERS_NOTIF}"), object: nil)
     dvaBeginPipBackgroundGrace()
@@ -7067,8 +7089,12 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     pipDelegateTarget,
     `  #if !os(tvOS)
   public func playerViewControllerWillStartPictureInPicture(_ playerViewController: AVPlayerViewController) {
+    dvaPipRestoreRequested = false
     dvaIsPreparingPip = true
     dvaIsInPip = true
+    if let avPlayer = self.player?.ref {
+      avPlayer.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+    }
     NotificationCenter.default.post(name: Notification.Name("${DVA_ENSURE_MEDIA_SERVERS_NOTIF}"), object: nil)
     #if canImport(Metal)
     _contrastOverlayView?.isInPictureInPicture = true
@@ -7079,6 +7105,7 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
   public func playerViewController(_ playerViewController: AVPlayerViewController, failedToStartPictureInPictureWithError error: Error) {
     dvaIsInPip = false
     dvaIsPreparingPip = false
+    dvaPipRestoreRequested = false
     #if canImport(Metal)
     _contrastOverlayView?.isInPictureInPicture = false
     #endif
@@ -7086,9 +7113,18 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
   }
 
   public func playerViewControllerWillStopPictureInPicture(_ playerViewController: AVPlayerViewController) {
-    NotificationCenter.default.post(name: Notification.Name("${DVA_ENSURE_MEDIA_SERVERS_NOTIF}"), object: nil)
-    if let avPlayer = self.player?.ref {
-      avPlayer.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+    let isUserClosingInBackground = (UIApplication.shared.applicationState != .active) && !dvaPipRestoreRequested
+    if isUserClosingInBackground {
+      // User tapped X on PiP window from Home Screen / background: pause cleanly so decoder stops spinning
+      if let avPlayer = self.player?.ref {
+        avPlayer.pause()
+        avPlayer.audiovisualBackgroundPlaybackPolicy = .pauses
+      }
+    } else {
+      NotificationCenter.default.post(name: Notification.Name("${DVA_ENSURE_MEDIA_SERVERS_NOTIF}"), object: nil)
+      if let avPlayer = self.player?.ref {
+        avPlayer.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+      }
     }
     dvaApplyPipSubtitleSelection(enable: false)
   }
@@ -7097,6 +7133,10 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     _ playerViewController: AVPlayerViewController,
     restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
   ) {
+    dvaPipRestoreRequested = true
+    if let avPlayer = self.player?.ref {
+      avPlayer.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+    }
     NotificationCenter.default.post(name: Notification.Name("${DVA_ENSURE_MEDIA_SERVERS_NOTIF}"), object: nil)
     completionHandler(true)
   }
@@ -7118,6 +7158,7 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     #if !os(tvOS)
     dvaIsInPip = false
     dvaIsPreparingPip = false
+    dvaPipRestoreRequested = false
     dvaLastAppliedPipSubKey = nil
     #if canImport(Metal)
     _contrastOverlayView?.isInPictureInPicture = false
@@ -7218,18 +7259,42 @@ function applyExpoVideoManagerPatch(sourceText) {
     return normalized;
   }
 
-  const target = `      if player.staysActiveInBackground == true {
+  const fgTarget = `  func onAppForegrounded() {
+    // While the app is backgrounded iOS can release the decode pipeline, leaving items in a
+    // \`.failed\` state once we come back.
+    reloadPlayers { $0.reloadIfFailed() }
+  }`;
+  if (!normalized.includes(fgTarget)) {
+    throw new Error('Could not find onAppForegrounded anchor in VideoManager.swift');
+  }
+
+  const bgTarget = `      if player.staysActiveInBackground == true {
         player.ref.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
       } else if !videoView.playerViewController.isInPictureInPicture {
         player.ref.audiovisualBackgroundPlaybackPolicy = .pauses
         player.ref.pause()
       }`;
-  if (!normalized.includes(target)) {
+  if (!normalized.includes(bgTarget)) {
     throw new Error('Could not find onAppBackgrounded policy anchor in VideoManager.swift');
   }
 
-  return normalized.replace(
-    target,
+  let updated = normalized.replace(
+    fgTarget,
+    `  func onAppForegrounded() {
+    setAppropriateAudioSessionOrWarn()
+    reloadPlayers { [weak self] player in
+      let isActivePipView = self?.videoViews.allObjects.contains { view in
+        view.player === player && view.playerViewController.isInPictureInPicture
+      } ?? false
+      if !isActivePipView {
+        player.reloadIfFailed()
+      }
+    }
+  }`
+  );
+
+  updated = updated.replace(
+    bgTarget,
     `      // ${VIDEO_MANAGER_PATCH_MARKER}
       #if !os(tvOS)
       let pipReady = videoView.allowPictureInPicture || videoView.playerViewController.isInPictureInPicture
@@ -7243,6 +7308,8 @@ function applyExpoVideoManagerPatch(sourceText) {
         player.ref.pause()
       }`
   );
+
+  return updated;
 }
 
 function applyExpoVideoPlayerItemPatch(sourceText) {

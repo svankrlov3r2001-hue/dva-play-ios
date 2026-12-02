@@ -672,7 +672,7 @@ export function buildTtsProxyUrl(
   voiceGd: 'hoaimy' | 'namminh' | 'google',
   prewarm = false
 ): string {
-  const base = `https://handle.dangvietanh.com/tts_proxy?text=${encodeURIComponent(
+  const base = `https://balancing.dangvietanh.com/tts_proxy?text=${encodeURIComponent(
     text
   )}&tl=${encodeURIComponent(lang || 'vi')}&speed=${speed}&voice_gd=${encodeURIComponent(
     voiceGd

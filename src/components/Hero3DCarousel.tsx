@@ -355,6 +355,7 @@ export function Hero3DCarousel({
       titleDot: computeTitleDot(activeItem),
       isTvSeries: activeItem.is_tvseries,
       serverEpisodeStatus: activeItem.server_episode_status,
+      fallbackUrl: activeItem.url_trailer_fallback,
       signal: abortCtrl.signal,
     });
 

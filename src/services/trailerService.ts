@@ -104,13 +104,25 @@ export async function resolvePlayableTrailer(
   }
 
   let candidateFallback = String(fallbackUrl || '').trim();
-  if (!candidateFallback && cleanDot) {
-    const isSeries = typeof isTvSeries === 'boolean' ? isTvSeries : Number(isTvSeries) === 1;
-    const fallbackCode = isSeries ? `${cleanDot}.Tập.01` : cleanDot;
-    candidateFallback = `https://balancing.dangvietanh.com/index_remote?code=${encodeURIComponent(fallbackCode)}`;
-  }
-
   if (!candidateFallback) return null;
+
+  // Guard against double-encoded or partially unencoded worker filenames
+  const workerMatch = candidateFallback.match(/^(https:\/\/dangvietanh2?\.svankrlov3r2001\.workers\.dev\/0:\/movie\/[BL]\/)(.+)$/i);
+  if (workerMatch) {
+    let rawFile = workerMatch[2];
+    for (let pass = 0; pass < 2; pass++) {
+      try {
+        const decoded = decodeURIComponent(rawFile);
+        if (decoded === rawFile) break;
+        rawFile = decoded;
+        if (!rawFile.includes('%')) break;
+      } catch {
+        break;
+      }
+    }
+    const cleanFile = typeof rawFile.normalize === 'function' ? rawFile.normalize('NFC') : rawFile;
+    candidateFallback = `${workerMatch[1]}${encodeURIComponent(cleanFile)}`;
+  }
 
   try {
     const headRes = await fetchWithTimeoutAndSignal(
@@ -119,7 +131,7 @@ export async function resolvePlayableTrailer(
       Math.min(timeoutMs, 4000),
       signal
     );
-    if (headRes.ok) {
+    if (headRes.ok || headRes.status === 206) {
       return { uri: candidateFallback, contentType: 'progressive' };
     }
   } catch {
