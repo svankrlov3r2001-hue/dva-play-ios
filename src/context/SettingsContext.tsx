@@ -120,6 +120,7 @@ interface SettingsContextValue {
   ) => void;
   updateAudioEqBand: (presetId: AudioPresetId, bandIndex: number, dbValue: number) => void;
   resetAudioPreset: (presetId: AudioPresetId) => Promise<void>;
+  resetAllSettings: () => Promise<void>;
 }
 
 const SettingsContext = createContext<SettingsContextValue>({
@@ -133,6 +134,7 @@ const SettingsContext = createContext<SettingsContextValue>({
   updateAudioEffectParam: () => {},
   updateAudioEqBand: () => {},
   resetAudioPreset: async () => {},
+  resetAllSettings: async () => {},
 });
 
 function syncDerivedContrastFields(
@@ -395,6 +397,15 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
     [persistNext]
   );
 
+  const resetAllSettings = useCallback(async () => {
+    const freshDefaults: AppSettings = {
+      ...DEFAULT_SETTINGS,
+      videoColorProfiles: cloneDefaultVideoColorProfiles(),
+      audioProfiles: cloneDefaultAudioProfiles(),
+    };
+    await persistNext(freshDefaults);
+  }, [persistNext]);
+
   return (
     <SettingsContext.Provider
       value={{
@@ -408,6 +419,7 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
         updateAudioEffectParam,
         updateAudioEqBand,
         resetAudioPreset,
+        resetAllSettings,
       }}
     >
       {children}

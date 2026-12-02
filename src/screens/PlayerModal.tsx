@@ -767,10 +767,10 @@ function PlayerModalSession({
   // Playback & timeline states
   const [isPlaying, setIsPlaying] = useState(false);
   const [isBuffering, setIsBuffering] = useState(true);
-  const [firstFrameReady, setFirstFrameReady] = useState(false);
-  const [renderSkeleton, setRenderSkeleton] = useState(true);
+  const [firstFrameReady, setFirstFrameReady] = useState(() => recoverySeekSec !== null);
+  const [renderSkeleton, setRenderSkeleton] = useState(() => recoverySeekSec === null);
   const skeletonOpacity = useRef(new Animated.Value(0)).current;
-  const playerRevealOpacity = useRef(new Animated.Value(0)).current;
+  const playerRevealOpacity = useRef(new Animated.Value(recoverySeekSec !== null ? 1 : 0)).current;
   const skeletonShownAtRef = useRef(0);
 
   const [currentTime, setCurrentTime] = useState(0);
@@ -863,6 +863,7 @@ function PlayerModalSession({
   const prevLockedRef = useRef(isLocked);
   const wasPlayingBeforeLockRef = useRef(false);
   const preBackgroundPlayingRef = useRef<boolean | null>(null);
+  const didEnterBackgroundRef = useRef(false);
   const winDimsRef = useRef({ width: winWidth, height: winHeight });
   winDimsRef.current = { width: winWidth, height: winHeight };
   const pipRestoreTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1956,13 +1957,21 @@ function PlayerModalSession({
       activeLoadedPreviewTagRef.current = '';
       preloadedNextRef.current = null;
       nextAutoSwitchTriggeredRef.current = false;
+      const isSilentEngineRecovery = recoverySeekRefLocal.current !== null;
       setPreloadState('idle');
       setNextCountdownSec(null);
       setSeekReturnSec(null);
-      setFirstFrameReady(false);
-      playerRevealOpacity.stopAnimation();
-      playerRevealOpacity.setValue(0);
-      setRenderSkeleton(true);
+      if (isSilentEngineRecovery) {
+        setFirstFrameReady(true);
+        playerRevealOpacity.stopAnimation();
+        playerRevealOpacity.setValue(1);
+        setRenderSkeleton(false);
+      } else {
+        setFirstFrameReady(false);
+        playerRevealOpacity.stopAnimation();
+        playerRevealOpacity.setValue(0);
+        setRenderSkeleton(true);
+      }
       setIsPlaying(false);
       setIsBuffering(true);
       lastTimeAdvanceRef.current = null;
@@ -3681,6 +3690,9 @@ function PlayerModalSession({
     const sub = AppState.addEventListener('change', (nextState) => {
       const p = getActivePlayer();
       if (nextState === 'background' || nextState === 'inactive') {
+        if (nextState === 'background') {
+          didEnterBackgroundRef.current = true;
+        }
         if (fgStallTimerRef.current) {
           clearTimeout(fgStallTimerRef.current);
           fgStallTimerRef.current = null;
@@ -3689,13 +3701,30 @@ function PlayerModalSession({
           preBackgroundPlayingRef.current = Boolean(p.playing) && !userExplicitlyPausedRef.current;
         }
         if (!userExplicitlyPausedRef.current) {
-          flushActivePlaybackSessionNow(true);
+          flushActivePlaybackSessionNow(nextState === 'background');
         }
-        void persistCurrentProgress(true);
+        if (nextState === 'background') {
+          void persistCurrentProgress(true);
+        }
       } else if (nextState === 'active') {
         const prevPlay = preBackgroundPlayingRef.current;
+        const cameFromRealBackground = didEnterBackgroundRef.current;
         preBackgroundPlayingRef.current = null;
+        didEnterBackgroundRef.current = false;
         if (isLockedRef.current || isInPipRef.current || unlockingScreenRef.current) return;
+
+        // Transient system overlays (Control Center, Notification Center, Face ID prompt) only trigger
+        // 'inactive' -> 'active'. Do NOT run destructive loopback socket checks or forced stream reloads!
+        if (!cameFromRealBackground) {
+          if (p.status === 'error') {
+            void recoverForegroundPlaybackIfNeeded(false);
+          } else if ((prevPlay || !userExplicitlyPausedRef.current) && !p.playing) {
+            try {
+              p.play();
+            } catch {}
+          }
+          return;
+        }
 
         void recoverForegroundPlaybackIfNeeded(false);
         if (prevPlay || !userExplicitlyPausedRef.current) {
@@ -3713,10 +3742,14 @@ function PlayerModalSession({
               return;
             }
             const advanced = Math.abs(currentTimeRef.current - snapshotPos);
-            if (advanced < 0.35 && (!p.playing || p.status === 'loading')) {
+            if (advanced < 0.35 && p.status === 'error') {
               void recoverForegroundPlaybackIfNeeded(true);
+            } else if (advanced < 0.35 && !p.playing) {
+              try {
+                p.play();
+              } catch {}
             }
-          }, 3600);
+          }, 4200);
         }
       }
     });
@@ -5037,7 +5070,15 @@ function PlayerModalSession({
             allowsPictureInPicture={activeLayer === 'A' && settings.pipEnabled}
             startsPictureInPictureAutomatically={activeLayer === 'A' && settings.pipEnabled}
             {...({
-              contrastEnhance: isContrastActive && (activeLayer === 'A' || transitionTopLayer !== null),
+              contrastEnhance:
+                isContrastActive && (activeLayer === 'A' || transitionTopLayer === 'A'),
+              contrastPrewarm:
+                isContrastActive &&
+                activeLayer !== 'A' &&
+                transitionTopLayer === null &&
+                preloadState === 'ready',
+              contrastLowFps:
+                isContrastActive && transitionTopLayer === 'A' && activeLayer !== 'A',
               contrastPreset: contrastPresetProp,
               pipSubLang: pipSubLangProp,
               pipSubCuesJson,
@@ -5050,6 +5091,8 @@ function PlayerModalSession({
             onPictureInPictureStop={() => {
               if (activeLayerRef.current !== 'A') return;
               setIsInPip(false);
+              setFirstFrameReady(true);
+              setRenderSkeleton(false);
               scheduleLandscapeRestoreAfterPip();
             }}
           />
@@ -5076,7 +5119,15 @@ function PlayerModalSession({
             allowsPictureInPicture={activeLayer === 'B' && settings.pipEnabled}
             startsPictureInPictureAutomatically={activeLayer === 'B' && settings.pipEnabled}
             {...({
-              contrastEnhance: isContrastActive && (activeLayer === 'B' || transitionTopLayer !== null),
+              contrastEnhance:
+                isContrastActive && (activeLayer === 'B' || transitionTopLayer === 'B'),
+              contrastPrewarm:
+                isContrastActive &&
+                activeLayer !== 'B' &&
+                transitionTopLayer === null &&
+                preloadState === 'ready',
+              contrastLowFps:
+                isContrastActive && transitionTopLayer === 'B' && activeLayer !== 'B',
               contrastPreset: contrastPresetProp,
               pipSubLang: pipSubLangProp,
               pipSubCuesJson,
@@ -5089,6 +5140,8 @@ function PlayerModalSession({
             onPictureInPictureStop={() => {
               if (activeLayerRef.current !== 'B') return;
               setIsInPip(false);
+              setFirstFrameReady(true);
+              setRenderSkeleton(false);
               scheduleLandscapeRestoreAfterPip();
             }}
           />

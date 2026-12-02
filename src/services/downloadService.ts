@@ -2739,13 +2739,26 @@ export async function cancelOfflineDownload(id: string): Promise<void> {
 }
 
 export async function clearAllOfflineDownloads(): Promise<void> {
+  await clearAllOfflineDownloadsWithStats();
+}
+
+export async function clearAllOfflineDownloadsWithStats(): Promise<{
+  deletedItems: number;
+  freedBytes: number;
+}> {
   await loadOfflineDownloads();
+  const deletedItems = cachedItems.length;
+  const freedBytes = cachedItems.reduce(
+    (sum, it) => sum + Math.max(0, Number(it.size_bytes || 0)),
+    0
+  );
   pendingFollowUpByParentId.clear();
   downloadQueue.length = 0;
   currentItemPrewarmGateOpen = false;
   abortActivePrewarm();
   prewarmedItemIds.clear();
   prewarmCooldownUntil.clear();
+  movieMetaCache.clear();
   for (const [, ctrl] of activeControllers) {
     ctrl.abort();
   }
@@ -2765,6 +2778,192 @@ export async function clearAllOfflineDownloads(): Promise<void> {
   } catch {}
   await persistIndex([]);
   syncBackgroundDownloadGuard();
+  return { deletedItems, freedBytes };
+}
+
+export interface OfflineSubtitleRefreshStats {
+  totalOfflineItems: number;
+  deletedSubtitleFiles: number;
+  freedBytes: number;
+  updatedItems: number;
+  downloadedSubtitleFiles: number;
+  skippedOfflineNoNetwork: boolean;
+}
+
+export async function refreshAllOfflineSubtitles(
+  onProgress?: (info: {
+    phase: 'deleting' | 'updating';
+    current: number;
+    total: number;
+    itemTitle?: string;
+  }) => void
+): Promise<OfflineSubtitleRefreshStats> {
+  await loadOfflineDownloads();
+  const completedItems = cachedItems.filter((it) => it.status === 'completed');
+  let deletedSubtitleFiles = 0;
+  let freedBytes = 0;
+
+  // Phase 1: Purge all existing offline subtitle (.vtt) files on disk & clear subtitle refs
+  try {
+    const rootInfo = await FileSystem.getInfoAsync(OFFLINE_DIR);
+    if (rootInfo.exists) {
+      const entries = await FileSystem.readDirectoryAsync(OFFLINE_DIR).catch(() => [] as string[]);
+      const totalDirs = Math.max(1, entries.length);
+      for (let i = 0; i < entries.length; i++) {
+        const subDirName = entries[i];
+        if (!subDirName || subDirName === 'meta') continue;
+        const folderUri = `${OFFLINE_DIR}${subDirName}/`;
+        const files = await FileSystem.readDirectoryAsync(folderUri).catch(() => [] as string[]);
+        for (const fName of files) {
+          if (/\.vtt$/i.test(fName)) {
+            const fUri = `${folderUri}${fName}`;
+            try {
+              const fInfo = await FileSystem.getInfoAsync(fUri);
+              if (fInfo.exists) {
+                if ('size' in fInfo && typeof fInfo.size === 'number') {
+                  freedBytes += Math.max(0, fInfo.size);
+                }
+                await FileSystem.deleteAsync(fUri, { idempotent: true });
+                deletedSubtitleFiles++;
+              }
+            } catch {}
+          }
+        }
+        onProgress?.({
+          phase: 'deleting',
+          current: i + 1,
+          total: totalDirs,
+        });
+      }
+    }
+  } catch {}
+
+  if (cachedItems.some((it) => (it.subtitles?.length || 0) > 0)) {
+    cachedItems = cachedItems.map((it) => ({ ...it, subtitles: [] }));
+    await persistIndex(cachedItems);
+  }
+
+  if (completedItems.length === 0) {
+    return {
+      totalOfflineItems: 0,
+      deletedSubtitleFiles,
+      freedBytes,
+      updatedItems: 0,
+      downloadedSubtitleFiles: 0,
+      skippedOfflineNoNetwork: false,
+    };
+  }
+
+  // Phase 2: Re-download fresh cache-busted subtitles for every completed offline movie/episode
+  const isOnline = await probeConnectivity(2800).catch(() => false);
+  if (!isOnline) {
+    return {
+      totalOfflineItems: completedItems.length,
+      deletedSubtitleFiles,
+      freedBytes,
+      updatedItems: 0,
+      downloadedSubtitleFiles: 0,
+      skippedOfflineNoNetwork: true,
+    };
+  }
+
+  let updatedItems = 0;
+  let downloadedSubtitleFiles = 0;
+  const cacheBust = Date.now();
+
+  for (let idx = 0; idx < completedItems.length; idx++) {
+    const item = completedItems[idx];
+    const displayTitle = item.episode_title
+      ? `${item.title} • ${item.episode_title}`
+      : item.title;
+    onProgress?.({
+      phase: 'updating',
+      current: idx + 1,
+      total: completedItems.length,
+      itemTitle: displayTitle,
+    });
+
+    const itemDir = `${OFFLINE_DIR}${item.id}/`;
+    await ensureDir(itemDir);
+
+    let resolvedData: StreamResolvedData | null = null;
+    if (item.stream_code) {
+      resolvedData = await resolveStreamApi(item.stream_code, item.videos_id).catch(() => null);
+    }
+    const sfk = resolvedData?.server_file_key || item.server_file_key || '';
+    const subCandidates: StreamSubtitle[] = [];
+    if (resolvedData?.subtitles && resolvedData.subtitles.length > 0) {
+      subCandidates.push(...resolvedData.subtitles);
+    }
+    if (sfk) {
+      const { vnUrl, enUrl } = buildSubtitleUrls(sfk);
+      if (vnUrl && !subCandidates.some((s) => s.lang === 'vi' || s.lang === 'vn')) {
+        subCandidates.push({ label: 'Tiếng Việt', url: vnUrl, lang: 'vi' });
+      }
+      if (enUrl && !subCandidates.some((s) => s.lang === 'en')) {
+        subCandidates.push({ label: 'English', url: enUrl, lang: 'en' });
+      }
+    }
+
+    const freshTracks: OfflineSubtitleTrack[] = [];
+    const seenLangs = new Set<string>();
+    for (const sub of subCandidates) {
+      if (!sub?.url) continue;
+      const normLang = sub.lang === 'vn' ? 'vi' : sub.lang || 'vi';
+      if (seenLangs.has(normLang)) continue;
+      const relPath = `${item.id}/sub_${normLang}.vtt`;
+      const destUri = `${OFFLINE_DIR}${relPath}`;
+      const bustedUrl = `${sub.url}${sub.url.includes('?') ? '&' : '?'}_r=${cacheBust}`;
+      try {
+        const res = await FileSystem.downloadAsync(bustedUrl, destUri, {
+          sessionType: FileSystem.FileSystemSessionType.FOREGROUND,
+        });
+        if (res && res.status < 400) {
+          const content = await FileSystem.readAsStringAsync(destUri);
+          if (content && (content.includes('WEBVTT') || content.includes('-->'))) {
+            seenLangs.add(normLang);
+            downloadedSubtitleFiles++;
+            freshTracks.push({
+              lang: normLang,
+              label: sub.label || (normLang === 'en' ? 'English' : 'Tiếng Việt'),
+              local_uri: destUri,
+              relative_path: relPath,
+            });
+          } else {
+            await FileSystem.deleteAsync(destUri, { idempotent: true }).catch(() => {});
+          }
+        } else {
+          await FileSystem.deleteAsync(destUri, { idempotent: true }).catch(() => {});
+        }
+      } catch {
+        await FileSystem.deleteAsync(destUri, { idempotent: true }).catch(() => {});
+      }
+    }
+
+    if (freshTracks.length > 0 || (sfk && sfk !== item.server_file_key)) {
+      if (freshTracks.length > 0) updatedItems++;
+      cachedItems = cachedItems.map((it) =>
+        it.id === item.id
+          ? {
+              ...it,
+              server_file_key: sfk || it.server_file_key,
+              subtitles: freshTracks,
+            }
+          : it
+      );
+    }
+  }
+
+  await persistIndex(cachedItems);
+
+  return {
+    totalOfflineItems: completedItems.length,
+    deletedSubtitleFiles,
+    freedBytes,
+    updatedItems,
+    downloadedSubtitleFiles,
+    skippedOfflineNoNetwork: false,
+  };
 }
 
 const lastResumeDiskFlushById = new Map<string, number>();

@@ -19,6 +19,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AmbientAppBackground } from '../components/AmbientAppBackground';
 import { showAppAlert } from '../components/AppAlertModal';
+import { AppResetModal } from '../components/AppResetModal';
 import { AppUpdateModal } from '../components/AppUpdateModal';
 import { BouncyButton } from '../components/BouncyButton';
 import { GlassSurface } from '../components/GlassSurface';
@@ -140,6 +141,7 @@ export function AccountSettingsScreen({
   const [directUpdateOpen, setDirectUpdateOpen] = useState(false);
   const [directPageUrl, setDirectPageUrl] = useState<string | null>(null);
   const [changelogOpen, setChangelogOpen] = useState(false);
+  const [resetModalOpen, setResetModalOpen] = useState(false);
   const [proxyCfg, setProxyCfg] = useState<ProxyRuntimeConfig>(() => getProxyConfig());
   const [proxyPresets, setProxyPresets] = useState<ProxyPreset[]>([
     { id: 'hanoi', name: 'Server Hà Nội', region: 'Hà Nội, Việt Nam', managed: true },
@@ -334,6 +336,7 @@ export function AccountSettingsScreen({
       }).start();
     } else {
       setDirectUpdateOpen(false);
+      setResetModalOpen(false);
       enterAnim.stopAnimation();
       enterAnim.setValue(0);
     }
@@ -1810,6 +1813,28 @@ export function AccountSettingsScreen({
               )}
             </View>
           ) : null}
+
+          <View style={styles.insetDivider} />
+          <BouncyButton
+            bounciness="gentle"
+            activeOpacity={0.78}
+            style={styles.navRow}
+            onPress={() => {
+              Haptics.selectionAsync();
+              setResetModalOpen(true);
+            }}
+          >
+            <View style={[styles.iosBadge, { backgroundColor: '#FF9F0A' }]}>
+              <Ionicons name="refresh-circle" size={17} color="#FFFFFF" />
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.settingLabel}>Đặt lại ứng dụng Đặng Việt Anh</Text>
+              <Text style={styles.settingDesc}>
+                Dọn sạch bộ nhớ đệm, làm mới phụ đề ngoại tuyến • Giữ nguyên đăng nhập
+              </Text>
+            </View>
+            <Feather name="chevron-right" size={17} color="rgba(255,255,255,0.38)" />
+          </BouncyButton>
         </GlassSurface>
 
         {/* Sign Out Action Card */}
@@ -1826,6 +1851,27 @@ export function AccountSettingsScreen({
         manifest={manifest}
         directPageUrl={directPageUrl}
         onDismiss={() => setDirectUpdateOpen(false)}
+      />
+
+      <AppResetModal
+        visible={resetModalOpen}
+        offlineCount={offlineItems.length}
+        offlineBytes={totalBytes}
+        accountName={user?.name || user?.email || undefined}
+        onClose={() => setResetModalOpen(false)}
+        onResetCompleted={() => {
+          setProxyStatusMsg(null);
+          loadOfflineDownloads()
+            .then(setOfflineItems)
+            .catch(() => {});
+          FileSystem.getFreeDiskStorageAsync()
+            .then((freeBytes) => {
+              if (typeof freeBytes === 'number' && Number.isFinite(freeBytes) && freeBytes >= 0) {
+                setFreeDiskBytes(freeBytes);
+              }
+            })
+            .catch(() => {});
+        }}
       />
     </Animated.View>
   );

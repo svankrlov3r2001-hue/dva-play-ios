@@ -22,6 +22,8 @@ interface DvaNativeMediaServerBridge {
   dvaGetMovieNotificationLastId?: () => number;
   dvaConsumePendingNotificationTap?: () => string;
   dvaOpenAppNotificationSettings?: () => boolean;
+  dvaClearPipSubtitleCaches?: () => number;
+  dvaClearNativeCaches?: () => Promise<number>;
 }
 
 export interface NativeNetworkInfo {
@@ -340,14 +342,39 @@ export function openNativeAppNotificationSettings(): boolean {
   }
 }
 
+export function clearNativePipSubtitleCaches(): number {
+  const bridge = getNativeMediaBridge();
+  if (!bridge || typeof bridge.dvaClearPipSubtitleCaches !== 'function') {
+    return 0;
+  }
+  try {
+    return Math.max(0, Number(bridge.dvaClearPipSubtitleCaches()) || 0);
+  } catch {
+    return 0;
+  }
+}
+
+export async function clearAllNativeCaches(): Promise<number> {
+  const bridge = getNativeMediaBridge();
+  if (!bridge || typeof bridge.dvaClearNativeCaches !== 'function') {
+    return clearNativePipSubtitleCaches();
+  }
+  try {
+    const freed = await bridge.dvaClearNativeCaches();
+    return Math.max(0, Number(freed) || 0);
+  } catch {
+    return clearNativePipSubtitleCaches();
+  }
+}
+
 export function getCachedOfflineMediaServerPort(): number {
   return cachedPort;
 }
 
-async function pingLocalMediaServer(port: number): Promise<boolean> {
+async function pingLocalMediaServer(port: number, timeoutMs = 3200): Promise<boolean> {
   if (!port || port <= 0) return false;
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 1200);
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     const res = await fetch(`http://127.0.0.1:${port}/hls-pip/ping`, {
       method: 'GET',
@@ -439,11 +466,28 @@ export async function ensureOfflineMediaServer(rootDirUri: string): Promise<numb
         } catch {}
       }
       if (candidatePort > 0 && (!previousRoot || previousRoot === rootDirUri)) {
-        const alive = await pingLocalMediaServer(candidatePort);
+        const alive = await pingLocalMediaServer(candidatePort, 3200);
         if (alive) {
           cachedPort = candidatePort;
           return cachedPort;
         }
+        // Re-verify native kernel socket health before ever forcing a destructive rebind,
+        // preventing false-positive port kills when JS fetch wakes up slowly from Control Center / Face ID.
+        try {
+          const verifiedNativePort = await bridge.dvaGetOfflineMediaServerPort();
+          if (
+            typeof verifiedNativePort === 'number' &&
+            verifiedNativePort > 0 &&
+            verifiedNativePort <= 65535
+          ) {
+            const normalizedPort = Math.trunc(verifiedNativePort);
+            const secondAlive = await pingLocalMediaServer(normalizedPort, 3500);
+            if (secondAlive || normalizedPort === candidatePort) {
+              cachedPort = normalizedPort;
+              return cachedPort;
+            }
+          }
+        } catch {}
         if (typeof bridge.dvaRestartOfflineMediaServer === 'function') {
           const restartedPort = await bridge.dvaRestartOfflineMediaServer(rootDirUri);
           if (typeof restartedPort === 'number' && restartedPort > 0 && restartedPort <= 65535) {

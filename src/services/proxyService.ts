@@ -597,3 +597,14 @@ export function isProxyActiveForConfig(cfg: ProxyRuntimeConfig = currentProxyCon
   }
   return Boolean(normalizeCustomProxyInput(cfg.customHost, cfg.customPort));
 }
+
+export async function resetProxyToFactoryAsync(): Promise<void> {
+  await clearNativeProxy();
+  managedPresetCache.clear();
+  currentProxyConfig = {
+    ...DEFAULT_PROXY_CONFIG,
+    revision: currentProxyConfig.revision + 1,
+  };
+  await SecureStore.deleteItemAsync(PROXY_DRAFT_STORE_KEY).catch(() => {});
+  notifyListeners();
+}
