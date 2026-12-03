@@ -9,6 +9,7 @@ import {
   setApiAuthToken,
 } from '../services/api';
 import { loadProxyDraft, resetProxySession } from '../services/proxyService';
+import { clearUserScopedPageCache } from '../services/pageCacheService';
 import { SPLASH_MIN_DURATION_MS } from '../constants/config';
 import { AuthCookies, User } from '../types/models';
 import { useSettings } from './SettingsContext';
@@ -16,6 +17,26 @@ import { useSettings } from './SettingsContext';
 const KEY_TOKEN = 'dvaios_auth_token';
 const KEY_USER = 'dvaios_auth_user';
 const KEY_COOKIES = 'dvaios_auth_cookies';
+
+let pipBiometricBypassActive = false;
+let pipBiometricBypassGraceUntil = 0;
+
+/**
+ * Allows Picture-in-Picture sessions to bypass Face ID re-lock when backgrounding/locking.
+ */
+export function setFaceIdPipBypass(active: boolean, graceMs = 1800): void {
+  if (active) {
+    pipBiometricBypassActive = true;
+    pipBiometricBypassGraceUntil = 0;
+  } else {
+    pipBiometricBypassActive = false;
+    pipBiometricBypassGraceUntil = graceMs > 0 ? Date.now() + graceMs : 0;
+  }
+}
+
+export function isFaceIdPipBypassActive(): boolean {
+  return pipBiometricBypassActive || Date.now() < pipBiometricBypassGraceUntil;
+}
 
 interface AuthContextValue {
   user: User | null;
@@ -294,11 +315,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (Date.now() - lastUnlockAtRef.current < 1600) return;
 
       if (nextState === 'background') {
+        if (isFaceIdPipBypassActive()) {
+          backgroundedAtRef.current = 0;
+          return;
+        }
         backgroundedAtRef.current = Date.now();
         return;
       }
 
       if (nextState === 'active') {
+        if (isFaceIdPipBypassActive()) {
+          backgroundedAtRef.current = 0;
+          return;
+        }
         const bgAt = backgroundedAtRef.current;
         backgroundedAtRef.current = 0;
 
@@ -429,11 +458,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const logout = useCallback(async () => {
+    setFaceIdPipBypass(false, 0);
     setAuthTransition('logout');
     try {
       await Promise.all([
         (async () => {
           await resetProxySession().catch(() => {});
+          await clearUserScopedPageCache().catch(() => {});
           try {
             await logoutApi();
           } catch {}

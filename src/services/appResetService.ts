@@ -17,6 +17,7 @@ import { syncMovieNotificationsConfig } from './notificationService';
 import { resetProxyToFactoryAsync } from './proxyService';
 import { clearShortsCache } from './shortsService';
 import { clearImageCacheWithStats, setImageCacheAutoDeleteDays } from './imageCacheService';
+import { clearPageCacheWithStats, setPageCacheAutoDeleteDays } from './pageCacheService';
 
 export type AppResetMode = 'full_reset' | 'keep_offline' | 'subtitles_only';
 
@@ -215,15 +216,17 @@ export async function runAppResetFlow(opts: {
   );
   await clearShortsCache().catch(() => {});
   const imgCacheRes = await clearImageCacheWithStats().catch(() => ({ deletedCount: 0, freedBytes: 0 }));
+  const pageCacheRes = await clearPageCacheWithStats().catch(() => ({ deletedCount: 0, freedBytes: 0 }));
   const ttsBytes = await purgeCacheSubdirectory('dva_tts');
   const nativeBytes = await clearAllNativeCaches();
   const looseBytes = await sweepLooseTempFilesInCacheRoot();
-  const systemCacheFreed = shortsBytes + imgCacheRes.freedBytes + ttsBytes + nativeBytes + looseBytes;
+  const systemCacheFreed =
+    shortsBytes + imgCacheRes.freedBytes + pageCacheRes.freedBytes + ttsBytes + nativeBytes + looseBytes;
   totalFreedBytes += systemCacheFreed;
 
   entries.push({
     id: 'system_cache',
-    label: 'Bộ nhớ đệm trình phát & hình ảnh',
+    label: 'Bộ nhớ đệm ứng dụng & hình ảnh',
     detail: formatCleanedSizeBadge(systemCacheFreed),
     tone: 'cleaned',
   });
@@ -312,6 +315,7 @@ export async function runAppResetFlow(opts: {
     downloadNotifyEnabled: DEFAULT_SETTINGS.offlineDownloadNotifyEnabled,
   });
   void setImageCacheAutoDeleteDays(DEFAULT_SETTINGS.imageCacheAutoDeleteDays);
+  void setPageCacheAutoDeleteDays(DEFAULT_SETTINGS.imageCacheAutoDeleteDays);
   syncMovieNotificationsConfig(DEFAULT_SETTINGS.movieNotificationsEnabled);
 
   entries.push({

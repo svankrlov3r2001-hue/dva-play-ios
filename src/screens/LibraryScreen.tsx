@@ -20,11 +20,13 @@ import { GlassSurface } from '../components/GlassSurface';
 import { CachedImage } from '../components/LazyImage';
 import { LibrarySegmentBar } from '../components/LibrarySegmentBar';
 import { MovieCard } from '../components/MovieCard';
+import { BouncyDiffItem, useListDiffTransition } from '../components/BouncyDiffMotion';
 import { SkeletonCrossfade } from '../components/SkeletonCrossfade';
 import { ExploreGridSkeleton } from '../components/SkeletonLoaders';
 import { COLORS, RADII } from '../constants/config';
 import { useSettings } from '../context/SettingsContext';
 import { deleteWatchedMovieApi, fetchLibraryApi } from '../services/api';
+import { getCachedPageSync, setCachedPage } from '../services/pageCacheService';
 import {
   cancelOfflineDownload,
   extractEpisodeNumberFromName,
@@ -146,16 +148,32 @@ export function LibraryScreen({
   const portraitWidth = Math.min(winWidth, winHeight);
   const gridCardWidth = Math.floor((portraitWidth - 32 - 20) / 3);
 
+  const initialLibCache = !offlineOnlyMode
+    ? getCachedPageSync<{ wishlist: MovieItem[]; watched: MovieItem[] }>('library:main')
+    : null;
   const [tab, setTab] = useState<'wishlist' | 'watched' | 'offline'>(
     offlineOnlyMode ? 'offline' : 'wishlist'
   );
-  const [wishlist, setWishlist] = useState<MovieItem[]>([]);
-  const [watched, setWatched] = useState<MovieItem[]>([]);
+  const [wishlist, setWishlist] = useState<MovieItem[]>(
+    () => initialLibCache?.data.wishlist || []
+  );
+  const [watched, setWatched] = useState<MovieItem[]>(
+    () => initialLibCache?.data.watched || []
+  );
   const [offlineItems, setOfflineItems] = useState<OfflineDownloadItem[]>([]);
-  const [loading, setLoading] = useState(!offlineOnlyMode);
+  const [loading, setLoading] = useState(!offlineOnlyMode && !initialLibCache);
   const [refreshing, setRefreshing] = useState(false);
   const [networkRestored, setNetworkRestored] = useState(false);
   const lastWatchRevRef = useRef(watchProgressRevision);
+
+  const wishlistDiff = useListDiffTransition(
+    wishlist.map((m) => String(m.videos_id)),
+    'lib_wish'
+  );
+  const watchedDiff = useListDiffTransition(
+    watched.map((m) => String(m.videos_id)),
+    'lib_watched'
+  );
 
   const activeTab = offlineOnlyMode ? 'offline' : tab;
 
@@ -166,14 +184,29 @@ export function LibraryScreen({
         setRefreshing(false);
         return;
       }
-      if (!silent) {
+      const cached = !isRefresh && !silent
+        ? getCachedPageSync<{ wishlist: MovieItem[]; watched: MovieItem[] }>('library:main')
+        : null;
+      if (cached?.data) {
+        setWishlist(cached.data.wishlist || []);
+        setWatched(cached.data.watched || []);
+        setLoading(false);
+        setRefreshing(false);
+      } else if (!silent) {
         if (isRefresh) setRefreshing(true);
         else setLoading(true);
       }
       try {
         const res = await fetchLibraryApi();
-        setWishlist(res.wishlist || []);
-        setWatched(res.watched || []);
+        const nextWish = res.wishlist || [];
+        const nextWatched = res.watched || [];
+        setWishlist(nextWish);
+        setWatched(nextWatched);
+        void setCachedPage(
+          'library:main',
+          { wishlist: nextWish, watched: nextWatched },
+          { userScoped: true }
+        );
       } catch (err) {
         if (isNetworkError(err)) {
           void reportNetworkFailure();
@@ -238,7 +271,15 @@ export function LibraryScreen({
           onPress: async () => {
             try {
               await deleteWatchedMovieApi(item.videos_id);
-              setWatched((prev) => prev.filter((w) => w.videos_id !== item.videos_id));
+              setWatched((prev) => {
+                const nextWatched = prev.filter((w) => w.videos_id !== item.videos_id);
+                void setCachedPage(
+                  'library:main',
+                  { wishlist, watched: nextWatched },
+                  { userScoped: true }
+                );
+                return nextWatched;
+              });
             } catch {}
           },
         },
@@ -700,10 +741,18 @@ export function LibraryScreen({
                 paddingTop: 14,
                 paddingBottom: insets.bottom + 110,
               }}
-              renderItem={({ item }) => (
-                <View style={{ marginBottom: 16 }}>
+              renderItem={({ item, index }) => (
+                <BouncyDiffItem
+                  itemId={String(item.videos_id)}
+                  diff={wishlistDiff}
+                  numColumns={3}
+                  stepX={gridCardWidth + 10}
+                  stepY={Math.round(gridCardWidth * 1.48) + 56}
+                  index={index}
+                  style={{ marginBottom: 16 }}
+                >
                   <MovieCard item={item} layout="grid" width={gridCardWidth} onPress={onOpenPreview} />
-                </View>
+                </BouncyDiffItem>
               )}
               ListEmptyComponent={
                 <View style={styles.emptyBox}>
@@ -735,8 +784,16 @@ export function LibraryScreen({
                 paddingTop: 14,
                 paddingBottom: insets.bottom + 110,
               }}
-              renderItem={({ item }) => (
-                <View style={{ marginBottom: 16 }}>
+              renderItem={({ item, index }) => (
+                <BouncyDiffItem
+                  itemId={String(item.videos_id)}
+                  diff={watchedDiff}
+                  numColumns={3}
+                  stepX={gridCardWidth + 10}
+                  stepY={Math.round(gridCardWidth * 1.48) + 56}
+                  index={index}
+                  style={{ marginBottom: 16 }}
+                >
                   <MovieCard
                     item={item}
                     layout="grid"
@@ -744,7 +801,7 @@ export function LibraryScreen({
                     onPress={onOpenPreview}
                     onRemoveWatched={handleRemoveWatched}
                   />
-                </View>
+                </BouncyDiffItem>
               )}
               ListEmptyComponent={
                 <View style={styles.emptyBox}>

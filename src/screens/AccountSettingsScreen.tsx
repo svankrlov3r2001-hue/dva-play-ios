@@ -79,6 +79,13 @@ import {
   subscribeImageCacheStats,
 } from '../services/imageCacheService';
 import {
+  clearPageCacheWithStats,
+  getPageCacheStats,
+  PageCacheStats,
+  setPageCacheAutoDeleteDays,
+  subscribePageCacheStats,
+} from '../services/pageCacheService';
+import {
   applyOtaReloadNow,
   checkAndFetchOtaCombinedAsync,
   getDirectInstallFallbackUrl,
@@ -178,6 +185,7 @@ export function AccountSettingsScreen({
   const [passkeyBusy, setPasskeyBusy] = useState(false);
   const [testingMovieNotif, setTestingMovieNotif] = useState(false);
   const [imageCacheStats, setImageCacheStats] = useState<ImageCacheStats>({ count: 0, totalBytes: 0 });
+  const [pageCacheStats, setPageCacheStats] = useState<PageCacheStats>({ count: 0, totalBytes: 0 });
   const enterAnim = useRef(new Animated.Value(0)).current;
 
   const ensureNotificationPermission = useCallback(async (): Promise<boolean> => {
@@ -344,8 +352,10 @@ export function AccountSettingsScreen({
 
   useEffect(() => {
     const unsubImg = subscribeImageCacheStats(setImageCacheStats);
+    const unsubPage = subscribePageCacheStats(setPageCacheStats);
     if (visible) {
       getImageCacheStats().then(setImageCacheStats).catch(() => {});
+      getPageCacheStats().then(setPageCacheStats).catch(() => {});
       enterAnim.setValue(0);
       Animated.timing(enterAnim, {
         toValue: 1,
@@ -359,7 +369,10 @@ export function AccountSettingsScreen({
       enterAnim.stopAnimation();
       enterAnim.setValue(0);
     }
-    return unsubImg;
+    return () => {
+      unsubImg();
+      unsubPage();
+    };
   }, [visible, enterAnim]);
 
   useEffect(() => {
@@ -756,12 +769,16 @@ export function AccountSettingsScreen({
     ]);
   };
 
+  const totalCacheBytes = imageCacheStats.totalBytes + pageCacheStats.totalBytes;
+  const hasAnyCache =
+    imageCacheStats.count > 0 || pageCacheStats.count > 0 || totalCacheBytes > 0;
+
   const handleClearImageCache = () => {
-    if (imageCacheStats.count === 0 && imageCacheStats.totalBytes === 0) return;
-    const sizeText = formatBytes(imageCacheStats.totalBytes);
+    if (!hasAnyCache) return;
+    const sizeText = formatBytes(totalCacheBytes);
     showAppAlert(
-      'Dọn sạch bộ nhớ đệm ảnh?',
-      `Toàn bộ ${imageCacheStats.count} ảnh bìa phim (${sizeText}) đã lưu tạm sẽ bị xóa để giải phóng dung lượng. Ảnh mới sẽ tự động lưu lại khi bạn lướt xem phim.`,
+      'Dọn sạch bộ nhớ đệm?',
+      `Toàn bộ ${imageCacheStats.count} ảnh bìa và ${pageCacheStats.count} dữ liệu trang (${sizeText}) đã lưu tạm sẽ bị xóa để giải phóng dung lượng. Nội dung mới sẽ tự động lưu lại khi bạn lướt xem phim.`,
       [
         { text: 'Hủy', style: 'cancel' },
         {
@@ -769,9 +786,13 @@ export function AccountSettingsScreen({
           style: 'destructive',
           onPress: () => {
             Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-            clearImageCacheWithStats()
+            Promise.all([
+              clearImageCacheWithStats().catch(() => {}),
+              clearPageCacheWithStats().catch(() => {}),
+            ])
               .then(() => {
                 setImageCacheStats({ count: 0, totalBytes: 0 });
+                setPageCacheStats({ count: 0, totalBytes: 0 });
               })
               .catch(() => {});
           },
@@ -1147,23 +1168,23 @@ export function AccountSettingsScreen({
           <View style={styles.groupedColumnRow}>
             <View style={styles.storageTopRow}>
               <View style={[styles.iosBadge, { backgroundColor: '#EC4899' }]}>
-                <Ionicons name="images" size={16} color="#FFFFFF" />
+                <Ionicons name="layers" size={16} color="#FFFFFF" />
               </View>
               <View style={{ flex: 1 }}>
-                <Text style={styles.settingLabel}>Bộ nhớ đệm ảnh phim</Text>
+                <Text style={styles.settingLabel}>Bộ nhớ đệm</Text>
                 <Text style={styles.settingDesc}>
-                  {imageCacheStats.count > 0 || imageCacheStats.totalBytes > 0
-                    ? `${imageCacheStats.count} ảnh (ngang & dọc) • Đã dùng ${formatBytes(imageCacheStats.totalBytes)}`
-                    : 'Chưa có ảnh lưu tạm • Tự động lưu ảnh khi lướt xem'}
+                  {hasAnyCache
+                    ? `${imageCacheStats.count} ảnh • ${pageCacheStats.count} dữ liệu trang • Đã dùng ${formatBytes(totalCacheBytes)}`
+                    : 'Chưa có dữ liệu lưu tạm • Tự động lưu ảnh & nội dung khi lướt xem'}
                 </Text>
               </View>
               <BouncyButton
                 style={[
                   styles.cleanPillBtn,
-                  imageCacheStats.count === 0 && imageCacheStats.totalBytes === 0 && { opacity: 0.45 },
+                  !hasAnyCache && { opacity: 0.45 },
                 ]}
                 onPress={handleClearImageCache}
-                disabled={imageCacheStats.count === 0 && imageCacheStats.totalBytes === 0}
+                disabled={!hasAnyCache}
               >
                 <Text style={styles.cleanPillTxt}>Dọn sạch</Text>
               </BouncyButton>
@@ -1177,13 +1198,13 @@ export function AccountSettingsScreen({
                 <Ionicons name="time" size={15} color="#FFFFFF" />
               </View>
               <View style={{ flex: 1 }}>
-                <Text style={styles.settingLabel}>Tự động xóa ảnh không sử dụng</Text>
+                <Text style={styles.settingLabel}>Tự động dọn bộ nhớ đệm</Text>
                 <Text style={styles.settingDesc}>
-                  {`Tự động xóa ảnh sau ${
+                  {`Tự động xóa ảnh & dữ liệu sau ${
                     IMAGE_CACHE_DAY_OPTIONS.find(
                       (d) => d.days === (settings.imageCacheAutoDeleteDays || 3)
                     )?.label || `${settings.imageCacheAutoDeleteDays || 3} ngày`
-                  } không dùng để nhường chỗ cho ảnh mới`}
+                  } không dùng để nhường chỗ cho nội dung mới`}
                 </Text>
               </View>
               <Text style={styles.rightValuePill}>
@@ -1208,6 +1229,7 @@ export function AccountSettingsScreen({
                       Haptics.selectionAsync();
                       void updateSetting('imageCacheAutoDeleteDays', opt.days);
                       void setImageCacheAutoDeleteDays(opt.days);
+                      void setPageCacheAutoDeleteDays(opt.days);
                     }}
                   >
                     <Text style={[styles.chipPillTxt, active && styles.chipPillTxtActive]}>
@@ -2503,6 +2525,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 11,
     color: '#FFFFFF',
     fontSize: 13,
+    letterSpacing: 0,
   },
   passwordInputWrap: {
     height: 38,
@@ -2519,6 +2542,7 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
     fontSize: 13,
     paddingVertical: 0,
+    letterSpacing: 0,
   },
   proxyFooterRow: {
     marginLeft: 42,

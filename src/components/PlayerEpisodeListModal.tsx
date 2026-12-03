@@ -15,12 +15,27 @@ import * as Haptics from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AppAlertInlineHost } from './AppAlertModal';
 import { BouncyButton } from './BouncyButton';
+import {
+  AnimatedProgressBar,
+  BouncyDiffItem,
+  useListDiffTransition,
+} from './BouncyDiffMotion';
 import { GlassSurface, WaterDropPopupView } from './GlassSurface';
 import { CachedImage } from './LazyImage';
 import { SkeletonCrossfade } from './SkeletonCrossfade';
 import { EpisodeGridSkeleton } from './SkeletonLoaders';
 import { COLORS } from '../constants/config';
+import { getCachedPageSync, setCachedPage } from '../services/pageCacheService';
 import { EpisodeItem, OfflineDownloadItem, SeasonItem } from '../types/models';
+
+interface EpisodeListCachePayload {
+  episodes: ApiEpisodeItem[];
+  seasons: ApiSeasonItem[];
+  selectedSeasonId: string | null;
+  watchingSeasonId: string | null;
+  headerTitle: string;
+  resolvedPoster: string;
+}
 
 const API_URL = 'https://api.dangvietanh.com/api/get_episode_list_api';
 const IMAGE_BASE_URL = 'https://image.s1dangvietanh.io.vn/image.php';
@@ -199,14 +214,11 @@ function EpisodeCardThumb({
       ) : null}
 
       {percentWatched > 0 ? (
-        <View style={styles.cardProgTrack}>
-          <View
-            style={[
-              styles.cardProgFill,
-              { width: `${Math.min(100, Math.max(4, percentWatched))}%` },
-            ]}
-          />
-        </View>
+        <AnimatedProgressBar
+          percent={percentWatched}
+          trackStyle={styles.cardProgTrack}
+          fillStyle={styles.cardProgFill}
+        />
       ) : null}
     </View>
   );
@@ -246,6 +258,13 @@ export function PlayerEpisodeListModal({
   const [gridPaneWidth, setGridPaneWidth] = useState(0);
 
   const listRef = useRef<FlatList<ApiEpisodeItem> | null>(null);
+  const epReqSeqRef = useRef(0);
+  const autoScrolledStreamRef = useRef<string>('');
+
+  const epDiff = useListDiffTransition(
+    episodes.map((e) => e.stream_key),
+    `${movieTitle}_${selectedSeasonId || 'default'}`
+  );
 
   const seedFromFallback = useCallback(
     (targetSeasonId: string | null) => {
@@ -299,8 +318,34 @@ export function PlayerEpisodeListModal({
   );
 
   const loadEpisodes = useCallback(
-    async (targetSeasonId: string | null = null) => {
-      setLoading(true);
+    async (targetSeasonId: string | null = null, forceNetwork = false) => {
+      const seq = ++epReqSeqRef.current;
+      const cacheKey = `player_episodes:${userId || 0}:${(
+        serverMovieTitle ||
+        movieTitle ||
+        ''
+      )
+        .trim()
+        .toLowerCase()}:${targetSeasonId || 'default'}`;
+
+      const cached = !forceNetwork
+        ? getCachedPageSync<EpisodeListCachePayload>(cacheKey)
+        : null;
+      const hasCached = Boolean(cached?.data?.episodes && cached.data.episodes.length > 0);
+
+      if (hasCached && cached?.data) {
+        setEpisodes(cached.data.episodes);
+        setSeasons(cached.data.seasons || []);
+        setSelectedSeasonId(cached.data.selectedSeasonId ?? null);
+        setWatchingSeasonId(cached.data.watchingSeasonId ?? null);
+        if (cached.data.headerTitle) setHeaderTitle(cached.data.headerTitle);
+        if (cached.data.resolvedPoster) setResolvedPoster(cached.data.resolvedPoster);
+        setLoading(false);
+        setHasLoadedOnce(true);
+      } else {
+        setLoading(true);
+      }
+
       try {
         const form = new FormData();
         form.append('user_id', String(userId || ''));
@@ -324,29 +369,54 @@ export function PlayerEpisodeListModal({
             signal: controller.signal,
           });
           const json: any = await res.json();
+          if (epReqSeqRef.current !== seq) return;
           if (json?.status === 'success' && Array.isArray(json.data)) {
             const list: ApiEpisodeItem[] = json.data;
             const rawSeasons: ApiSeasonItem[] = Array.isArray(json.seasons) ? json.seasons : [];
             const sortedSeasons = [...rawSeasons].sort(
               (a, b) => getSeasonNumber(a) - getSeasonNumber(b)
             );
+            const nextSelSeason = json.current_season_id ? String(json.current_season_id) : null;
+            const nextWatchSeason = json.watching_season_id ? String(json.watching_season_id) : null;
+            const nextTitle = list[0]?.video_name || movieTitle;
+            const nextPoster = list[0]?.poster_url || posterUrl;
+
             setEpisodes(list);
             setSeasons(sortedSeasons);
-            setSelectedSeasonId(json.current_season_id ? String(json.current_season_id) : null);
-            setWatchingSeasonId(json.watching_season_id ? String(json.watching_season_id) : null);
+            setSelectedSeasonId(nextSelSeason);
+            setWatchingSeasonId(nextWatchSeason);
             if (list[0]?.video_name) setHeaderTitle(list[0].video_name);
             if (list[0]?.poster_url) setResolvedPoster(list[0].poster_url);
+
+            void setCachedPage<EpisodeListCachePayload>(
+              cacheKey,
+              {
+                episodes: list,
+                seasons: sortedSeasons,
+                selectedSeasonId: nextSelSeason,
+                watchingSeasonId: nextWatchSeason,
+                headerTitle: nextTitle,
+                resolvedPoster: nextPoster,
+              },
+              { userScoped: true }
+            );
             return;
           }
         } finally {
           clearTimeout(timer);
         }
-        seedFromFallback(targetSeasonId);
+        if (!hasCached) {
+          seedFromFallback(targetSeasonId);
+        }
       } catch {
-        seedFromFallback(targetSeasonId);
+        if (!hasCached) {
+          seedFromFallback(targetSeasonId);
+        }
       } finally {
-        setLoading(false);
-        setHasLoadedOnce(true);
+        if (epReqSeqRef.current === seq) {
+          setLoading(false);
+          setHasLoadedOnce(true);
+        }
       }
     },
     [
@@ -355,6 +425,7 @@ export function PlayerEpisodeListModal({
       currentStreamCode,
       serverMovieTitle,
       serverTapPhim,
+      posterUrl,
       seedFromFallback,
     ]
   );
@@ -367,6 +438,8 @@ export function PlayerEpisodeListModal({
     if (!visible) {
       if (wasVisibleRef.current) {
         wasVisibleRef.current = false;
+        epReqSeqRef.current += 1;
+        autoScrolledStreamRef.current = '';
         setSeasonPopupOpen(false);
         setHasLoadedOnce(false);
         setLoading(false);
@@ -378,10 +451,10 @@ export function PlayerEpisodeListModal({
       return;
     }
     wasVisibleRef.current = true;
+    autoScrolledStreamRef.current = '';
     setHeaderTitle(movieTitle);
     setResolvedPoster(posterUrl);
-    setLoading(true);
-    void loadEpisodesRef.current(null);
+    void loadEpisodesRef.current(null, false);
   }, [visible, movieTitle, posterUrl, currentStreamCode]);
 
   const activeSeasonNum = useMemo(() => {
@@ -413,6 +486,24 @@ export function PlayerEpisodeListModal({
   );
 
   const numCols = isLandscape ? (winWidth >= 880 ? 3 : 2) : 2;
+
+  useEffect(() => {
+    if (!visible || !hasLoadedOnce || watchingIndex < 0 || episodes.length === 0) return;
+    const targetKey = `${episodes[watchingIndex]?.stream_key || ''}_${watchingIndex}`;
+    if (autoScrolledStreamRef.current === targetKey) return;
+    autoScrolledStreamRef.current = targetKey;
+    const rowIdx = Math.floor(watchingIndex / numCols);
+    const t = setTimeout(() => {
+      try {
+        listRef.current?.scrollToIndex({
+          index: Math.max(0, Math.min(episodes.length - 1, rowIdx * numCols)),
+          animated: true,
+          viewPosition: 0.3,
+        });
+      } catch {}
+    }, 120);
+    return () => clearTimeout(t);
+  }, [visible, hasLoadedOnce, watchingIndex, numCols, episodes]);
 
   const scrollToWatching = useCallback(async () => {
     Haptics.selectionAsync();
@@ -526,7 +617,7 @@ export function PlayerEpisodeListModal({
                   style={styles.sideActionBtn}
                   onPress={() => {
                     Haptics.selectionAsync();
-                    void loadEpisodes(selectedSeasonId);
+                    void loadEpisodes(selectedSeasonId, true);
                   }}
                 >
                   <Ionicons name="refresh-outline" size={16} color="#FFF" />
@@ -618,54 +709,63 @@ export function PlayerEpisodeListModal({
                     );
 
                     return (
-                      <BouncyButton
-                        bounciness="gentle"
-                        activeOpacity={0.82}
-                        style={[
-                          styles.epCard,
-                          { width: epCardWidth },
-                          isWatching && styles.epCardWatching,
-                        ]}
-                        onPress={() => {
-                          Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-                          onSelectEpisode(
-                            item.stream_key,
-                            cleanedEpName,
-                            index,
-                            item.seasons_id ? String(item.seasons_id) : selectedSeasonId || undefined
-                          );
-                          onClose();
-                        }}
+                      <BouncyDiffItem
+                        itemId={item.stream_key}
+                        diff={epDiff}
+                        numColumns={numCols}
+                        stepX={epCardWidth + 10}
+                        stepY={Math.round(epCardWidth * 0.56) + 56}
+                        index={index}
                       >
-                        <EpisodeCardThumb
-                          candidates={thumbCandidates}
-                          percentWatched={item.percent_watched || 0}
-                          isOfflineReady={isOffline}
-                          isWatching={isWatching}
-                        />
-                        <View style={styles.epMeta}>
-                          <Text
-                            style={[styles.epName, isWatching && { color: '#FF6B72' }]}
-                            numberOfLines={1}
-                          >
-                            {cleanedEpName}
-                          </Text>
-                          {isWatching ? (
-                            <Text style={styles.epStatusWatching} numberOfLines={1}>
-                              Đang xem...
+                        <BouncyButton
+                          bounciness="gentle"
+                          activeOpacity={0.82}
+                          style={[
+                            styles.epCard,
+                            { width: epCardWidth },
+                            isWatching && styles.epCardWatching,
+                          ]}
+                          onPress={() => {
+                            Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                            onSelectEpisode(
+                              item.stream_key,
+                              cleanedEpName,
+                              index,
+                              item.seasons_id ? String(item.seasons_id) : selectedSeasonId || undefined
+                            );
+                            onClose();
+                          }}
+                        >
+                          <EpisodeCardThumb
+                            candidates={thumbCandidates}
+                            percentWatched={item.percent_watched || 0}
+                            isOfflineReady={isOffline}
+                            isWatching={isWatching}
+                          />
+                          <View style={styles.epMeta}>
+                            <Text
+                              style={[styles.epName, isWatching && { color: '#FF6B72' }]}
+                              numberOfLines={1}
+                            >
+                              {cleanedEpName}
                             </Text>
-                          ) : cleanedStatus ? (
-                            <Text style={styles.epStatusSub} numberOfLines={1}>
-                              {cleanedStatus}
-                            </Text>
-                          ) : null}
-                          {cleanedRemaining ? (
-                            <Text style={styles.epRemaining} numberOfLines={1}>
-                              {cleanedRemaining}
-                            </Text>
-                          ) : null}
-                        </View>
-                      </BouncyButton>
+                            {isWatching ? (
+                              <Text style={styles.epStatusWatching} numberOfLines={1}>
+                                Đang xem...
+                              </Text>
+                            ) : cleanedStatus ? (
+                              <Text style={styles.epStatusSub} numberOfLines={1}>
+                                {cleanedStatus}
+                              </Text>
+                            ) : null}
+                            {cleanedRemaining ? (
+                              <Text style={styles.epRemaining} numberOfLines={1}>
+                                {cleanedRemaining}
+                              </Text>
+                            ) : null}
+                          </View>
+                        </BouncyButton>
+                      </BouncyDiffItem>
                     );
                   }}
                 />

@@ -12,6 +12,7 @@ import {
   View,
 } from 'react-native';
 import { Feather, Ionicons } from '@expo/vector-icons';
+import { BlurView } from 'expo-blur';
 import { LinearGradient } from 'expo-linear-gradient';
 import {
   isPictureInPictureSupported,
@@ -57,8 +58,14 @@ import {
 } from '../components/WaterDropToastBanner';
 import { CastModal, CastMoviePayload } from './CastModal';
 import { COLORS, MAX_AUTO_DOWNLOAD_NEXT_COUNT } from '../constants/config';
-import { useAuth } from '../context/AuthContext';
+import { setFaceIdPipBypass, useAuth } from '../context/AuthContext';
 import { useSettings } from '../context/SettingsContext';
+import {
+  getPlayerServerPrefSync,
+  getPlayerStreamMetaSync,
+  setPlayerServerPref,
+  setPlayerStreamMeta,
+} from '../services/pageCacheService';
 import {
   getProxyConfig,
   ProxyRuntimeConfig,
@@ -264,7 +271,7 @@ function resolveEpisodeMetaFromParams(
  */
 function JwPipIcon({ color = '#FFF' }: { color?: string }) {
   return (
-    <View style={{ width: 22, height: 17.5, position: 'relative' }}>
+    <View style={{ width: 22, height: 18, position: 'relative' }}>
       {/* Top arc of outer frame */}
       <View
         style={{
@@ -272,14 +279,14 @@ function JwPipIcon({ color = '#FFF' }: { color?: string }) {
           top: 0,
           left: 0,
           width: 20,
-          height: 8.5,
+          height: 9,
           overflow: 'hidden',
         }}
       >
         <View
           style={{
             width: 20,
-            height: 14.5,
+            height: 15,
             borderRadius: 4,
             borderWidth: 2,
             borderColor: color,
@@ -290,7 +297,7 @@ function JwPipIcon({ color = '#FFF' }: { color?: string }) {
       <View
         style={{
           position: 'absolute',
-          top: 8.5,
+          top: 9,
           left: 0,
           width: 9,
           height: 6,
@@ -300,10 +307,10 @@ function JwPipIcon({ color = '#FFF' }: { color?: string }) {
         <View
           style={{
             position: 'absolute',
-            top: -8.5,
+            top: -9,
             left: 0,
             width: 20,
-            height: 14.5,
+            height: 15,
             borderRadius: 4,
             borderWidth: 2,
             borderColor: color,
@@ -316,8 +323,8 @@ function JwPipIcon({ color = '#FFF' }: { color?: string }) {
           position: 'absolute',
           right: 0,
           bottom: 0,
-          width: 11.5,
-          height: 8.5,
+          width: 12,
+          height: 9,
           borderRadius: 3,
           borderWidth: 2,
           borderColor: color,
@@ -807,8 +814,10 @@ function PlayerModalSession({
   const [holdBoostActive, setHoldBoostActive] = useState(false);
   const savedRateBeforeHoldRef = useRef(1.0);
   const [isInPip, setIsInPip] = useState(false);
+  const [pipBackdropDismissing, setPipBackdropDismissing] = useState(false);
   const isInPipRef = useRef(false);
   isInPipRef.current = isInPip;
+  const manualUserSeekedRef = useRef(false);
   const lastPipStopAtRef = useRef<number>(0);
   const lastPipRestoreAtRef = useRef<number>(0);
   const sessionUnmountedRef = useRef(false);
@@ -1483,6 +1492,13 @@ function PlayerModalSession({
       activeLoadedPreviewTagRef.current = srv.previewTag;
       setActiveServerId(srv.id);
       activeServerIdRef.current = srv.id;
+      if (srv.id === '99' && activeStreamCodeRef.current) {
+        void setPlayerServerPref(
+          paramsRef.current?.videosId || 0,
+          activeStreamCodeRef.current,
+          '99'
+        );
+      }
       lastTimeAdvanceRef.current = null;
       setIsBuffering(true);
 
@@ -2023,6 +2039,7 @@ function PlayerModalSession({
       offlineRetryAttemptedRef.current = false;
       rewoundToastPendingRef.current = false;
       userExplicitlyPausedRef.current = false;
+      manualUserSeekedRef.current = false;
       lastAutoServerSwitchAtRef.current = 0;
 
       if (checkFilePollRef.current) {
@@ -2340,6 +2357,316 @@ function PlayerModalSession({
         return;
       }
 
+      // Online mode: Instant Local-First Phiên 99 fast path (opens offline file immediately, then updates servers & syncs progress in background)
+      const lastSrvPref = getPlayerServerPrefSync(params.videosId, streamCodeToLoad);
+      const shouldFastStartOffline = Boolean(
+        !isOfflineOnlyMode &&
+          localOffline &&
+          localOffline.status === 'completed' &&
+          (lastSrvPref === '99' || settingsRef.current.preferOfflineWhenOnline)
+      );
+
+      if (shouldFastStartOffline && localOffline) {
+        const fastStartOpenedAt = Date.now();
+        const cachedMeta = getPlayerStreamMetaSync(params.videosId, streamCodeToLoad);
+        const fastEpisodes =
+          cachedMeta?.episodes && cachedMeta.episodes.length > 0
+            ? cachedMeta.episodes
+            : params.episodes && params.episodes.length > 0
+              ? params.episodes
+              : [];
+        if (localOffline.local_poster_uri || localOffline.poster_url) {
+          setMoviePosterMeta((prev) => ({
+            poster: prev.poster || localOffline.local_poster_uri || localOffline.poster_url || '',
+            thumb: prev.thumb || localOffline.local_poster_uri || localOffline.poster_url || '',
+          }));
+        }
+        const sfkFast = cachedMeta?.server_file_key || localOffline.server_file_key || '';
+        const synthResolved: StreamResolvedData = {
+          ...(cachedMeta || {}),
+          success: true,
+          stream_code: streamCodeToLoad,
+          server_file_key: sfkFast,
+          server_movie_title: cachedMeta?.server_movie_title || localOffline.server_movie_title || '',
+          title: cachedMeta?.title || localOffline.title || params.title,
+          episode_title: cachedMeta?.episode_title || localOffline.episode_title || '',
+          can_play_native: true,
+          primary_url: localOffline.local_uri,
+          stream_type: localOffline.media_format || 'mp4',
+          download_mp4_url: cachedMeta?.download_mp4_url || '',
+          qualities: cachedMeta?.qualities || [],
+          subtitles:
+            cachedMeta?.subtitles && cachedMeta.subtitles.length > 0
+              ? cachedMeta.subtitles
+              : (localOffline.subtitles || []).map((s) => ({
+                  label: s.label,
+                  url: s.local_uri,
+                  lang: s.lang,
+                })),
+          skip_intro_sec: cachedMeta?.skip_intro_sec ?? localOffline.skip_intro_sec ?? 0,
+          end_credits_sec: cachedMeta?.end_credits_sec ?? localOffline.end_credits_sec ?? 0,
+          next_episode_slug: cachedMeta?.next_episode_slug || '',
+          resume_seconds: localOffline.resume_sec || 0,
+          webview_url: cachedMeta?.webview_url || '',
+          episodes: fastEpisodes,
+          next_episode: cachedMeta?.next_episode ?? null,
+        };
+        if (loadSeqRef.current !== mySeq) return;
+        setResolved(synthResolved);
+        if (synthResolved.episode_title) {
+          setActiveEpTitle(formatEpisodeDisplayTitle(synthResolved.episode_title));
+        }
+        if (fastEpisodes.length > 0) {
+          detailEpisodesVideosIdRef.current = params.videosId;
+          setDetailEpisodes(fastEpisodes);
+        }
+        setQualityBadge('1080pHD');
+        if (localOffline.duration_sec) setDuration(localOffline.duration_sec);
+
+        const [livePort, dualLocal] = await Promise.all([
+          ensureLiveLocalPort(false),
+          loadDualSubtitles({
+            serverFileKey: sfkFast,
+            resolvedSubtitles: synthResolved.subtitles,
+            offlineItem: localOffline,
+          }),
+        ]);
+        if (loadSeqRef.current !== mySeq) return;
+
+        setVnCues(dualLocal.vnCues);
+        setEnCues(dualLocal.enCues);
+        setVnSubUrl(dualLocal.vnUrl);
+        setEnSubUrl(dualLocal.enUrl);
+        syncPipSubtitleCues(dualLocal.vnCues, dualLocal.enCues);
+
+        const initialSrvList = buildInitialServerStates({
+          serverFileKey: sfkFast,
+          offlineItem: localOffline,
+          localServerPort: livePort,
+          resolved: synthResolved,
+          erroredIds: erroredServersRef.current,
+        });
+        serversRef.current = initialSrvList;
+        setServers(initialSrvList);
+
+        const canUseInitialResume = Boolean(
+          params.initialResumeSec &&
+            params.initialResumeSec > 0 &&
+            params.streamCode === streamCodeToLoad &&
+            initialResumeUsedForCodeRef.current !== streamCodeToLoad
+        );
+        if (canUseInitialResume) {
+          initialResumeUsedForCodeRef.current = streamCodeToLoad;
+        }
+        let initialPos = Math.max(
+          localOffline.resume_sec || 0,
+          canUseInitialResume ? params.initialResumeSec || 0 : 0,
+          recoverySeekRefLocal.current || 0
+        );
+        if (recoverySeekRefLocal.current && recoverySeekRefLocal.current > 0) {
+          onConsumeRecoverySeek();
+        }
+        if (localOffline.duration_sec && localOffline.duration_sec > 60) {
+          const safe = computeSafeResumeSec(
+            initialPos,
+            localOffline.duration_sec,
+            synthResolved.end_credits_sec || 0
+          );
+          if (safe.rewound) {
+            initialPos = safe.sec;
+            rewoundToastPendingRef.current = true;
+            showToast(
+              'Đã tự động lùi lại 2 phút',
+              'Phát từ vị trí trước đoạn chuyển tập',
+              'info',
+              { family: 'ionicons', name: 'play-back-circle-outline', color: '#38BDF8' }
+            );
+          }
+        }
+        if (initialPos <= 2 && settingsRef.current.autoSkipIntro && synthResolved.skip_intro_sec > 0) {
+          initialPos = synthResolved.skip_intro_sec;
+          showToast('Đã bỏ qua đoạn giới thiệu', undefined, 'info', {
+            family: 'ionicons',
+            name: 'play-skip-forward-outline',
+            color: '#38BDF8',
+          });
+        }
+        const offSrv = initialSrvList.find((s) => s.id === '99');
+        if (offSrv) {
+          await playServerOnActiveLayer(offSrv, {
+            seekToSec: initialPos,
+            serverFileKey: sfkFast,
+            vnUrl: dualLocal.vnUrl,
+            enUrl: dualLocal.enUrl,
+            title: synthResolved.title || localOffline.title,
+          });
+        }
+
+        // Background hydration of Phiên 11/36/40/Hàn Quốc & server progress sync
+        void (async () => {
+          try {
+            const [resData, serverProgRes, pings] = await Promise.all([
+              resolveStreamApi(streamCodeToLoad, params.videosId).catch(() => null),
+              params.videosId > 0
+                ? fetchWatchProgressApi(streamCodeToLoad, params.videosId).catch(() => null)
+                : Promise.resolve(null),
+              measureAllServerPings(true),
+            ]);
+            if (loadSeqRef.current !== mySeq) return;
+            if (resData) {
+              void setPlayerStreamMeta(params.videosId, streamCodeToLoad, resData);
+            }
+            const sfk = resData?.server_file_key || sfkFast;
+            const mergedResolved: StreamResolvedData = {
+              ...synthResolved,
+              ...(resData || {}),
+              server_file_key: sfk,
+              episodes:
+                resData?.episodes && resData.episodes.length > 0
+                  ? resData.episodes
+                  : synthResolved.episodes,
+            };
+            setResolved((prev) =>
+              prev && prev.stream_code === streamCodeToLoad ? mergedResolved : prev
+            );
+            if (resData?.episode_title) {
+              setActiveEpTitle(formatEpisodeDisplayTitle(resData.episode_title));
+            }
+            if (resData?.movie?.in_wishlist !== undefined) {
+              setInWishlist(Boolean(resData.movie.in_wishlist));
+            }
+            if (resData?.movie?.poster_url || resData?.movie?.thumbnail_url) {
+              setMoviePosterMeta({
+                poster: resData.movie?.poster_url || params.posterUrl || '',
+                thumb: resData.movie?.thumbnail_url || params.thumbnailUrl || '',
+              });
+            }
+            if (resData?.episodes && resData.episodes.length > 0) {
+              detailEpisodesVideosIdRef.current = resData.movie?.videos_id || params.videosId;
+              setDetailEpisodes(resData.episodes);
+            }
+
+            const [checkFileRes, apiGgd] = await Promise.all([
+              sfk ? checkAllBackupFileStatuses(sfk) : Promise.resolve(null),
+              sfk &&
+              !resData?.ggdriver_1 &&
+              !resData?.ggdriver_2 &&
+              !resData?.ggdriver_3
+                ? checkGgdriverApi(sfk, resData?.server_movie_title || localOffline.server_movie_title)
+                : Promise.resolve({
+                    ggdriver_1: Boolean(resData?.ggdriver_1),
+                    ggdriver_2: Boolean(resData?.ggdriver_2),
+                    ggdriver_3: Boolean(resData?.ggdriver_3),
+                  }),
+            ]);
+            if (loadSeqRef.current !== mySeq) return;
+
+            let bgServers = buildInitialServerStates({
+              serverFileKey: sfk,
+              offlineItem: localOffline,
+              localServerPort: localServerPortRef.current || livePort,
+              resolved: mergedResolved,
+              ggd: apiGgd,
+              pings,
+              erroredIds: erroredServersRef.current,
+            });
+            if (checkFileRes && sfk) {
+              const checkMap: ServerCheckFileMap = {
+                '11': checkFileRes.check11,
+                '36': checkFileRes.check36,
+              };
+              bgServers = applyCheckFileToServers(bgServers, sfk, checkMap, durationRef.current);
+              triggerMissingBackupPrepares(sfk, checkMap);
+              if (
+                checkFileRes.check11.status !== 'success' ||
+                checkFileRes.check36.status !== 'success'
+              ) {
+                startCheckFilePolling({
+                  mySeq,
+                  sfk,
+                  targetStartSec: currentTimeRef.current,
+                  hasGgdDirect: Boolean(
+                    apiGgd.ggdriver_1 || apiGgd.ggdriver_2 || apiGgd.ggdriver_3
+                  ),
+                  vnUrl: vnSubUrlRef.current,
+                  enUrl: enSubUrlRef.current,
+                  movieTitle: mergedResolved.title || params.title,
+                  initialCheckMap: checkMap,
+                });
+              }
+            }
+            serversRef.current = bgServers;
+            setServers(bgServers);
+
+            // Load online subtitles if local subtitles were missing
+            if (sfk && (!dualLocal.vnCues.length || !dualLocal.enCues.length)) {
+              const { vnUrl: autoVnUrl, enUrl: autoEnUrl } = buildSubtitleUrls(sfk);
+              const effVn = autoVnUrl || resData?.subtitles?.find((s) => s.lang === 'vi')?.url || '';
+              const effEn = autoEnUrl || resData?.subtitles?.find((s) => s.lang === 'en')?.url || '';
+              const dualOnline = await loadDualSubtitles({
+                serverFileKey: sfk,
+                resolvedSubtitles: resData?.subtitles,
+                offlineItem: localOffline,
+              });
+              if (loadSeqRef.current !== mySeq) return;
+              if (dualOnline.vnCues.length > dualLocal.vnCues.length) {
+                setVnCues(dualOnline.vnCues);
+                setVnSubUrl(effVn);
+              }
+              if (dualOnline.enCues.length > dualLocal.enCues.length) {
+                setEnCues(dualOnline.enCues);
+                setEnSubUrl(effEn);
+              }
+              if (
+                dualOnline.vnCues.length > dualLocal.vnCues.length ||
+                dualOnline.enCues.length > dualLocal.enCues.length
+              ) {
+                syncPipSubtitleCues(
+                  dualOnline.vnCues.length > dualLocal.vnCues.length
+                    ? dualOnline.vnCues
+                    : dualLocal.vnCues,
+                  dualOnline.enCues.length > dualLocal.enCues.length
+                    ? dualOnline.enCues
+                    : dualLocal.enCues
+                );
+              }
+            }
+
+            // Auto-sync server resume position within first 5.5s if user hasn't manually seeked
+            const serverResumeSec = Math.max(
+              serverProgRes?.resume_seconds || 0,
+              resData?.resume_seconds || 0
+            );
+            if (
+              Date.now() - fastStartOpenedAt <= 5500 &&
+              !manualUserSeekedRef.current &&
+              serverResumeSec > currentTimeRef.current + 8
+            ) {
+              const durNow = durationRef.current || localOffline.duration_sec || 0;
+              const creditsSec = mergedResolved.end_credits_sec || 0;
+              const safe =
+                durNow > 60
+                  ? computeSafeResumeSec(serverResumeSec, durNow, creditsSec)
+                  : { sec: serverResumeSec, rewound: false };
+              if (safe.sec > currentTimeRef.current + 6) {
+                const activeP = getActivePlayer();
+                try {
+                  activeP.currentTime = safe.sec;
+                  currentTimeRef.current = safe.sec;
+                  setCurrentTime(safe.sec);
+                  showToast('Đã đồng bộ vị trí từ máy chủ', undefined, 'info', {
+                    family: 'ionicons',
+                    name: 'sync-outline',
+                    color: '#38BDF8',
+                  });
+                } catch {}
+              }
+            }
+          } catch {}
+        })();
+        return;
+      }
+
       // Online mode (with Local-First Phiên 99 support + full 11/36/40/3 engine)
       try {
         const [resData, serverProgRes, livePort] = await Promise.all([
@@ -2351,6 +2678,7 @@ function PlayerModalSession({
         ]);
         if (loadSeqRef.current !== mySeq) return;
 
+        void setPlayerStreamMeta(params.videosId, streamCodeToLoad, resData);
         setResolved(resData);
         if (resData.episode_title) setActiveEpTitle(formatEpisodeDisplayTitle(resData.episode_title));
         if (resData.movie?.in_wishlist !== undefined) {
@@ -4487,6 +4815,8 @@ function PlayerModalSession({
   const handleClose = useCallback(() => {
     void (async () => {
       clearPipTimers();
+      setFaceIdPipBypass(false, 0);
+      setPipBackdropDismissing(false);
       pipMinimizedRequestedRef.current = false;
       pipRestoreRequestedRef.current = false;
       pipStartedConfirmedRef.current = false;
@@ -4544,6 +4874,8 @@ function PlayerModalSession({
     if (!stopPipRef) return;
     stopPipRef.current = () => {
       clearPipTimers();
+      setFaceIdPipBypass(false, 0);
+      setPipBackdropDismissing(false);
       pipMinimizedRequestedRef.current = false;
       pipRestoreRequestedRef.current = false;
       pipStartedConfirmedRef.current = false;
@@ -4594,6 +4926,8 @@ function PlayerModalSession({
         pipForegroundMinimizeTimerRef.current = null;
       }
       clearPipRestoreTimer();
+      setFaceIdPipBypass(true);
+      setPipBackdropDismissing(false);
       pipRestoreRequestedRef.current = false;
       pipStartedConfirmedRef.current = false;
       lastPipRestoreAtRef.current = 0;
@@ -4638,6 +4972,7 @@ function PlayerModalSession({
       isInPipRef.current = true;
       setIsInPip(true);
       clearPipRestoreTimer();
+      setFaceIdPipBypass(true);
       if (pipMinimizedRequestedRef.current || AppState.currentState === 'active') {
         pipMinimizedRequestedRef.current = false;
         void persistCurrentProgress(false);
@@ -4652,6 +4987,7 @@ function PlayerModalSession({
 
   const handlePipWillStop = useCallback((layer: 'A' | 'B') => {
     if (activeLayerRef.current !== layer) return;
+    setPipBackdropDismissing(true);
     if (pipForegroundMinimizeTimerRef.current) {
       clearTimeout(pipForegroundMinimizeTimerRef.current);
       pipForegroundMinimizeTimerRef.current = null;
@@ -4660,6 +4996,7 @@ function PlayerModalSession({
 
   const handlePipRestore = useCallback((layer: 'A' | 'B') => {
     if (activeLayerRef.current !== layer) return;
+    setPipBackdropDismissing(true);
     if (pipForegroundMinimizeTimerRef.current) {
       clearTimeout(pipForegroundMinimizeTimerRef.current);
       pipForegroundMinimizeTimerRef.current = null;
@@ -4687,6 +5024,8 @@ function PlayerModalSession({
       pipStartedConfirmedRef.current = false;
       isInPipRef.current = false;
       setIsInPip(false);
+      setPipBackdropDismissing(false);
+      setFaceIdPipBypass(false, 1800);
 
       const wasRestoreRequested = pipRestoreRequestedRef.current;
       const wasMinimized = pipMinimizedRef.current;
@@ -4829,6 +5168,7 @@ function PlayerModalSession({
 
   const seekToWithWarning = useCallback(
     (targetSec: number) => {
+      manualUserSeekedRef.current = true;
       const dur = durationRef.current;
       const curSrv = serversRef.current.find((s) => s.id === activeServerIdRef.current);
       const isPreviewClip = Boolean(curSrv?.previewTag);
@@ -5367,6 +5707,7 @@ function PlayerModalSession({
         holdTimerRef.current = null;
       }
       clearPipTimers();
+      setFaceIdPipBypass(false, 0);
       try {
         (playerA as any)?.stopDvaAudioEngine?.();
         (playerB as any)?.stopDvaAudioEngine?.();
@@ -5835,78 +6176,67 @@ function PlayerModalSession({
           </View>
         ) : null}
 
-        {/* Vietnamese Liquid Glass PiP Backdrop (replaces raw English AVKit placeholder) */}
-        {isInPip ? (
+        {/* OLED Black PiP Backdrop with Liquid Glass 40px card (hides immediately on restore) */}
+        {isInPip && !pipBackdropDismissing ? (
           <View style={styles.pipBackdropOverlay}>
-            {moviePosterMeta.thumb || moviePosterMeta.poster || params.thumbnailUrl || params.posterUrl ? (
-              <CachedImage
-                source={{
-                  uri:
-                    moviePosterMeta.thumb ||
-                    moviePosterMeta.poster ||
-                    params.thumbnailUrl ||
-                    params.posterUrl ||
-                    '',
-                }}
-                cacheKey={params.videosId > 0 ? `poster:${params.videosId}` : undefined}
-                resizeMode="cover"
-                blurRadius={18}
-                style={[StyleSheet.absoluteFill, styles.pipBackdropImage]}
+            <View style={styles.pipBackdropCard}>
+              <BlurView
+                intensity={36}
+                tint="systemChromeMaterialDark"
+                style={StyleSheet.absoluteFill}
               />
-            ) : null}
-            <LinearGradient
-              colors={['rgba(7, 9, 15, 0.72)', 'rgba(7, 9, 15, 0.92)']}
-              style={StyleSheet.absoluteFill}
-            />
-            <GlassSurface variant="liquid" radius={30} intensity={28} style={styles.pipBackdropCard}>
-              <View style={styles.pipBackdropIconWrap}>
-                <JwPipIcon color="#FFFFFF" />
-              </View>
-              <Text style={styles.pipBackdropTitle}>
-                Đang phát ở chế độ Thu nhỏ khung hình
-              </Text>
-              <Text style={styles.pipBackdropSubtitle} numberOfLines={2}>
-                {fullHeaderTitle}
-              </Text>
-              <View style={styles.pipBackdropBtnsRow}>
-                <BouncyButton
-                  activeOpacity={0.85}
-                  pressScale={0.94}
-                  style={styles.pipBackdropPrimaryBtn}
-                  onPress={() => {
-                    Haptics.selectionAsync();
-                    pipRestoreRequestedRef.current = true;
-                    pipMinimizedRequestedRef.current = false;
-                    pipMinimizedRef.current = false;
-                    lastPipRestoreAtRef.current = Date.now();
-                    const activeViewRef =
-                      activeLayerRef.current === 'A' ? viewARef.current : viewBRef.current;
-                    try {
-                      activeViewRef?.stopPictureInPicture();
-                    } catch {}
-                    onRestoreFromPipRef.current?.();
-                  }}
-                >
-                  <Ionicons name="expand-outline" size={16} color="#FFFFFF" />
-                  <Text style={styles.pipBackdropBtnTxt}>Mở rộng khung hình</Text>
-                </BouncyButton>
+              <View pointerEvents="none" style={styles.pipBackdropTintLayer} />
+              <View style={styles.pipBackdropCardInner}>
+                <View style={styles.pipBackdropIconWrap}>
+                  <JwPipIcon color="#FFFFFF" />
+                </View>
+                <Text style={styles.pipBackdropTitle}>
+                  Đang phát ở chế độ Thu nhỏ khung hình
+                </Text>
+                <Text style={styles.pipBackdropSubtitle} numberOfLines={2}>
+                  {fullHeaderTitle}
+                </Text>
+                <View style={styles.pipBackdropBtnsRow}>
+                  <BouncyButton
+                    activeOpacity={0.85}
+                    pressScale={0.94}
+                    style={styles.pipBackdropPrimaryBtn}
+                    onPress={() => {
+                      Haptics.selectionAsync();
+                      setPipBackdropDismissing(true);
+                      pipRestoreRequestedRef.current = true;
+                      pipMinimizedRequestedRef.current = false;
+                      pipMinimizedRef.current = false;
+                      lastPipRestoreAtRef.current = Date.now();
+                      const activeViewRef =
+                        activeLayerRef.current === 'A' ? viewARef.current : viewBRef.current;
+                      try {
+                        activeViewRef?.stopPictureInPicture();
+                      } catch {}
+                      onRestoreFromPipRef.current?.();
+                    }}
+                  >
+                    <Ionicons name="expand-outline" size={16} color="#FFFFFF" />
+                    <Text style={styles.pipBackdropBtnTxt}>Mở rộng khung hình</Text>
+                  </BouncyButton>
 
-                <BouncyButton
-                  activeOpacity={0.85}
-                  pressScale={0.94}
-                  style={styles.pipBackdropSecondaryBtn}
-                  onPress={() => {
-                    Haptics.selectionAsync();
-                    pipMinimizedRequestedRef.current = true;
-                    pipRestoreRequestedRef.current = false;
-                    onMinimizeForPipRef.current?.();
-                  }}
-                >
-                  <Ionicons name="apps-outline" size={16} color="#FFFFFF" />
-                  <Text style={styles.pipBackdropBtnTxt}>Lướt ứng dụng</Text>
-                </BouncyButton>
+                  <BouncyButton
+                    activeOpacity={0.85}
+                    pressScale={0.94}
+                    style={styles.pipBackdropSecondaryBtn}
+                    onPress={() => {
+                      Haptics.selectionAsync();
+                      pipMinimizedRequestedRef.current = true;
+                      pipRestoreRequestedRef.current = false;
+                      onMinimizeForPipRef.current?.();
+                    }}
+                  >
+                    <Ionicons name="apps-outline" size={16} color="#FFFFFF" />
+                    <Text style={styles.pipBackdropBtnTxt}>Lướt ứng dụng</Text>
+                  </BouncyButton>
+                </View>
               </View>
-            </GlassSurface>
+            </View>
           </View>
         ) : null}
 
@@ -6781,6 +7111,9 @@ function PlayerModalSession({
               userExplicitlyPausedRef.current = false;
               manualLockedServerRef.current = id;
               setIsManualServerLocked(true);
+              if (activeStreamCode) {
+                void setPlayerServerPref(params.videosId, activeStreamCode, id);
+              }
               lastAutoServerSwitchAtRef.current = Date.now();
               erroredServersRef.current.delete(id);
               const sfk = resolved?.server_file_key || '';
@@ -7163,19 +7496,31 @@ const styles = StyleSheet.create({
     left: 0,
     zIndex: 25,
     elevation: 25,
-    backgroundColor: '#050811',
+    backgroundColor: '#000000',
     alignItems: 'center',
     justifyContent: 'center',
     padding: 20,
   },
-  pipBackdropImage: {
-    opacity: 0.24,
-  },
   pipBackdropCard: {
     maxWidth: 430,
     width: '100%',
+    borderRadius: 40,
+    borderCurve: 'continuous',
+    overflow: 'hidden',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+  },
+  pipBackdropTintLayer: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    backgroundColor: 'rgba(16, 18, 24, 0.52)',
+  },
+  pipBackdropCardInner: {
     paddingHorizontal: 24,
-    paddingVertical: 20,
+    paddingVertical: 22,
     alignItems: 'center',
     gap: 10,
   },
@@ -7190,8 +7535,9 @@ const styles = StyleSheet.create({
   },
   pipBackdropTitle: {
     color: '#FFFFFF',
-    fontSize: 15,
+    fontSize: 16,
     fontWeight: '800',
+    letterSpacing: -0.2,
     textAlign: 'center',
   },
   pipBackdropSubtitle: {
@@ -7228,7 +7574,7 @@ const styles = StyleSheet.create({
   },
   pipBackdropBtnTxt: {
     color: '#FFFFFF',
-    fontSize: 13,
+    fontSize: 14,
     fontWeight: '700',
   },
   stage: {

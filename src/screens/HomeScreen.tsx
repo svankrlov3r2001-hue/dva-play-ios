@@ -31,6 +31,7 @@ import {
 import { SkeletonCrossfade } from '../components/SkeletonCrossfade';
 import { HomeHubSkeleton } from '../components/SkeletonLoaders';
 import { MovieCard } from '../components/MovieCard';
+import { BouncyDiffItem, useListDiffTransition } from '../components/BouncyDiffMotion';
 import { COLORS } from '../constants/config';
 import { useAuth } from '../context/AuthContext';
 import {
@@ -40,7 +41,79 @@ import {
   toggleWishlistApi,
 } from '../services/api';
 import { isNetworkError, reportNetworkFailure } from '../services/networkService';
+import { getCachedPageSync, setCachedPage } from '../services/pageCacheService';
 import { FilterOption, HomeSection, MovieItem } from '../types/models';
+
+interface HomeHubCachePayload {
+  hero: MovieItem[];
+  sections: HomeSection[];
+  genres: FilterOption[];
+}
+
+function homeCacheKey(mode: string, genreId: string): string {
+  return `home:${mode || 'home'}:${genreId || 'all'}`;
+}
+
+const STEP_X_BY_LAYOUT: Record<string, number> = {
+  watched: 282,
+  theatrical: 326,
+  landscape: 256,
+  top10: 190,
+  vertical: 160,
+};
+
+function AnimatedHomeSectionList({
+  section,
+  isWideLayout,
+  overflowStyle,
+  carouselPadStyle,
+  onOpenPreview,
+  onRemoveWatched,
+}: {
+  section: HomeSection;
+  isWideLayout: boolean;
+  overflowStyle: any;
+  carouselPadStyle: any;
+  onOpenPreview: (item: MovieItem) => void;
+  onRemoveWatched?: (item: MovieItem) => void;
+}) {
+  const diff = useListDiffTransition(
+    section.items.map((it) => String(it.videos_id)),
+    section.id
+  );
+  const stepX = STEP_X_BY_LAYOUT[section.layout] ?? 160;
+
+  return (
+    <FlatList
+      data={section.items}
+      horizontal
+      showsHorizontalScrollIndicator={false}
+      style={overflowStyle}
+      contentContainerStyle={carouselPadStyle}
+      initialNumToRender={isWideLayout ? 2 : 3}
+      maxToRenderPerBatch={2}
+      windowSize={3}
+      removeClippedSubviews={false}
+      keyExtractor={(item) => `${section.id}_${item.videos_id}`}
+      renderItem={({ item, index }) => (
+        <BouncyDiffItem
+          itemId={String(item.videos_id)}
+          diff={diff}
+          stepX={stepX}
+          numColumns={1}
+          index={index}
+        >
+          <MovieCard
+            item={item}
+            layout={section.layout as any}
+            onPress={onOpenPreview}
+            onRemoveWatched={onRemoveWatched}
+          />
+        </BouncyDiffItem>
+      )}
+    />
+  );
+}
 
 const HEADER_TABS = [
   { key: 'home', label: 'Trang chủ' },
@@ -132,14 +205,20 @@ export function HomeScreen({
   const [mode, setMode] = useState('home');
   const [selectedGenreId, setSelectedGenreId] = useState('');
   const [selectedGenreName, setSelectedGenreName] = useState('');
-  const [genresList, setGenresList] = useState<FilterOption[]>([]);
+  const [genresList, setGenresList] = useState<FilterOption[]>(
+    () => getCachedPageSync<HomeHubCachePayload>(homeCacheKey('home', ''))?.data.genres || []
+  );
   const [genreSheetOpen, setGenreSheetOpen] = useState(false);
 
-  const [loading, setLoading] = useState(true);
+  const initialCache = getCachedPageSync<HomeHubCachePayload>(homeCacheKey('home', ''));
+  const [loading, setLoading] = useState(!initialCache);
   const [refreshing, setRefreshing] = useState(false);
-  const [heroList, setHeroList] = useState<MovieItem[]>([]);
-  const [sections, setSections] = useState<HomeSection[]>([]);
-  const [revealedSectionIds, setRevealedSectionIds] = useState<Record<string, boolean>>({});
+  const [heroList, setHeroList] = useState<MovieItem[]>(() => initialCache?.data.hero || []);
+  const [sections, setSections] = useState<HomeSection[]>(() => initialCache?.data.sections || []);
+  const [revealedSectionIds, setRevealedSectionIds] = useState<Record<string, boolean>>(() => {
+    const firstId = initialCache?.data.sections?.[0]?.id;
+    return firstId ? { [firstId]: true } : {};
+  });
   const [notifOpen, setNotifOpen] = useState(false);
   const [notifications, setNotifications] = useState<
     { videos_id: number; title: string; subtitle: string; thumbnail_url: string }[]
@@ -198,16 +277,38 @@ export function HomeScreen({
     async (targetMode: string, genreId: string = '', isRefresh = false, silent = false) => {
       const reqId = ++requestSeqRef.current;
       const startedAt = Date.now();
-      if (!silent) {
+      const cacheKey = homeCacheKey(targetMode, genreId);
+      const cached = !isRefresh && !silent ? getCachedPageSync<HomeHubCachePayload>(cacheKey) : null;
+      const hasCachedImmediate = Boolean(cached && (cached.data.sections?.length || cached.data.hero?.length));
+
+      if (hasCachedImmediate && cached) {
+        sectionOffsetsRef.current = {};
+        scrollYRef.current = 0;
+        const cachedSections = cached.data.sections || [];
+        const initialRevealed: Record<string, boolean> = {};
+        if (cachedSections[0]?.id) {
+          initialRevealed[cachedSections[0].id] = true;
+        }
+        setRevealedSectionIds(initialRevealed);
+        setHeroList(cached.data.hero || []);
+        setSections(cachedSections);
+        if (cached.data.genres && cached.data.genres.length > 0) {
+          setGenresList(cached.data.genres);
+        }
+        setLoading(false);
+        setRefreshing(false);
+      } else if (!silent) {
         if (isRefresh) setRefreshing(true);
         else setLoading(true);
       }
+
+      const effectiveSilent = silent || hasCachedImmediate;
 
       try {
         const res = await fetchHomeHubApi(targetMode, genreId);
         if (reqId !== requestSeqRef.current) return;
         const nextSections = res.sections || [];
-        if (!silent) {
+        if (!effectiveSilent) {
           sectionOffsetsRef.current = {};
           scrollYRef.current = 0;
           const initialRevealed: Record<string, boolean> = {};
@@ -216,21 +317,31 @@ export function HomeScreen({
           }
           setRevealedSectionIds(initialRevealed);
         }
-        setHeroList(res.hero || []);
+        const nextHero = res.hero || [];
+        setHeroList(nextHero);
         setSections(nextSections);
         if (res.genres && res.genres.length > 0) {
           setGenresList(res.genres);
         }
+        void setCachedPage<HomeHubCachePayload>(
+          cacheKey,
+          {
+            hero: nextHero,
+            sections: nextSections,
+            genres: res.genres && res.genres.length > 0 ? res.genres : genresList,
+          },
+          { userScoped: true }
+        );
       } catch (err: any) {
         if (reqId !== requestSeqRef.current) return;
         if (isNetworkError(err)) {
           void reportNetworkFailure();
-        } else if (!isRefresh && !silent) {
+        } else if (!isRefresh && !effectiveSilent) {
           showAppAlert('Lỗi kết nối', err?.message || 'Không thể tải trang chủ.');
         }
       } finally {
         if (reqId !== requestSeqRef.current) return;
-        if (silent) {
+        if (effectiveSilent) {
           setLoading(false);
           setRefreshing(false);
         } else if (isRefresh) {
@@ -250,6 +361,7 @@ export function HomeScreen({
         }
       }
     },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     []
   );
 
@@ -258,7 +370,12 @@ export function HomeScreen({
       const changed = nextMode !== mode || nextGenreId !== selectedGenreId;
       setGenreSheetOpen(false);
       if (changed) {
-        setLoading(true);
+        const nextCached = getCachedPageSync<HomeHubCachePayload>(
+          homeCacheKey(nextMode, nextGenreId)
+        );
+        if (!nextCached) {
+          setLoading(true);
+        }
       }
       setSelectedGenreId(nextGenreId);
       setSelectedGenreName(nextGenreName);
@@ -292,18 +409,21 @@ export function HomeScreen({
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     try {
       const res = await toggleWishlistApi(item.videos_id);
-      setHeroList((prev) =>
-        prev.map((h) =>
-          h.videos_id === item.videos_id ? { ...h, in_wishlist: res.in_wishlist } : h
-        )
+      const nextHero = heroList.map((h) =>
+        h.videos_id === item.videos_id ? { ...h, in_wishlist: res.in_wishlist } : h
       );
-      setSections((prev) =>
-        prev.map((sec) => ({
-          ...sec,
-          items: sec.items.map((m) =>
-            m.videos_id === item.videos_id ? { ...m, in_wishlist: res.in_wishlist } : m
-          ),
-        }))
+      const nextSections = sections.map((sec) => ({
+        ...sec,
+        items: sec.items.map((m) =>
+          m.videos_id === item.videos_id ? { ...m, in_wishlist: res.in_wishlist } : m
+        ),
+      }));
+      setHeroList(nextHero);
+      setSections(nextSections);
+      void setCachedPage<HomeHubCachePayload>(
+        homeCacheKey(mode, selectedGenreId),
+        { hero: nextHero, sections: nextSections, genres: genresList },
+        { userScoped: true }
       );
     } catch {}
   };
@@ -320,15 +440,21 @@ export function HomeScreen({
           onPress: async () => {
             try {
               await deleteWatchedMovieApi(item.videos_id);
-              setSections((prev) =>
-                prev
+              setSections((prev) => {
+                const nextSections = prev
                   .map((s) =>
                     s.id === 'watched'
                       ? { ...s, items: s.items.filter((i) => i.videos_id !== item.videos_id) }
                       : s
                   )
-                  .filter((s) => s.items.length > 0 || s.layout === 'topics' || s.layout === 'country_hub')
-              );
+                  .filter((s) => s.items.length > 0 || s.layout === 'topics' || s.layout === 'country_hub');
+                void setCachedPage<HomeHubCachePayload>(
+                  homeCacheKey(mode, selectedGenreId),
+                  { hero: heroList, sections: nextSections, genres: genresList },
+                  { userScoped: true }
+                );
+                return nextSections;
+              });
             } catch {}
           },
         },
@@ -338,10 +464,18 @@ export function HomeScreen({
 
   const openNotifications = async () => {
     Haptics.selectionAsync();
+    const cachedNotifs = getCachedPageSync<
+      { videos_id: number; title: string; subtitle: string; thumbnail_url: string }[]
+    >('home_notifs');
+    if (cachedNotifs?.data && cachedNotifs.data.length > 0) {
+      setNotifications(cachedNotifs.data);
+    }
     setNotifOpen(true);
     try {
       const res = await fetchNotificationsApi();
-      setNotifications(res.notifications || []);
+      const nextList = res.notifications || [];
+      setNotifications(nextList);
+      void setCachedPage('home_notifs', nextList, { userScoped: true });
     } catch {}
   };
 
@@ -588,27 +722,15 @@ export function HomeScreen({
                         }}
                       />
                     ) : (
-                      <FlatList
-                        data={section.items}
-                        horizontal
-                        showsHorizontalScrollIndicator={false}
-                        style={styles.overflowVisible}
-                        contentContainerStyle={[styles.carouselPad, styles.overflowVisible]}
-                        initialNumToRender={isWideLayout ? 2 : 3}
-                        maxToRenderPerBatch={2}
-                        windowSize={3}
-                        removeClippedSubviews={false}
-                        keyExtractor={(item) => `${section.id}_${item.videos_id}`}
-                        renderItem={({ item }) => (
-                          <MovieCard
-                            item={item}
-                            layout={section.layout as any}
-                            onPress={onOpenPreview}
-                            onRemoveWatched={
-                              section.layout === 'watched' ? handleRemoveWatched : undefined
-                            }
-                          />
-                        )}
+                      <AnimatedHomeSectionList
+                        section={section}
+                        isWideLayout={isWideLayout}
+                        overflowStyle={styles.overflowVisible}
+                        carouselPadStyle={[styles.carouselPad, styles.overflowVisible]}
+                        onOpenPreview={onOpenPreview}
+                        onRemoveWatched={
+                          section.layout === 'watched' ? handleRemoveWatched : undefined
+                        }
                       />
                     )}
                   </SectionRevealFade>

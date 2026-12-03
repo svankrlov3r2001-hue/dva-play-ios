@@ -69,6 +69,10 @@ import {
   setImageCacheAutoDeleteDays,
 } from './src/services/imageCacheService';
 import {
+  ensurePageCacheInitialized,
+  setPageCacheAutoDeleteDays,
+} from './src/services/pageCacheService';
+import {
   probeConnectivity,
   startNetworkMonitor,
   subscribeAutoOfflineRequest,
@@ -228,6 +232,7 @@ function RootAppContent() {
   useEffect(() => {
     ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {});
     ensureImageCacheInitialized().catch(() => {});
+    ensurePageCacheInitialized().catch(() => {});
     loadActivePlaybackSession()
       .then((s) => {
         setPendingAutoResume(s);
@@ -321,7 +326,9 @@ function RootAppContent() {
 
   useEffect(() => {
     if (!settingsLoaded) return;
-    void setImageCacheAutoDeleteDays(settings.imageCacheAutoDeleteDays || 3);
+    const days = settings.imageCacheAutoDeleteDays || 3;
+    void setImageCacheAutoDeleteDays(days);
+    void setPageCacheAutoDeleteDays(days);
   }, [settingsLoaded, settings.imageCacheAutoDeleteDays]);
 
   const checkAppUpdateOnEntry = useCallback(async (forceOpen = false) => {

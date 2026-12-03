@@ -803,7 +803,7 @@ const styles = StyleSheet.create({
   },
   headerTitle: {
     color: '#FFFFFF',
-    fontSize: 16.5,
+    fontSize: 17,
     fontWeight: '800',
     letterSpacing: -0.2,
   },
@@ -825,7 +825,11 @@ const styles = StyleSheet.create({
   searchInput: {
     flex: 1,
     color: '#FFFFFF',
-    fontSize: 13.5,
+    fontSize: 14,
+    fontWeight: '400',
+    letterSpacing: 0,
+    paddingVertical: 0,
+    includeFontPadding: false,
   },
   clockPill: {
     backgroundColor: 'rgba(255, 255, 255, 0.07)',
@@ -836,13 +840,13 @@ const styles = StyleSheet.create({
   },
   clockTime: {
     color: '#FFFFFF',
-    fontSize: 12.5,
+    fontSize: 13,
     fontWeight: '800',
     fontVariant: ['tabular-nums'],
   },
   clockDate: {
     color: 'rgba(255, 255, 255, 0.55)',
-    fontSize: 9.5,
+    fontSize: 10,
   },
   sectionHeader: {
     color: 'rgba(255, 255, 255, 0.48)',
@@ -876,7 +880,7 @@ const styles = StyleSheet.create({
   },
   rowTitle: {
     color: '#FFFFFF',
-    fontSize: 13.5,
+    fontSize: 14,
     fontWeight: '600',
   },
   rowSubtitle: {
@@ -925,7 +929,7 @@ const styles = StyleSheet.create({
   },
   subHelperTxt: {
     color: 'rgba(255, 255, 255, 0.7)',
-    fontSize: 12.5,
+    fontSize: 13,
     textAlign: 'center',
     paddingHorizontal: 14,
   },
@@ -952,7 +956,7 @@ const styles = StyleSheet.create({
   },
   choiceChipTxt: {
     color: '#FFFFFF',
-    fontSize: 13.5,
+    fontSize: 14,
     fontWeight: '700',
   },
 });

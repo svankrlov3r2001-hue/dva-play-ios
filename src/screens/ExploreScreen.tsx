@@ -18,12 +18,24 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BouncyButton } from '../components/BouncyButton';
 import { GlassSurface, WaterDropPopupView } from '../components/GlassSurface';
 import { MovieCard } from '../components/MovieCard';
+import { BouncyDiffItem, useListDiffTransition } from '../components/BouncyDiffMotion';
 import { SkeletonCrossfade } from '../components/SkeletonCrossfade';
 import { ExploreGridSkeleton } from '../components/SkeletonLoaders';
 import { COLORS } from '../constants/config';
 import { fetchMoviesCatalogApi } from '../services/api';
 import { isNetworkError, reportNetworkFailure } from '../services/networkService';
+import { getCachedPageSync, setCachedPage } from '../services/pageCacheService';
 import { FilterOption, MovieItem } from '../types/models';
+
+interface ExploreCachePayload {
+  data: MovieItem[];
+  total_pages: number;
+  filters?: { genres: FilterOption[]; countries: FilterOption[] };
+}
+
+function exploreCacheKey(type: string, genre: string, country: string, sort: string): string {
+  return `explore:${type || 'all'}:${genre || 'all'}:${country || 'all'}:${sort || 'year'}:p1`;
+}
 
 const TYPE_OPTIONS = [
   { key: 'all', label: 'Tất cả' },
@@ -67,21 +79,49 @@ export function ExploreScreen({ onOpenPreview }: ExploreScreenProps) {
   const [draftSort, setDraftSort] = useState(DEFAULT_SORT);
   const sheetAnim = useRef(new Animated.Value(0)).current;
 
-  const [genres, setGenres] = useState<FilterOption[]>([]);
-  const [countries, setCountries] = useState<FilterOption[]>([]);
-  const [items, setItems] = useState<MovieItem[]>([]);
+  const initialExploreCache = getCachedPageSync<ExploreCachePayload>(
+    exploreCacheKey('all', '', '', DEFAULT_SORT)
+  );
+  const [genres, setGenres] = useState<FilterOption[]>(
+    () => initialExploreCache?.data.filters?.genres || []
+  );
+  const [countries, setCountries] = useState<FilterOption[]>(
+    () => initialExploreCache?.data.filters?.countries || []
+  );
+  const [items, setItems] = useState<MovieItem[]>(() => initialExploreCache?.data.data || []);
   const [page, setPage] = useState(1);
-  const [totalPages, setTotalPages] = useState(1);
-  const [loading, setLoading] = useState(true);
+  const [totalPages, setTotalPages] = useState(() => initialExploreCache?.data.total_pages || 1);
+  const [loading, setLoading] = useState(!initialExploreCache);
   const [loadingMore, setLoadingMore] = useState(false);
   const requestSeqRef = useRef(0);
+
+  const activeExploreKey = exploreCacheKey(type, genre, country, sort);
+  const exploreDiff = useListDiffTransition(
+    items.map((it) => String(it.videos_id)),
+    activeExploreKey
+  );
 
   const loadCatalog = useCallback(
     async (targetPage: number, append: boolean) => {
       const reqId = append ? requestSeqRef.current : ++requestSeqRef.current;
       const startedAt = Date.now();
-      if (append) setLoadingMore(true);
-      else setLoading(true);
+      const cacheKey = exploreCacheKey(type, genre, country, sort);
+      const cached = !append && targetPage === 1 ? getCachedPageSync<ExploreCachePayload>(cacheKey) : null;
+      const hasCachedImmediate = Boolean(cached && cached.data.data?.length > 0);
+
+      if (append) {
+        setLoadingMore(true);
+      } else if (hasCachedImmediate && cached) {
+        if (cached.data.filters?.genres?.length) setGenres(cached.data.filters.genres);
+        if (cached.data.filters?.countries?.length) setCountries(cached.data.filters.countries);
+        setTotalPages(cached.data.total_pages || 1);
+        setPage(1);
+        setItems(cached.data.data || []);
+        setLoading(false);
+      } else {
+        setLoading(true);
+      }
+
       try {
         const res = await fetchMoviesCatalogApi({
           page: targetPage,
@@ -96,7 +136,19 @@ export function ExploreScreen({ onOpenPreview }: ExploreScreenProps) {
         if (res.filters?.countries?.length) setCountries(res.filters.countries);
         setTotalPages(res.total_pages || 1);
         setPage(targetPage);
-        setItems((prev) => (append ? [...prev, ...(res.data || [])] : res.data || []));
+        const freshData = res.data || [];
+        setItems((prev) => (append ? [...prev, ...freshData] : freshData));
+        if (!append && targetPage === 1) {
+          void setCachedPage<ExploreCachePayload>(
+            cacheKey,
+            {
+              data: freshData,
+              total_pages: res.total_pages || 1,
+              filters: res.filters,
+            },
+            { userScoped: false }
+          );
+        }
       } catch (err) {
         if (isNetworkError(err)) {
           void reportNetworkFailure();
@@ -105,6 +157,8 @@ export function ExploreScreen({ onOpenPreview }: ExploreScreenProps) {
         if (reqId !== requestSeqRef.current) return;
         if (append) {
           setLoadingMore(false);
+        } else if (hasCachedImmediate) {
+          setLoading(false);
         } else {
           const remaining = Math.max(0, 340 - (Date.now() - startedAt));
           if (remaining > 0) {
@@ -173,7 +227,12 @@ export function ExploreScreen({ onOpenPreview }: ExploreScreenProps) {
       draftSort !== sort;
     setFilterSheetOpen(false);
     if (changed) {
-      setLoading(true);
+      const nextCached = getCachedPageSync<ExploreCachePayload>(
+        exploreCacheKey(draftType, draftGenre, draftCountry, draftSort)
+      );
+      if (!nextCached) {
+        setLoading(true);
+      }
       setType(draftType);
       setGenre(draftGenre);
       setCountry(draftCountry);
@@ -184,7 +243,12 @@ export function ExploreScreen({ onOpenPreview }: ExploreScreenProps) {
   const clearAllActiveFilters = () => {
     Haptics.selectionAsync();
     if (type !== 'all' || genre !== '' || country !== '' || sort !== DEFAULT_SORT) {
-      setLoading(true);
+      const nextCached = getCachedPageSync<ExploreCachePayload>(
+        exploreCacheKey('all', '', '', DEFAULT_SORT)
+      );
+      if (!nextCached) {
+        setLoading(true);
+      }
       setType('all');
       setGenre('');
       setCountry('');
@@ -285,10 +349,18 @@ export function ExploreScreen({ onOpenPreview }: ExploreScreenProps) {
           }}
           onEndReached={handleLoadMore}
           onEndReachedThreshold={0.4}
-          renderItem={({ item }) => (
-            <View style={{ marginBottom: 16 }}>
+          renderItem={({ item, index }) => (
+            <BouncyDiffItem
+              itemId={String(item.videos_id)}
+              diff={exploreDiff}
+              numColumns={3}
+              stepX={gridCardWidth + 10}
+              stepY={Math.round(gridCardWidth * 1.48) + 56}
+              index={index}
+              style={{ marginBottom: 16 }}
+            >
               <MovieCard item={item} layout="grid" width={gridCardWidth} onPress={onOpenPreview} />
-            </View>
+            </BouncyDiffItem>
           )}
           ListEmptyComponent={
             <Text style={styles.emptyText}>Không tìm thấy phim phù hợp bộ lọc.</Text>

@@ -1182,7 +1182,9 @@ const styles = StyleSheet.create({
   searchInput: {
     flex: 1,
     color: '#FFF',
-    fontSize: 13.5,
+    fontSize: 14,
+    letterSpacing: 0,
+    paddingVertical: 0,
   },
   turnOffTag: {
     backgroundColor: 'rgba(229, 9, 20, 0.72)',

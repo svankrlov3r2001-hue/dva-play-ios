@@ -16,6 +16,12 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AmbientAppBackground } from '../components/AmbientAppBackground';
 import { showAppAlert, showUnavailableMovieAlert } from '../components/AppAlertModal';
 import { BouncyButton } from '../components/BouncyButton';
+import {
+  AnimatedProgressBar,
+  BouncyDiffItem,
+  BouncyPulseHighlight,
+  useListDiffTransition,
+} from '../components/BouncyDiffMotion';
 import { GlassSurface } from '../components/GlassSurface';
 import { CachedImage } from '../components/LazyImage';
 import { MovieCard } from '../components/MovieCard';
@@ -34,6 +40,7 @@ import {
   syncOnlineProgressToOffline,
 } from '../services/downloadService';
 import { isNetworkError, reportNetworkFailure } from '../services/networkService';
+import { getCachedPageSync, setCachedPage } from '../services/pageCacheService';
 import {
   EpisodeItem,
   MovieDetail,
@@ -182,19 +189,33 @@ export function MovieDetailScreen({
 
   const loadDetails = useCallback(async (id: number, silent = false) => {
     const seq = ++detailReqSeqRef.current;
-    if (!silent) {
+    const detailKey = `detail:${id}`;
+    const cached = !silent
+      ? getCachedPageSync<{ movie: MovieDetail; related: MovieItem[] }>(detailKey)
+      : null;
+
+    if (cached?.data?.movie) {
+      setLoadError(null);
+      setMovie(cached.data.movie);
+      setRelated(cached.data.related || []);
+      setInWishlist(Boolean(cached.data.movie.in_wishlist));
+      setLoading(false);
+    } else if (!silent) {
       setLoading(true);
       setLoadError(null);
       setMovie(null);
       setSelectedSeasonIdx(0);
       setActiveTab('episodes');
     }
+
+    const effectiveSilent = silent || Boolean(cached?.data?.movie);
+
     try {
       const fetchWithRetry = async () => {
         try {
           return await fetchMovieDetailsApi(id);
         } catch (firstErr) {
-          if (detailReqSeqRef.current !== seq || silent) throw firstErr;
+          if (detailReqSeqRef.current !== seq || effectiveSilent) throw firstErr;
           await new Promise((resolve) => setTimeout(resolve, 800));
           if (detailReqSeqRef.current !== seq) throw firstErr;
           return await fetchMovieDetailsApi(id);
@@ -209,6 +230,11 @@ export function MovieDetailScreen({
       setMovie(res.movie);
       setRelated(res.related || []);
       setInWishlist(Boolean(res.movie?.in_wishlist));
+      void setCachedPage(
+        detailKey,
+        { movie: res.movie, related: res.related || [] },
+        { userScoped: true }
+      );
       if (res.movie?.videos_id && res.movie?.episode_progress) {
         void mergeServerEpisodeProgressToMeta(res.movie.videos_id, res.movie.episode_progress);
       }
@@ -226,7 +252,7 @@ export function MovieDetailScreen({
       }
     } catch (err: any) {
       if (detailReqSeqRef.current !== seq) return;
-      if (!silent) {
+      if (!effectiveSilent) {
         setLoadError(err?.message || 'Không thể tải chi tiết phim.');
       }
       if (isNetworkError(err)) {
@@ -244,6 +270,8 @@ export function MovieDetailScreen({
 
   useEffect(() => {
     if (visible && videosId) {
+      setSelectedSeasonIdx(0);
+      setActiveTab('episodes');
       void loadDetails(videosId, false);
     } else if (!visible) {
       detailReqSeqRef.current += 1;
@@ -267,11 +295,25 @@ export function MovieDetailScreen({
     try {
       const res = await toggleWishlistApi(movie.videos_id);
       setInWishlist(res.in_wishlist);
+      setMovie((prev) => {
+        if (!prev) return prev;
+        const nextMovie = { ...prev, in_wishlist: res.in_wishlist };
+        void setCachedPage(
+          `detail:${prev.videos_id}`,
+          { movie: nextMovie, related },
+          { userScoped: true }
+        );
+        return nextMovie;
+      });
     } catch {}
   };
 
   const currentSeason = movie?.seasons?.[selectedSeasonIdx];
   const seasonEpisodes = currentSeason?.episodes || movie?.episodes || [];
+  const episodeDiff = useListDiffTransition(
+    seasonEpisodes.map((e) => String(e.episodes_id)),
+    `${videosId || 0}_${currentSeason?.seasons_id || 0}`
+  );
 
   const handleOpenOfflineSheet = () => {
     if (!movie) return;
@@ -425,14 +467,11 @@ export function MovieDetailScreen({
                     {movie.watch_history.time_remaining || `${movie.watch_history.progress_percent}%`}
                   </Text>
                 </View>
-                <View style={styles.progressTrack}>
-                  <View
-                    style={[
-                      styles.progressFill,
-                      { width: `${movie.watch_history.progress_percent}%` },
-                    ]}
-                  />
-                </View>
+                <AnimatedProgressBar
+                  percent={movie.watch_history.progress_percent}
+                  trackStyle={styles.progressTrack}
+                  fillStyle={styles.progressFill}
+                />
               </View>
             ) : null}
 
@@ -619,43 +658,55 @@ export function MovieDetailScreen({
                             : 0;
                         const finalPct = Math.max(epProg, localPct);
                         return (
-                          <BouncyButton
+                          <BouncyDiffItem
                             key={ep.episodes_id}
-                            style={[styles.epBtn, isActive && styles.epBtnActive]}
-                            onPress={() => {
-                              if (showUnavailableMovieAlert(movie.title, movie.server_episode_status)) {
-                                return;
-                              }
-                              Haptics.selectionAsync();
-                              onPlay({
-                                videosId: movie.videos_id,
-                                streamCode: ep.stream_code,
-                                episodeId: ep.episodes_id,
-                                episodeNumber: idx + 1,
-                                seasonId: String(ep.seasons_id),
-                                title: movie.title,
-                                episodeTitle: ep.episodes_name,
-                                episodes: movie.episodes,
-                                posterUrl: movie.poster_url,
-                                thumbnailUrl: movie.thumbnail_url,
-                              });
-                            }}
+                            itemId={String(ep.episodes_id)}
+                            diff={episodeDiff}
+                            numColumns={4}
+                            stepX={82}
+                            stepY={48}
+                            index={idx}
                           >
-                            <Text style={[styles.epTxt, isActive && { color: '#FFF' }]} numberOfLines={1}>
-                              {ep.episodes_name}
-                            </Text>
-                            {finalPct > 0 ? (
-                              <View style={styles.epProgTrack}>
-                                <View
-                                  style={[
-                                    styles.epProgFill,
-                                    isActive && { backgroundColor: '#FFFFFF' },
-                                    { width: `${finalPct}%` },
-                                  ]}
-                                />
-                              </View>
-                            ) : null}
-                          </BouncyButton>
+                            <BouncyPulseHighlight
+                              triggerKey={isActive ? `active:${ep.stream_code}:${finalPct}` : 'idle'}
+                            >
+                              <BouncyButton
+                                style={[styles.epBtn, isActive && styles.epBtnActive]}
+                                onPress={() => {
+                                  if (showUnavailableMovieAlert(movie.title, movie.server_episode_status)) {
+                                    return;
+                                  }
+                                  Haptics.selectionAsync();
+                                  onPlay({
+                                    videosId: movie.videos_id,
+                                    streamCode: ep.stream_code,
+                                    episodeId: ep.episodes_id,
+                                    episodeNumber: idx + 1,
+                                    seasonId: String(ep.seasons_id),
+                                    title: movie.title,
+                                    episodeTitle: ep.episodes_name,
+                                    episodes: movie.episodes,
+                                    posterUrl: movie.poster_url,
+                                    thumbnailUrl: movie.thumbnail_url,
+                                  });
+                                }}
+                              >
+                                <Text style={[styles.epTxt, isActive && { color: '#FFF' }]} numberOfLines={1}>
+                                  {ep.episodes_name}
+                                </Text>
+                                {finalPct > 0 ? (
+                                  <AnimatedProgressBar
+                                    percent={finalPct}
+                                    trackStyle={styles.epProgTrack}
+                                    fillStyle={[
+                                      styles.epProgFill,
+                                      isActive && { backgroundColor: '#FFFFFF' },
+                                    ]}
+                                  />
+                                ) : null}
+                              </BouncyButton>
+                            </BouncyPulseHighlight>
+                          </BouncyDiffItem>
                         );
                       })}
                     </View>

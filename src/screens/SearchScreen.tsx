@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  ActivityIndicator,
   FlatList,
   Keyboard,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
@@ -13,40 +13,89 @@ import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BouncyButton } from '../components/BouncyButton';
+import { BouncyDiffItem, useListDiffTransition } from '../components/BouncyDiffMotion';
 import { GlassSurface } from '../components/GlassSurface';
-import { LazyImage } from '../components/LazyImage';
 import { MovieCard } from '../components/MovieCard';
+import { SkeletonCrossfade } from '../components/SkeletonCrossfade';
 import { ExploreGridSkeleton } from '../components/SkeletonLoaders';
 import { COLORS, RADII } from '../constants/config';
 import { fetchMoviesCatalogApi, searchSuggestApi } from '../services/api';
 import { isNetworkError, reportNetworkFailure } from '../services/networkService';
+import {
+  clearSearchHistory,
+  getCachedPageSync,
+  getSearchHistorySync,
+  recordSearchKeyword,
+  recordSearchMovie,
+  removeSearchKeyword,
+  removeSearchMovie,
+  SearchHistoryData,
+  setCachedPage,
+} from '../services/pageCacheService';
 import { MovieItem } from '../types/models';
 
 const QUICK_TAGS = ['Hành động', 'Anime', 'Hàn Quốc', 'Kinh dị', 'Marvel', 'Viễn tưởng'];
+const SEARCH_RECOMMENDED_KEY = 'search:recommended';
+const RECOMMENDED_TTL_MS = 30 * 60 * 1000;
 
 interface SearchScreenProps {
   onOpenPreview: (item: MovieItem) => void;
   onOpenDetail: (videosId: number) => void;
 }
 
-export function SearchScreen({ onOpenPreview, onOpenDetail }: SearchScreenProps) {
+export function SearchScreen({ onOpenPreview }: SearchScreenProps) {
   const insets = useSafeAreaInsets();
   const { width: winWidth, height: winHeight } = useWindowDimensions();
   const portraitWidth = Math.min(winWidth, winHeight);
   const gridCardWidth = Math.floor((portraitWidth - 32 - 20) / 3);
+  const gridStepY = Math.round(gridCardWidth * 1.48) + 56;
 
+  const initialRecCache = getCachedPageSync<MovieItem[]>(SEARCH_RECOMMENDED_KEY);
   const [query, setQuery] = useState('');
   const [suggestions, setSuggestions] = useState<MovieItem[]>([]);
+  const [suggestLoading, setSuggestLoading] = useState(false);
   const [results, setResults] = useState<MovieItem[]>([]);
-  const [recommended, setRecommended] = useState<MovieItem[]>([]);
-  const [loadingRecommended, setLoadingRecommended] = useState(true);
+  const [recommended, setRecommended] = useState<MovieItem[]>(() => initialRecCache?.data || []);
+  const [loadingRecommended, setLoadingRecommended] = useState(!initialRecCache);
   const [searching, setSearching] = useState(false);
   const [submitted, setSubmitted] = useState(false);
-  const recSeqRef = useRef(0);
+  const [history, setHistory] = useState<SearchHistoryData>(() => getSearchHistorySync());
 
-  const loadRecommended = useCallback(async () => {
+  const recSeqRef = useRef(0);
+  const suggestSeqRef = useRef(0);
+  const searchSeqRef = useRef(0);
+
+  const recDiff = useListDiffTransition(
+    recommended.map((m) => String(m.videos_id)),
+    'search_rec'
+  );
+  const suggestDiff = useListDiffTransition(
+    suggestions.map((m) => String(m.videos_id)),
+    `sug_${query.trim().toLowerCase()}`
+  );
+  const resultDiff = useListDiffTransition(
+    results.map((m) => String(m.videos_id)),
+    `res_${query.trim().toLowerCase()}`
+  );
+  const historyMoviesDiff = useListDiffTransition(
+    history.movies.map((m) => String(m.videos_id)),
+    'search_hist_movies'
+  );
+
+  const loadRecommended = useCallback(async (forceRefresh = false) => {
+    const cached = getCachedPageSync<MovieItem[]>(SEARCH_RECOMMENDED_KEY);
+    if (!forceRefresh && cached?.data && cached.data.length > 0) {
+      setRecommended(cached.data);
+      setLoadingRecommended(false);
+      if (Date.now() - cached.updatedAt < RECOMMENDED_TTL_MS) {
+        return;
+      }
+    }
+
     const seq = ++recSeqRef.current;
-    setLoadingRecommended(true);
+    if (!cached?.data?.length) {
+      setLoadingRecommended(true);
+    }
     try {
       const res = await fetchMoviesCatalogApi({
         page: 1,
@@ -54,7 +103,9 @@ export function SearchScreen({ onOpenPreview, onOpenDetail }: SearchScreenProps)
         sort: 'random',
       });
       if (seq === recSeqRef.current) {
-        setRecommended(res.data || []);
+        const list = res.data || [];
+        setRecommended(list);
+        void setCachedPage(SEARCH_RECOMMENDED_KEY, list, { userScoped: false });
       }
     } catch (err) {
       if (isNetworkError(err)) {
@@ -68,13 +119,16 @@ export function SearchScreen({ onOpenPreview, onOpenDetail }: SearchScreenProps)
   }, []);
 
   useEffect(() => {
-    loadRecommended();
+    setHistory(getSearchHistorySync());
+    void loadRecommended(false);
   }, [loadRecommended]);
 
   useEffect(() => {
     const q = query.trim();
     if (q.length < 2) {
+      suggestSeqRef.current += 1;
       setSuggestions([]);
+      setSuggestLoading(false);
       if (q.length === 0) {
         setResults([]);
         setSubmitted(false);
@@ -82,15 +136,42 @@ export function SearchScreen({ onOpenPreview, onOpenDetail }: SearchScreenProps)
       return;
     }
 
+    if (submitted) return;
+
+    const suggestKey = `search:suggest:${q.toLowerCase()}`;
+    const cached = getCachedPageSync<MovieItem[]>(suggestKey);
+    if (cached?.data) {
+      setSuggestions(cached.data);
+      setSuggestLoading(false);
+    } else {
+      setSuggestLoading(true);
+    }
+
+    const seq = ++suggestSeqRef.current;
     const timer = setTimeout(async () => {
       try {
-        const res = await searchSuggestApi(q);
-        setSuggestions(res.suggestions || []);
-      } catch {}
-    }, 260);
+        let list: MovieItem[] = [];
+        try {
+          const catalogRes = await fetchMoviesCatalogApi({ q, limit: 18, page: 1 });
+          list = catalogRes.data || [];
+        } catch {
+          const fallbackRes = await searchSuggestApi(q);
+          list = fallbackRes.suggestions || [];
+        }
+        if (seq !== suggestSeqRef.current) return;
+        setSuggestions(list);
+        void setCachedPage(suggestKey, list, { userScoped: false });
+      } catch {
+        // Keep cached suggestions silently
+      } finally {
+        if (seq === suggestSeqRef.current) {
+          setSuggestLoading(false);
+        }
+      }
+    }, 220);
 
     return () => clearTimeout(timer);
-  }, [query]);
+  }, [query, submitted]);
 
   const runFullSearch = async (keyword?: string) => {
     const q = (keyword ?? query).trim();
@@ -98,20 +179,49 @@ export function SearchScreen({ onOpenPreview, onOpenDetail }: SearchScreenProps)
     Keyboard.dismiss();
     if (keyword) setQuery(keyword);
     setSubmitted(true);
-    setSearching(true);
+    void recordSearchKeyword(q).then(setHistory).catch(() => {});
+
+    const queryKey = `search:query:${q.toLowerCase()}`;
+    const cached = getCachedPageSync<MovieItem[]>(queryKey);
+    if (cached?.data) {
+      setResults(cached.data);
+      setSearching(false);
+    } else {
+      setSearching(true);
+    }
+
+    const seq = ++searchSeqRef.current;
     try {
       const res = await fetchMoviesCatalogApi({ q, limit: 36, page: 1 });
-      setResults(res.data || []);
+      if (seq !== searchSeqRef.current) return;
+      const list = res.data || [];
+      setResults(list);
+      void setCachedPage(queryKey, list, { userScoped: false });
     } catch (err) {
       if (isNetworkError(err)) {
         void reportNetworkFailure();
       }
     } finally {
-      setSearching(false);
+      if (seq === searchSeqRef.current) {
+        setSearching(false);
+      }
     }
   };
 
+  const handleOpenSearchedMovie = useCallback(
+    (item: MovieItem, saveCurrentQuery = false) => {
+      Keyboard.dismiss();
+      if (saveCurrentQuery && query.trim().length >= 2) {
+        void recordSearchKeyword(query.trim()).then(setHistory).catch(() => {});
+      }
+      void recordSearchMovie(item).then(setHistory).catch(() => {});
+      onOpenPreview(item);
+    },
+    [query, onOpenPreview]
+  );
+
   const showIdleRecommendations = !submitted && query.trim().length < 2;
+  const hasSearchHistory = history.keywords.length > 0 || history.movies.length > 0;
 
   return (
     <View style={[styles.container, { paddingTop: insets.top + 8 }]}>
@@ -137,6 +247,7 @@ export function SearchScreen({ onOpenPreview, onOpenDetail }: SearchScreenProps)
               onPress={() => {
                 setQuery('');
                 setSuggestions([]);
+                setSuggestLoading(false);
                 setResults([]);
                 setSubmitted(false);
               }}
@@ -147,34 +258,49 @@ export function SearchScreen({ onOpenPreview, onOpenDetail }: SearchScreenProps)
         </GlassSurface>
       </View>
 
-      {searching ? (
-        <View style={styles.center}>
-          <ActivityIndicator size="large" color={COLORS.accent} />
-        </View>
-      ) : submitted ? (
-        <FlatList
-          key="search-results-grid"
-          data={results}
-          numColumns={3}
-          initialNumToRender={9}
-          maxToRenderPerBatch={6}
-          windowSize={5}
-          removeClippedSubviews={false}
-          keyExtractor={(item, idx) => `res_${item.videos_id}_${idx}`}
-          columnWrapperStyle={styles.gridRowPadded}
-          contentContainerStyle={{
-            paddingTop: 12,
-            paddingBottom: insets.bottom + 110,
-          }}
-          renderItem={({ item }) => (
-            <View style={{ marginBottom: 16 }}>
-              <MovieCard item={item} layout="grid" width={gridCardWidth} onPress={onOpenPreview} />
-            </View>
-          )}
-          ListEmptyComponent={
-            <Text style={styles.emptyText}>Không tìm thấy kết quả cho "{query}".</Text>
-          }
-        />
+      {submitted ? (
+        <SkeletonCrossfade
+          loading={searching}
+          backgroundColor="transparent"
+          skeleton={<ExploreGridSkeleton cardWidth={gridCardWidth} active={searching} />}
+        >
+          <FlatList
+            key="search-results-grid"
+            data={results}
+            numColumns={3}
+            initialNumToRender={9}
+            maxToRenderPerBatch={6}
+            windowSize={5}
+            removeClippedSubviews={false}
+            keyExtractor={(item, idx) => `res_${item.videos_id}_${idx}`}
+            columnWrapperStyle={styles.gridRowPadded}
+            contentContainerStyle={{
+              paddingTop: 12,
+              paddingBottom: insets.bottom + 110,
+            }}
+            renderItem={({ item, index }) => (
+              <BouncyDiffItem
+                itemId={String(item.videos_id)}
+                diff={resultDiff}
+                numColumns={3}
+                stepX={gridCardWidth + 10}
+                stepY={gridStepY}
+                index={index}
+                style={{ marginBottom: 16 }}
+              >
+                <MovieCard
+                  item={item}
+                  layout="grid"
+                  width={gridCardWidth}
+                  onPress={(m) => handleOpenSearchedMovie(m, true)}
+                />
+              </BouncyDiffItem>
+            )}
+            ListEmptyComponent={
+              <Text style={styles.emptyText}>Không tìm thấy kết quả cho "{query}".</Text>
+            }
+          />
+        </SkeletonCrossfade>
       ) : showIdleRecommendations ? (
         <FlatList
           key="search-recommended-grid"
@@ -192,6 +318,103 @@ export function SearchScreen({ onOpenPreview, onOpenDetail }: SearchScreenProps)
           }}
           ListHeaderComponent={
             <View style={styles.quickSection}>
+              {hasSearchHistory ? (
+                <View style={styles.historyBlock}>
+                  <View style={styles.recHeaderRowCompact}>
+                    <View style={styles.recTitleLeft}>
+                      <Ionicons name="time-outline" size={16} color={COLORS.textSecondary} />
+                      <Text style={styles.subTitleInline}>Tìm kiếm gần đây</Text>
+                    </View>
+                    <BouncyButton
+                      activeOpacity={0.8}
+                      style={styles.clearHistBtn}
+                      onPress={() => {
+                        Haptics.selectionAsync();
+                        void clearSearchHistory().then(setHistory).catch(() => {});
+                      }}
+                    >
+                      <Text style={styles.clearHistText}>Xóa tất cả</Text>
+                    </BouncyButton>
+                  </View>
+
+                  {history.keywords.length > 0 ? (
+                    <ScrollView
+                      horizontal
+                      showsHorizontalScrollIndicator={false}
+                      contentContainerStyle={styles.historyChipsRow}
+                      style={{ marginHorizontal: -16, marginBottom: history.movies.length > 0 ? 12 : 14 }}
+                    >
+                      {history.keywords.map((kw) => (
+                        <View key={kw} style={styles.historyChip}>
+                          <BouncyButton
+                            style={styles.historyChipMain}
+                            onPress={() => {
+                              Haptics.selectionAsync();
+                              void runFullSearch(kw);
+                            }}
+                          >
+                            <Ionicons name="search-outline" size={13} color={COLORS.muted} />
+                            <Text style={styles.historyChipText} numberOfLines={1}>
+                              {kw}
+                            </Text>
+                          </BouncyButton>
+                          <BouncyButton
+                            hitSlop={6}
+                            onPress={() => {
+                              Haptics.selectionAsync();
+                              void removeSearchKeyword(kw).then(setHistory).catch(() => {});
+                            }}
+                          >
+                            <Ionicons name="close" size={14} color={COLORS.muted} />
+                          </BouncyButton>
+                        </View>
+                      ))}
+                    </ScrollView>
+                  ) : null}
+
+                  {history.movies.length > 0 ? (
+                    <FlatList
+                      horizontal
+                      showsHorizontalScrollIndicator={false}
+                      data={history.movies}
+                      keyExtractor={(it) => `hist_mv_${it.videos_id}`}
+                      style={{ marginHorizontal: -16, marginBottom: 14 }}
+                      contentContainerStyle={{ paddingHorizontal: 16 }}
+                      renderItem={({ item, index }) => (
+                        <BouncyDiffItem
+                          itemId={String(item.videos_id)}
+                          diff={historyMoviesDiff}
+                          stepX={128}
+                          numColumns={1}
+                          index={index}
+                        >
+                          <View style={styles.historyMovieWrap}>
+                            <MovieCard
+                              item={item}
+                              layout="vertical"
+                              width={116}
+                              onPress={(m) => handleOpenSearchedMovie(m, false)}
+                            />
+                            <BouncyButton
+                              hitSlop={6}
+                              style={styles.historyMovieRemoveBtn}
+                              onPress={() => {
+                                Haptics.selectionAsync();
+                                void removeSearchMovie(item.videos_id)
+                                  .then(setHistory)
+                                  .catch(() => {});
+                              }}
+                            >
+                              <Ionicons name="close" size={12} color="#FFF" />
+                            </BouncyButton>
+                          </View>
+                        </BouncyDiffItem>
+                      )}
+                    />
+                  ) : null}
+                </View>
+              ) : null}
+
               <Text style={styles.subTitle}>Từ khóa gợi ý</Text>
               <View style={styles.tagWrap}>
                 {QUICK_TAGS.map((tag) => (
@@ -219,7 +442,7 @@ export function SearchScreen({ onOpenPreview, onOpenDetail }: SearchScreenProps)
                   style={styles.refreshRecBtn}
                   onPress={() => {
                     Haptics.selectionAsync();
-                    loadRecommended();
+                    void loadRecommended(true);
                   }}
                 >
                   <Ionicons name="shuffle-outline" size={15} color={COLORS.textSecondary} />
@@ -228,10 +451,23 @@ export function SearchScreen({ onOpenPreview, onOpenDetail }: SearchScreenProps)
               </View>
             </View>
           }
-          renderItem={({ item }) => (
-            <View style={{ marginBottom: 16 }}>
-              <MovieCard item={item} layout="grid" width={gridCardWidth} onPress={onOpenPreview} />
-            </View>
+          renderItem={({ item, index }) => (
+            <BouncyDiffItem
+              itemId={String(item.videos_id)}
+              diff={recDiff}
+              numColumns={3}
+              stepX={gridCardWidth + 10}
+              stepY={gridStepY}
+              index={index}
+              style={{ marginBottom: 16 }}
+            >
+              <MovieCard
+                item={item}
+                layout="grid"
+                width={gridCardWidth}
+                onPress={(m) => handleOpenSearchedMovie(m, false)}
+              />
+            </BouncyDiffItem>
           )}
           ListEmptyComponent={
             loadingRecommended ? (
@@ -242,41 +478,49 @@ export function SearchScreen({ onOpenPreview, onOpenDetail }: SearchScreenProps)
           }
         />
       ) : (
-        <FlatList
-          key="search-suggestions-list"
-          data={suggestions}
-          keyboardShouldPersistTaps="handled"
-          keyExtractor={(item, idx) => `sug_${item.videos_id}_${idx}`}
-          contentContainerStyle={{
-            paddingHorizontal: 16,
-            paddingTop: 10,
-            paddingBottom: insets.bottom + 110,
-          }}
-          renderItem={({ item }) => (
-            <BouncyButton
-              bounciness="gentle"
-              style={styles.suggestRow}
-              onPress={() => onOpenDetail(item.videos_id)}
-            >
-              <LazyImage
-                uri={item.thumbnail_url || item.poster_url}
-                style={styles.suggestThumb}
-                resizeMode="cover"
-              />
-              <View style={{ flex: 1 }}>
-                <Text style={styles.suggestTitle} numberOfLines={1}>
-                  {item.title}
-                </Text>
-                <Text style={styles.suggestMeta}>
-                  {item.is_tvseries === 1 ? 'Phim Bộ' : 'Phim lẻ'}
-                  {item.year ? ` • ${item.year}` : ''}
-                  {item.video_quality ? ` • ${item.video_quality}` : ''}
-                </Text>
-              </View>
-              <Ionicons name="chevron-forward" size={18} color={COLORS.muted} />
-            </BouncyButton>
-          )}
-        />
+        <SkeletonCrossfade
+          loading={suggestLoading}
+          backgroundColor="transparent"
+          skeleton={<ExploreGridSkeleton cardWidth={gridCardWidth} active={suggestLoading} />}
+        >
+          <FlatList
+            key="search-suggestions-grid"
+            data={suggestions}
+            numColumns={3}
+            initialNumToRender={9}
+            maxToRenderPerBatch={6}
+            windowSize={5}
+            removeClippedSubviews={false}
+            keyboardShouldPersistTaps="handled"
+            keyExtractor={(item, idx) => `sug_${item.videos_id}_${idx}`}
+            columnWrapperStyle={styles.gridRowPadded}
+            contentContainerStyle={{
+              paddingTop: 12,
+              paddingBottom: insets.bottom + 110,
+            }}
+            renderItem={({ item, index }) => (
+              <BouncyDiffItem
+                itemId={String(item.videos_id)}
+                diff={suggestDiff}
+                numColumns={3}
+                stepX={gridCardWidth + 10}
+                stepY={gridStepY}
+                index={index}
+                style={{ marginBottom: 16 }}
+              >
+                <MovieCard
+                  item={item}
+                  layout="grid"
+                  width={gridCardWidth}
+                  onPress={(m) => handleOpenSearchedMovie(m, true)}
+                />
+              </BouncyDiffItem>
+            )}
+            ListEmptyComponent={
+              <Text style={styles.emptyText}>Không có gợi ý phù hợp cho "{query}".</Text>
+            }
+          />
+        </SkeletonCrossfade>
       )}
     </View>
   );
@@ -309,10 +553,82 @@ const styles = StyleSheet.create({
     flex: 1,
     color: '#FFF',
     fontSize: 15,
+    letterSpacing: 0,
+    paddingVertical: 0,
   },
   quickSection: {
     paddingHorizontal: 16,
     marginTop: 12,
+  },
+  historyBlock: {
+    marginBottom: 6,
+  },
+  recHeaderRowCompact: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 10,
+  },
+  subTitleInline: {
+    color: COLORS.textSecondary,
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  clearHistBtn: {
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 999,
+    backgroundColor: 'rgba(255,255,255,0.08)',
+  },
+  clearHistText: {
+    color: '#FCA5A5',
+    fontSize: 11.5,
+    fontWeight: '600',
+  },
+  historyChipsRow: {
+    paddingHorizontal: 16,
+    gap: 8,
+    alignItems: 'center',
+  },
+  historyChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: 'rgba(255,255,255,0.08)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.14)',
+    paddingLeft: 11,
+    paddingRight: 9,
+    paddingVertical: 7,
+    borderRadius: 999,
+    maxWidth: 200,
+  },
+  historyChipMain: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    flexShrink: 1,
+  },
+  historyChipText: {
+    color: '#FFF',
+    fontSize: 12.5,
+    fontWeight: '600',
+    flexShrink: 1,
+  },
+  historyMovieWrap: {
+    position: 'relative',
+  },
+  historyMovieRemoveBtn: {
+    position: 'absolute',
+    top: 6,
+    right: 18,
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    backgroundColor: 'rgba(0,0,0,0.68)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    zIndex: 6,
   },
   subTitle: {
     color: COLORS.textSecondary,
@@ -372,11 +688,6 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '600',
   },
-  center: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
   gridRowPadded: {
     paddingHorizontal: 16,
     justifyContent: 'flex-start',
@@ -388,29 +699,5 @@ const styles = StyleSheet.create({
     marginTop: 48,
     paddingHorizontal: 24,
     fontSize: 14,
-  },
-  suggestRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    paddingVertical: 10,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: 'rgba(255,255,255,0.08)',
-  },
-  suggestThumb: {
-    width: 48,
-    height: 68,
-    borderRadius: 10,
-    backgroundColor: COLORS.cardPlaceholder,
-  },
-  suggestTitle: {
-    color: '#FFF',
-    fontSize: 14.5,
-    fontWeight: '700',
-  },
-  suggestMeta: {
-    color: COLORS.muted,
-    fontSize: 12,
-    marginTop: 3,
   },
 });

@@ -19,11 +19,13 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { COLORS } from '../constants/config';
 import { fetchPopupInfoApi, toggleWishlistApi } from '../services/api';
 import { isNetworkError, reportNetworkFailure } from '../services/networkService';
+import { getCachedPageSync, setCachedPage } from '../services/pageCacheService';
 import { resolvePlayableTrailer } from '../services/trailerService';
 import { MovieItem, PopupInfo, ServerEpisodeStatus } from '../types/models';
 import { AmbientAppBackground } from './AmbientAppBackground';
 import { showUnavailableMovieAlert } from './AppAlertModal';
 import { BouncyButton } from './BouncyButton';
+import { AnimatedProgressBar } from './BouncyDiffMotion';
 import { GlassSurface } from './GlassSurface';
 import { CachedImage } from './LazyImage';
 import { SkeletonCrossfade } from './SkeletonCrossfade';
@@ -139,6 +141,7 @@ export function PreviewSheetModal({
   const initialWishlistRef = useRef(Boolean(initialMovie?.in_wishlist));
   initialWishlistRef.current = Boolean(initialMovie?.in_wishlist);
   const loadedVideosIdRef = useRef<number | null>(null);
+  const trailerLoadedSigRef = useRef<string>('');
 
   const fullHeightRef = useRef(fullHeight);
   fullHeightRef.current = fullHeight;
@@ -550,6 +553,7 @@ export function PreviewSheetModal({
   useEffect(() => {
     if (!visible || !videosId) {
       loadedVideosIdRef.current = null;
+      trailerLoadedSigRef.current = '';
       activeTokenRef.current += 1;
       setLoading(false);
       setInfo(null);
@@ -570,9 +574,19 @@ export function PreviewSheetModal({
     loadedVideosIdRef.current = videosId;
 
     let cancelled = false;
-    setLoading(true);
-    setInfo(null);
-    setInWishlist(initialWishlistRef.current);
+    const popupKey = `popup:${videosId}`;
+    const cached = getCachedPageSync<PopupInfo>(popupKey);
+
+    if (cached?.data) {
+      setInfo(cached.data);
+      setInWishlist(Boolean(cached.data.in_wishlist));
+      setLoading(false);
+    } else {
+      setLoading(true);
+      setInfo(null);
+      setInWishlist(initialWishlistRef.current);
+    }
+
     setTrailerActive(false);
     trailerOpacity.setValue(0);
     seekAppliedRef.current = false;
@@ -585,8 +599,9 @@ export function PreviewSheetModal({
         if (cancelled) return;
         setInfo(res);
         setInWishlist(Boolean(res.in_wishlist));
+        void setCachedPage(popupKey, res, { userScoped: true });
       } catch (err) {
-        if (!cancelled && isNetworkError(err)) {
+        if (!cancelled && !cached?.data && isNetworkError(err)) {
           onCloseRef.current();
           void reportNetworkFailure();
         }
@@ -601,10 +616,22 @@ export function PreviewSheetModal({
   }, [visible, videosId, player, trailerOpacity]);
 
   // Phase 2: Load & seek trailer >= 200s asynchronously after movie metadata is ready
+  const trailerInfoSig =
+    isOpen && videosId && info && info.videos_id === videosId
+      ? `${videosId}|${info.url_trailer_hls || ''}|${info.url_trailer_stream || ''}|${info.url_trailer_fallback || ''}|${info.server_episode_status || ''}`
+      : '';
+
   useEffect(() => {
-    if (!isOpen || !videosId || !info || info.videos_id !== videosId) {
+    if (!trailerInfoSig || !videosId || !info || info.videos_id !== videosId) {
+      if (!isOpen || !videosId) {
+        trailerLoadedSigRef.current = '';
+      }
       return;
     }
+    if (trailerLoadedSigRef.current === trailerInfoSig) {
+      return;
+    }
+    trailerLoadedSigRef.current = trailerInfoSig;
 
     const token = ++activeTokenRef.current;
     let cancelled = false;
@@ -647,7 +674,7 @@ export function PreviewSheetModal({
         player.pause();
       } catch {}
     };
-  }, [isOpen, videosId, info, player, trailerOpacity]);
+  }, [trailerInfoSig, isOpen, videosId, info, player, trailerOpacity]);
 
   const handleToggleWishlist = async () => {
     if (!videosId) return;
@@ -655,6 +682,12 @@ export function PreviewSheetModal({
     try {
       const res = await toggleWishlistApi(videosId);
       setInWishlist(res.in_wishlist);
+      setInfo((prev) => {
+        if (!prev) return prev;
+        const next = { ...prev, in_wishlist: res.in_wishlist };
+        void setCachedPage(`popup:${videosId}`, next, { userScoped: true });
+        return next;
+      });
     } catch {}
   };
 
@@ -887,9 +920,11 @@ export function PreviewSheetModal({
                               {info.time_remaining || `${progressPct}%`}
                             </Text>
                           </View>
-                          <View style={styles.progressBarBg}>
-                            <View style={[styles.progressBarFill, { width: `${progressPct}%` }]} />
-                          </View>
+                          <AnimatedProgressBar
+                            percent={progressPct}
+                            trackStyle={styles.progressBarBg}
+                            fillStyle={styles.progressBarFill}
+                          />
                         </View>
                       ) : null}
 

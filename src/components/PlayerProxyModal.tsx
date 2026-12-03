@@ -1061,6 +1061,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     color: '#FFFFFF',
     fontSize: 13,
+    letterSpacing: 0,
   },
   passwordInputWrap: {
     height: 38,
@@ -1075,6 +1076,7 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
     fontSize: 13,
     paddingVertical: 0,
+    letterSpacing: 0,
   },
   actionRow: {
     flexDirection: 'row',

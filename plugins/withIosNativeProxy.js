@@ -7036,6 +7036,7 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
   private var dvaPipMinimized: Bool = false
   private var dvaPendingRestoreCompletion: ((Bool) -> Void)? = nil
   private var dvaPendingRestoreGeneration: Int = 0
+  private var dvaContrastResumeGen: Int = 0
   private weak var dvaAttachedChildController: UIViewController?
   private let dvaPipSubRenderer = DvaPipSubtitleRenderer()
   private weak var dvaObservedAvPlayer: AVPlayer?
@@ -7318,7 +7319,7 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
         }
       }
     }
-    item.textStyleRules = shouldEnable ? dvaBuildPipTextStyleRules() : nil
+    item.textStyleRules = shouldEnable ? dvaBuildPipTextStyleRules() : dvaBuildPipHiddenTextStyleRules()
   }
 
   private func dvaWarmLegibleGroupAndSync(for item: AVPlayerItem, enableInPip: Bool) {
@@ -7398,6 +7399,19 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
       kCMTextMarkupAttribute_BackgroundColorARGB as String: bg,
       kCMTextMarkupAttribute_CharacterEdgeStyle as String: kCMTextMarkupCharacterEdgeStyle_DropShadow as String,
       kCMTextMarkupAttribute_RelativeFontSize as String: NSNumber(value: 115)
+    ]
+    if let rule = AVTextStyleRule(textMarkupAttributes: attrs) {
+      return [rule]
+    }
+    return nil
+  }
+
+  private func dvaBuildPipHiddenTextStyleRules() -> [AVTextStyleRule]? {
+    let clear: [NSNumber] = [NSNumber(value: 0.0), NSNumber(value: 0.0), NSNumber(value: 0.0), NSNumber(value: 0.0)]
+    let attrs: [String: Any] = [
+      kCMTextMarkupAttribute_ForegroundColorARGB as String: clear,
+      kCMTextMarkupAttribute_BackgroundColorARGB as String: clear,
+      kCMTextMarkupAttribute_CharacterEdgeStyle as String: kCMTextMarkupCharacterEdgeStyle_None as String
     ]
     if let rule = AVTextStyleRule(textMarkupAttributes: attrs) {
       return [rule]
@@ -7523,54 +7537,9 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     guard let avPlayer = self.player?.ref, let item = avPlayer.currentItem else {
       return
     }
-    let offCriteria = AVPlayerMediaSelectionCriteria(preferredLanguages: [], preferredMediaCharacteristics: [.legible])
-    avPlayer.setMediaSelectionCriteria(offCriteria, forMediaCharacteristic: .legible)
-    avPlayer.appliesMediaSelectionCriteriaAutomatically = false
-    item.textStyleRules = nil
-
-    if dvaCachedLegibleItem === item, let cachedGroup = dvaCachedLegibleGroup {
-      if item.currentMediaSelection.selectedMediaOption(in: cachedGroup) != nil {
-        item.select(nil, in: cachedGroup)
-      }
-      return
-    }
-    if #available(iOS 15.0, *) {
-      Task { @MainActor [weak self, weak item] in
-        guard let self,
-              !self.dvaIsInPip,
-              !self.dvaIsPreparingPip,
-              !self.dvaIsStoppingPip,
-              !self.playerViewController.isInPictureInPicture,
-              let currentAvPlayer = self.player?.ref,
-              let currentItem = currentAvPlayer.currentItem,
-              currentItem === item else {
-          return
-        }
-        let group = try? await currentItem.asset.loadMediaSelectionGroup(for: .legible)
-        guard currentAvPlayer.currentItem === currentItem,
-              !self.dvaIsInPip,
-              !self.dvaIsPreparingPip,
-              !self.dvaIsStoppingPip,
-              !self.playerViewController.isInPictureInPicture else {
-          return
-        }
-        self.dvaCachedLegibleItem = currentItem
-        self.dvaCachedLegibleGroup = group
-        if let group {
-          if currentItem.currentMediaSelection.selectedMediaOption(in: group) != nil {
-            currentItem.select(nil, in: group)
-          }
-        } else {
-          for track in currentItem.tracks {
-            if let mType = track.assetTrack?.mediaType,
-               (mType == .subtitle || mType == .text || mType == .closedCaption),
-               track.isEnabled {
-              track.isEnabled = false
-            }
-          }
-        }
-      }
-    }
+    // Hide native PiP subtitles cleanly via zero-alpha style rules instead of mutating
+    // media selection / track.isEnabled, avoiding AVFoundation decoder pipeline flushes & stutter.
+    item.textStyleRules = dvaBuildPipHiddenTextStyleRules()
   }
   #endif`
   );
@@ -7691,6 +7660,7 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     NotificationCenter.default.post(name: Notification.Name("${DVA_ENSURE_MEDIA_SERVERS_NOTIF}"), object: nil)
     dvaBeginPipBackgroundGrace()
     #if canImport(Metal)
+    dvaContrastResumeGen += 1
     _contrastOverlayView?.isInPictureInPicture = true
     #endif
     dvaApplyPipSubtitleSelection(enable: true)
@@ -7755,7 +7725,7 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     dvaPendingRestoreCompletion = completionHandler
     dvaPendingRestoreGeneration += 1
     let gen = dvaPendingRestoreGeneration
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) { [weak self] in
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
       MainActor.assumeIsolated {
         guard let self, self.dvaPendingRestoreGeneration == gen else { return }
         self.dvaResolvePendingPipRestore(success: true)
@@ -7771,6 +7741,7 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     dvaIsStoppingPip = false
     dvaBeginPipBackgroundGrace()
     #if canImport(Metal)
+    dvaContrastResumeGen += 1
     _contrastOverlayView?.isInPictureInPicture = true
     #endif
     dvaApplyPipSubtitleSelection(enable: true)
@@ -7787,14 +7758,21 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     dvaLastAppliedPipSubKey = nil
     dvaResolvePendingPipRestore(success: true)
     dvaEndPipBackgroundGrace()
+    dvaClearPipSubtitleSelectionAfterStop()
     #if canImport(Metal)
-    _contrastOverlayView?.isInPictureInPicture = false
-    #endif
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+    dvaContrastResumeGen += 1
+    let resumeGen = dvaContrastResumeGen
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { [weak self] in
       MainActor.assumeIsolated {
-        self?.dvaClearPipSubtitleSelectionAfterStop()
+        guard let self,
+              self.dvaContrastResumeGen == resumeGen,
+              !self.dvaIsInPip,
+              !self.dvaIsPreparingPip,
+              !self.playerViewController.isInPictureInPicture else { return }
+        self._contrastOverlayView?.isInPictureInPicture = false
       }
     }
+    #endif
     #endif
     onPictureInPictureStop()
   }`
