@@ -5905,8 +5905,8 @@ private final class DvaMetalContrastRenderer: @unchecked Sendable {
     output: AVPlayerItemVideoOutput,
     fallbackItemTime: CMTime?,
     isPausedPlayback: Bool,
-    onFirstFramePresented: @escaping @Sendable () -> Void,
-    onFadeOutComplete: @escaping @Sendable () -> Void
+    onFirstFramePresented: @escaping @MainActor @Sendable () -> Void,
+    onFadeOutComplete: @escaping @MainActor @Sendable () -> Void
   ) {
     let now = CACurrentMediaTime()
     let hostTime = output.itemTime(forHostTime: now)
@@ -5960,8 +5960,8 @@ private final class DvaMetalContrastRenderer: @unchecked Sendable {
     fallbackTime: CMTime?,
     mixFactor: Float,
     triggerFadeOutComplete: Bool,
-    onFirstFramePresented: @escaping @Sendable () -> Void,
-    onFadeOutComplete: @escaping @Sendable () -> Void
+    onFirstFramePresented: @escaping @MainActor @Sendable () -> Void,
+    onFadeOutComplete: @escaping @MainActor @Sendable () -> Void
   ) {
     defer {
       stateLock.lock()
@@ -6013,7 +6013,9 @@ private final class DvaMetalContrastRenderer: @unchecked Sendable {
         pendingFadeOutCallback = false
         stateLock.unlock()
         DispatchQueue.main.async {
-          onFadeOutComplete()
+          MainActor.assumeIsolated {
+            onFadeOutComplete()
+          }
         }
       }
       return
@@ -6123,12 +6125,16 @@ private final class DvaMetalContrastRenderer: @unchecked Sendable {
 
     if needFirstNotify {
       DispatchQueue.main.async {
-        onFirstFramePresented()
+        MainActor.assumeIsolated {
+          onFirstFramePresented()
+        }
       }
     }
     if triggerFadeOutComplete {
       DispatchQueue.main.async {
-        onFadeOutComplete()
+        MainActor.assumeIsolated {
+          onFadeOutComplete()
+        }
       }
     }
   }
@@ -6334,14 +6340,16 @@ private final class DvaVideoContrastOverlayView: UIView {
     renderer?.setGravity(pvc.videoGravity.rawValue)
     videoGravityObserver = pvc.observe(\\.videoGravity, options: [.new]) { [weak self] _, _ in
       DispatchQueue.main.async {
-        guard let self else { return }
-        if let grav = self.ownerPlayerViewController?.videoGravity.rawValue {
-          self.renderer?.setGravity(grav)
-        }
-        if self.isEnabled {
-          self.stepFrame()
-        } else if self.isPrewarmed {
-          self.stepFrame(allowPrewarmSingleShot: true)
+        MainActor.assumeIsolated {
+          guard let self else { return }
+          if let grav = self.ownerPlayerViewController?.videoGravity.rawValue {
+            self.renderer?.setGravity(grav)
+          }
+          if self.isEnabled {
+            self.stepFrame()
+          } else if self.isPrewarmed {
+            self.stepFrame(allowPrewarmSingleShot: true)
+          }
         }
       }
     }
@@ -6377,12 +6385,16 @@ private final class DvaVideoContrastOverlayView: UIView {
     attachToItem(player.currentItem)
     currentItemObserver = player.observe(\\.currentItem, options: [.new]) { [weak self] avPlayer, _ in
       DispatchQueue.main.async {
-        self?.attachToItem(avPlayer.currentItem)
+        MainActor.assumeIsolated {
+          self?.attachToItem(avPlayer.currentItem)
+        }
       }
     }
     externalPlaybackObserver = player.observe(\\.isExternalPlaybackActive, options: [.new]) { [weak self] _, _ in
       DispatchQueue.main.async {
-        self?.updateActiveState()
+        MainActor.assumeIsolated {
+          self?.updateActiveState()
+        }
       }
     }
     updateActiveState()
@@ -6515,9 +6527,11 @@ private final class DvaVideoContrastOverlayView: UIView {
       ensureOutputAttached()
       ensureDisplayLinkRunning()
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-        guard let self else { return }
-        guard self.transitionGeneration == gen && !self.isEnabled && self.isFadingOut else { return }
-        self.stopDisplayLinkAndOutputImmediately()
+        MainActor.assumeIsolated {
+          guard let self else { return }
+          guard self.transitionGeneration == gen && !self.isEnabled && self.isFadingOut else { return }
+          self.stopDisplayLinkAndOutputImmediately()
+        }
       }
     } else {
       transitionGeneration += 1
@@ -7075,6 +7089,17 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     }
   }
 
+  private func dvaFindParentViewController() -> UIViewController? {
+    var responder: UIResponder? = self.next
+    while let current = responder {
+      if let vc = current as? UIViewController {
+        return vc
+      }
+      responder = current.next
+    }
+    return self.window?.rootViewController
+  }
+
   private func dvaSyncChildViewControllerAttachment() {
     let currentVC = playerViewController
     if let prevVC = dvaAttachedChildController, prevVC !== currentVC {
@@ -7086,7 +7111,7 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
       }
       return
     }
-    guard let parentVC: UIViewController = self.reactViewController() else {
+    guard let parentVC = dvaFindParentViewController() else {
       return
     }
     if parentVC is UINavigationController || parentVC is UITabBarController {
@@ -7731,8 +7756,10 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     dvaPendingRestoreGeneration += 1
     let gen = dvaPendingRestoreGeneration
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) { [weak self] in
-      guard let self, self.dvaPendingRestoreGeneration == gen else { return }
-      self.dvaResolvePendingPipRestore(success: true)
+      MainActor.assumeIsolated {
+        guard let self, self.dvaPendingRestoreGeneration == gen else { return }
+        self.dvaResolvePendingPipRestore(success: true)
+      }
     }
   }
   #endif
@@ -7764,7 +7791,9 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     _contrastOverlayView?.isInPictureInPicture = false
     #endif
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
-      self?.dvaClearPipSubtitleSelectionAfterStop()
+      MainActor.assumeIsolated {
+        self?.dvaClearPipSubtitleSelectionAfterStop()
+      }
     }
     #endif
     onPictureInPictureStop()
