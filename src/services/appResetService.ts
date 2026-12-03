@@ -16,6 +16,10 @@ import {
 import { syncMovieNotificationsConfig } from './notificationService';
 import { resetProxyToFactoryAsync } from './proxyService';
 import { clearShortsCache } from './shortsService';
+import {
+  clearAllShortsPreloadWithStats,
+  updateShortsPreloadPolicy,
+} from './shortsPreloadService';
 import { clearImageCacheWithStats, setImageCacheAutoDeleteDays } from './imageCacheService';
 import { clearPageCacheWithStats, setPageCacheAutoDeleteDays } from './pageCacheService';
 
@@ -261,6 +265,22 @@ export async function runAppResetFlow(opts: {
           : 'Kho ngoại tuyến trống',
       tone: 'cleaned',
     });
+
+    const shortsPreloadStats = await clearAllShortsPreloadWithStats().catch(() => ({
+      deletedCount: 0,
+      freedBytes: 0,
+    }));
+    totalFreedBytes += shortsPreloadStats.freedBytes;
+
+    entries.push({
+      id: 'shorts_preload_wiped',
+      label: 'Video ngắn (Shorts) tải trước',
+      detail:
+        shortsPreloadStats.deletedCount > 0
+          ? `Đã xoá ${shortsPreloadStats.deletedCount} video (${formatCleanedSizeBadge(shortsPreloadStats.freedBytes)})`
+          : 'Kho Shorts tải trước trống',
+      tone: 'cleaned',
+    });
   } else {
     emit(48, 'Đang xoá phụ đề ngoại tuyến cũ...');
     await sleepMs(160);
@@ -316,6 +336,12 @@ export async function runAppResetFlow(opts: {
   });
   void setImageCacheAutoDeleteDays(DEFAULT_SETTINGS.imageCacheAutoDeleteDays);
   void setPageCacheAutoDeleteDays(DEFAULT_SETTINGS.imageCacheAutoDeleteDays);
+  updateShortsPreloadPolicy({
+    enabled: DEFAULT_SETTINGS.shortsPreloadEnabled,
+    preloadCount: DEFAULT_SETTINGS.shortsPreloadCount,
+    limitGb: DEFAULT_SETTINGS.shortsStorageLimitGb,
+    allowCellular: DEFAULT_SETTINGS.shortsAllowCellular,
+  });
   syncMovieNotificationsConfig(DEFAULT_SETTINGS.movieNotificationsEnabled);
 
   entries.push({

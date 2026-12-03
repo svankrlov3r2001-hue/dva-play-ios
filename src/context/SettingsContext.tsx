@@ -18,6 +18,8 @@ import {
   AudioProfile,
   ContrastLevelOption,
   FaceIdLockTimeoutSec,
+  ShortsPreloadCountOption,
+  ShortsStorageLimitGbOption,
   VideoColorProfile,
 } from '../types/models';
 
@@ -87,6 +89,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
   offlineAntiStallEnabled: true,
   offlineThrottleWhileWatching: true,
   offlineDownloadNotifyEnabled: true,
+  shortsPreloadEnabled: true,
+  shortsPreloadCount: 20,
+  shortsStorageLimitGb: 20,
+  shortsAllowCellular: false,
   movieNotificationsEnabled: false,
   smartPushRemindersEnabled: true,
   v1082DefaultsMigrated: true,
@@ -303,6 +309,22 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
                 1,
                 Math.min(90, Math.round(Number(merged.imageCacheAutoDeleteDays) || 14))
               );
+              merged.shortsPreloadEnabled = parsed.shortsPreloadEnabled !== false;
+              const validPreloadCounts: ShortsPreloadCountOption[] = [10, 20, 30, 50];
+              const rawPreloadCount = Number(parsed.shortsPreloadCount);
+              merged.shortsPreloadCount = validPreloadCounts.includes(
+                rawPreloadCount as ShortsPreloadCountOption
+              )
+                ? (rawPreloadCount as ShortsPreloadCountOption)
+                : 20;
+              const validShortStorageGb: ShortsStorageLimitGbOption[] = [10, 20, 30, 50, 75, 100];
+              const rawShortStorage = Number(parsed.shortsStorageLimitGb);
+              merged.shortsStorageLimitGb = validShortStorageGb.includes(
+                rawShortStorage as ShortsStorageLimitGbOption
+              )
+                ? (rawShortStorage as ShortsStorageLimitGbOption)
+                : 20;
+              merged.shortsAllowCellular = Boolean(parsed.shortsAllowCellular);
               const validFaceIdTimeouts: FaceIdLockTimeoutSec[] = [-1, 0, 300, 600, 1800, 3600];
               const rawTimeout =
                 needsV1082Defaults && normalizedParsed.faceIdLockTimeoutSec !== undefined

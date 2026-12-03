@@ -3396,7 +3396,7 @@ private final class DvaBackgroundDownloadGuard: @unchecked Sendable {
   static let shared = DvaBackgroundDownloadGuard()
 
   private let lock = NSLock()
-  private var active = false
+  private var activeChannels: Set<String> = []
   private var videoPlaybackActive = false
 #if os(iOS) && canImport(UIKit) && canImport(AVFoundation)
   nonisolated(unsafe) private var bgTaskId: UIBackgroundTaskIdentifier = .invalid
@@ -3407,7 +3407,7 @@ private final class DvaBackgroundDownloadGuard: @unchecked Sendable {
   var isActive: Bool {
     lock.lock()
     defer { lock.unlock() }
-    return active
+    return !activeChannels.isEmpty
   }
 
   var isVideoPlaybackActive: Bool {
@@ -3481,13 +3481,24 @@ private final class DvaBackgroundDownloadGuard: @unchecked Sendable {
   }
 
   func setActive(_ nextActive: Bool) {
+    setChannelActive("offline", nextActive)
+  }
+
+  func setChannelActive(_ channel: String, _ nextActive: Bool) {
+    let cleanChannel = channel.trimmingCharacters(in: .whitespacesAndNewlines)
+    let key = cleanChannel.isEmpty ? "offline" : cleanChannel
     lock.lock()
-    active = nextActive
+    if nextActive {
+      activeChannels.insert(key)
+    } else {
+      activeChannels.remove(key)
+    }
+    let anyActive = !activeChannels.isEmpty
     lock.unlock()
 #if os(iOS) && canImport(UIKit) && canImport(AVFoundation)
     DispatchQueue.main.async {
       MainActor.assumeIsolated {
-        if nextActive {
+        if anyActive {
           // Activate audio session + inaudible player immediately in foreground BEFORE iOS locks or suspends
           let inBg = UIApplication.shared.applicationState != .active
           self.ensureKeepAliveOnMain(needBgTask: inBg)
@@ -4368,6 +4379,11 @@ public final class ExpoFetchModule: Module {
       return true
     }
 
+    Function("dvaSetBackgroundDownloadChannelActive") { (channel: String, active: Bool) -> Bool in
+      DvaBackgroundDownloadGuard.shared.setChannelActive(channel, active)
+      return true
+    }
+
     Function("dvaSetVideoPlaybackActive") { (active: Bool) -> Bool in
       DvaBackgroundDownloadGuard.shared.setVideoPlaybackActive(active)
       return true
@@ -4375,6 +4391,92 @@ public final class ExpoFetchModule: Module {
 
     Function("dvaIsBackgroundDownloadActive") { () -> Bool in
       return DvaBackgroundDownloadGuard.shared.isActive
+    }
+
+    AsyncFunction("dvaMergeFiles") { (chunkPaths: [String], destPath: String, deleteChunks: Bool, promise: Promise) in
+      DispatchQueue.global(qos: .utility).async {
+        let normalizePath: (String) -> String = { raw in
+          let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+          if trimmed.hasPrefix("file://"), let u = URL(string: trimmed) {
+            return u.path
+          }
+          return trimmed
+        }
+        let cleanDest = normalizePath(destPath)
+        let cleanChunks = chunkPaths.map(normalizePath).filter { !$0.isEmpty }
+        guard !cleanDest.isEmpty, !cleanChunks.isEmpty else {
+          promise.reject("E_MERGE_ARGS", "Thiếu đường dẫn tệp mảnh hoặc tệp đích.")
+          return
+        }
+        let fm = FileManager.default
+        let destUrl = URL(fileURLWithPath: cleanDest)
+        let parentDir = destUrl.deletingLastPathComponent().path
+        let tempPath = cleanDest + ".merging"
+        do {
+          try fm.createDirectory(atPath: parentDir, withIntermediateDirectories: true, attributes: nil)
+          if fm.fileExists(atPath: tempPath) {
+            try fm.removeItem(atPath: tempPath)
+          }
+          guard fm.createFile(atPath: tempPath, contents: nil, attributes: nil),
+                let outHandle = FileHandle(forWritingAtPath: tempPath) else {
+            promise.reject("E_MERGE_OPEN", "Không thể tạo tệp tạm để ghép phim.")
+            return
+          }
+          var totalWritten: Int64 = 0
+          var mergeError: Error? = nil
+          do {
+            for partPath in cleanChunks {
+              guard fm.fileExists(atPath: partPath),
+                    let inHandle = FileHandle(forReadingAtPath: partPath) else {
+                throw NSError(domain: "DvaMerge", code: 1, userInfo: [NSLocalizedDescriptionKey: "Thiếu mảnh tệp: " + partPath])
+              }
+              defer { try? inHandle.close() }
+              while true {
+                var stopLoop = false
+                try autoreleasepool {
+                  if let buf = try inHandle.read(upToCount: 524288), !buf.isEmpty {
+                    try outHandle.write(contentsOf: buf)
+                    totalWritten += Int64(buf.count)
+                  } else {
+                    stopLoop = true
+                  }
+                }
+                if stopLoop {
+                  break
+                }
+              }
+            }
+            try outHandle.synchronize()
+            try outHandle.close()
+          } catch {
+            mergeError = error
+            try? outHandle.close()
+          }
+          if let err = mergeError {
+            try? fm.removeItem(atPath: tempPath)
+            promise.reject("E_MERGE_WRITE", err.localizedDescription)
+            return
+          }
+          guard totalWritten > 0 else {
+            try? fm.removeItem(atPath: tempPath)
+            promise.reject("E_MERGE_EMPTY", "Dữ liệu ghép trống.")
+            return
+          }
+          if fm.fileExists(atPath: cleanDest) {
+            try fm.removeItem(atPath: cleanDest)
+          }
+          try fm.moveItem(atPath: tempPath, toPath: cleanDest)
+          if deleteChunks {
+            for partPath in cleanChunks {
+              try? fm.removeItem(atPath: partPath)
+            }
+          }
+          promise.resolve(Double(totalWritten))
+        } catch {
+          try? fm.removeItem(atPath: tempPath)
+          promise.reject("E_MERGE_FAIL", error.localizedDescription)
+        }
+      }
     }
 
     Function("dvaGetNetworkInfo") { () -> String in

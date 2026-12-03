@@ -86,6 +86,13 @@ import {
   subscribePageCacheStats,
 } from '../services/pageCacheService';
 import {
+  clearAllShortsPreloadWithStats,
+  getShortsPreloadStats,
+  ShortsPreloadStats,
+  subscribeShortsPreload,
+  updateShortsPreloadPolicy,
+} from '../services/shortsPreloadService';
+import {
   applyOtaReloadNow,
   checkAndFetchOtaCombinedAsync,
   getDirectInstallFallbackUrl,
@@ -103,6 +110,8 @@ import {
 import {
   OfflineDownloadItem,
   FaceIdLockTimeoutSec,
+  ShortsPreloadCountOption,
+  ShortsStorageLimitGbOption,
   VersionHistoryEntry,
   VersionManifest,
 } from '../types/models';
@@ -165,6 +174,8 @@ const IMAGE_CACHE_DAY_OPTIONS: { days: number; label: string }[] = [
 ];
 
 const THREAD_COUNT_OPTIONS = [1, 2, 3, 4, 5, 6];
+const SHORTS_PRELOAD_COUNT_OPTIONS: ShortsPreloadCountOption[] = [10, 20, 30, 50];
+const SHORTS_STORAGE_LIMIT_GB_OPTIONS: ShortsStorageLimitGbOption[] = [10, 20, 30, 50, 75, 100];
 
 type PresetProbeStatus = 'testing' | 'ok' | 'timeout' | 'error';
 
@@ -220,8 +231,12 @@ export function AccountSettingsScreen({
   const [testingMovieNotif, setTestingMovieNotif] = useState(false);
   const [imageCacheStats, setImageCacheStats] = useState<ImageCacheStats>({ count: 0, totalBytes: 0 });
   const [pageCacheStats, setPageCacheStats] = useState<PageCacheStats>({ count: 0, totalBytes: 0 });
+  const [shortsPreloadStats, setShortsPreloadStats] = useState<ShortsPreloadStats>(() =>
+    getShortsPreloadStats()
+  );
   const [expAdvancedOpen, setExpAdvancedOpen] = useState(false);
   const [storageRetentionOpen, setStorageRetentionOpen] = useState(false);
+  const [shortsPreloadOpen, setShortsPreloadOpen] = useState(false);
   const [storageAdvancedOpen, setStorageAdvancedOpen] = useState(false);
   const [proxyConfigOpen, setProxyConfigOpen] = useState(false);
   const [displayedHeaderLabel, setDisplayedHeaderLabel] = useState<string | null>(null);
@@ -491,6 +506,7 @@ export function AccountSettingsScreen({
   useEffect(() => {
     const unsubImg = subscribeImageCacheStats(setImageCacheStats);
     const unsubPage = subscribePageCacheStats(setPageCacheStats);
+    const unsubShorts = subscribeShortsPreload(setShortsPreloadStats);
     if (visible) {
       lastScrollYRef.current = 0;
       targetHeaderLabelRef.current = null;
@@ -499,6 +515,7 @@ export function AccountSettingsScreen({
       headerTitleTranslateY.setValue(0);
       getImageCacheStats().then(setImageCacheStats).catch(() => {});
       getPageCacheStats().then(setPageCacheStats).catch(() => {});
+      setShortsPreloadStats(getShortsPreloadStats());
       enterAnim.setValue(0);
       Animated.timing(enterAnim, {
         toValue: 1,
@@ -519,6 +536,7 @@ export function AccountSettingsScreen({
     return () => {
       unsubImg();
       unsubPage();
+      unsubShorts();
     };
   }, [visible, enterAnim, headerTitleOpacity, headerTitleTranslateY]);
 
@@ -949,6 +967,29 @@ export function AccountSettingsScreen({
     );
   };
 
+  const hasAnyShortsPreload =
+    shortsPreloadStats.readyCount > 0 || shortsPreloadStats.totalBytes > 0;
+
+  const handleClearShortsPreload = () => {
+    if (!hasAnyShortsPreload) return;
+    const sizeText = formatBytes(shortsPreloadStats.totalBytes);
+    showAppAlert(
+      'Dọn sạch video Shorts tải trước?',
+      `Toàn bộ ${shortsPreloadStats.readyCount} video ngắn tải ngầm (${sizeText}) sẽ bị xóa khỏi bộ nhớ máy. Hệ thống sẽ tự động chuẩn bị lại danh sách mới khi rảnh.`,
+      [
+        { text: 'Hủy', style: 'cancel' },
+        {
+          text: 'Dọn sạch',
+          style: 'destructive',
+          onPress: () => {
+            Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+            clearAllShortsPreloadWithStats().catch(() => {});
+          },
+        },
+      ]
+    );
+  };
+
   const handleLogout = () => {
     showAppAlert('Đăng xuất?', 'Bạn muốn đăng xuất tài khoản khỏi iPhone?', [
       { text: 'Hủy', style: 'cancel' },
@@ -1018,6 +1059,36 @@ export function AccountSettingsScreen({
   const storageAdvancedSummary = `${settings.offlineDownloadConcurrency || 6} luồng • ${
     settings.preferOfflineWhenOnline ? 'Ưu tiên phát từ máy' : 'Phát trực tuyến'
   } • ${settings.wifiOnlyDownload ? 'Chỉ Wi-Fi' : 'Cả di động'}`;
+
+  const shortsPreloadCount = settings.shortsPreloadCount || 20;
+  const shortsStorageLimitGb = settings.shortsStorageLimitGb || 20;
+  const shortsPreloadPct = Math.min(
+    100,
+    Math.round(
+      (shortsPreloadStats.totalBytes / Math.max(1, shortsStorageLimitGb * 1024 * 1024 * 1024)) *
+        100
+    )
+  );
+  const shortsPreloadStatusText = !settings.shortsPreloadEnabled
+    ? 'Đang tắt tự động tải ngầm'
+    : shortsPreloadStats.isDownloading
+    ? `Đang tải ngầm (${shortsPreloadStats.currentProgress}%)`
+    : shortsPreloadStats.pauseReason === 'watching_online'
+    ? 'Tạm chờ khi bạn đang xem phim'
+    : shortsPreloadStats.pauseReason === 'offline_priority'
+    ? 'Nhường ưu tiên tải phim ngoại tuyến'
+    : shortsPreloadStats.pauseReason === 'wifi_only'
+    ? 'Đang chờ Wi-Fi'
+    : shortsPreloadStats.pauseReason === 'storage_limit'
+    ? 'Đã chạm trần dung lượng'
+    : shortsPreloadStats.pauseReason === 'completed'
+    ? 'Đã chuẩn bị đủ lô video'
+    : 'Sẵn sàng tải khi máy rảnh';
+  const shortsPreloadSummary = settings.shortsPreloadEnabled
+    ? `${shortsPreloadCount} video • Giới hạn ${shortsStorageLimitGb} GB • ${
+        settings.shortsAllowCellular ? 'Cả di động' : 'Chỉ Wi-Fi'
+      }`
+    : 'Đang tắt';
 
   const activePresetName =
     proxyPresets.find((p) => p.id === proxyCfg.presetId)?.name ||
@@ -1285,6 +1356,36 @@ export function AccountSettingsScreen({
           </View>
 
           <View style={styles.insetDivider} />
+          <View style={styles.groupedColumnRow}>
+            <View style={styles.storageTopRow}>
+              <View style={[styles.iosBadge, { backgroundColor: '#FF2D55' }]}>
+                <Ionicons name="film" size={16} color="#FFFFFF" />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.settingLabel}>Video ngắn tải trước (Shorts)</Text>
+                <Text style={styles.settingDesc}>
+                  {`${shortsPreloadStats.readyCount}/${shortsPreloadCount} video • Đã dùng ${formatBytes(shortsPreloadStats.totalBytes)} / ${shortsStorageLimitGb} GB • ${shortsPreloadStatusText}`}
+                </Text>
+              </View>
+              <BouncyButton
+                style={[styles.cleanPillBtn, !hasAnyShortsPreload && { opacity: 0.45 }]}
+                onPress={handleClearShortsPreload}
+                disabled={!hasAnyShortsPreload}
+              >
+                <Text style={styles.cleanPillTxt}>Dọn sạch</Text>
+              </BouncyButton>
+            </View>
+            <View style={styles.storageTrack}>
+              <LinearGradient
+                colors={['#FF2D55', '#FF6482']}
+                start={{ x: 0, y: 0 }}
+                end={{ x: 1, y: 0 }}
+                style={[styles.storageFill, { width: `${shortsPreloadPct}%` }]}
+              />
+            </View>
+          </View>
+
+          <View style={styles.insetDivider} />
           <IosSwitchRow
             icon="download"
             badgeColor="#0EA5E9"
@@ -1517,6 +1618,119 @@ export function AccountSettingsScreen({
                 })}
               </ScrollView>
             </View>
+          </CollapsibleSettingsGroup>
+
+          <View style={styles.insetDivider} />
+          <CollapsibleSettingsGroup
+            icon="flash"
+            badgeColor="#FF2D55"
+            title="Tải ngầm Video ngắn (Shorts)"
+            summary={shortsPreloadSummary}
+            expanded={shortsPreloadOpen}
+            onToggle={() => setShortsPreloadOpen((v) => !v)}
+          >
+            <IosSwitchRow
+              icon="play-circle"
+              badgeColor="#FF2D55"
+              label="Tự động tải ngầm Shorts"
+              desc="Chuẩn bị sẵn video ngắn 5 phút khi rảnh để lướt mượt tức thì"
+              value={settings.shortsPreloadEnabled}
+              onChange={(v) => {
+                updateShortsPreloadPolicy({ enabled: v });
+                void updateSetting('shortsPreloadEnabled', v);
+              }}
+            />
+
+            <View style={styles.insetDivider} />
+            <View style={styles.groupedColumnRow}>
+              <View style={styles.rowHeaderTop}>
+                <View style={[styles.iosBadge, { backgroundColor: '#FF9F0A' }]}>
+                  <Ionicons name="albums" size={15} color="#FFFFFF" />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.settingLabel}>Số lượng tải trước</Text>
+                  <Text style={styles.settingDesc}>
+                    Giữ sẵn {shortsPreloadCount} video phía trước và tự dọn dần khi lướt qua
+                  </Text>
+                </View>
+                <Text style={styles.rightValuePill}>{shortsPreloadCount} video</Text>
+              </View>
+              <View style={styles.segmentedControlRow}>
+                {SHORTS_PRELOAD_COUNT_OPTIONS.map((cnt) => {
+                  const active = shortsPreloadCount === cnt;
+                  return (
+                    <BouncyButton
+                      key={cnt}
+                      activeOpacity={0.78}
+                      style={[styles.segmentOption, active && styles.segmentOptionActive]}
+                      onPress={() => {
+                        Haptics.selectionAsync();
+                        updateShortsPreloadPolicy({ preloadCount: cnt });
+                        void updateSetting('shortsPreloadCount', cnt);
+                      }}
+                    >
+                      <Text style={[styles.segmentOptionTxt, active && styles.segmentOptionTxtActive]}>
+                        {cnt}
+                      </Text>
+                    </BouncyButton>
+                  );
+                })}
+              </View>
+            </View>
+
+            <View style={styles.insetDivider} />
+            <View style={styles.groupedColumnRow}>
+              <View style={styles.rowHeaderTop}>
+                <View style={[styles.iosBadge, { backgroundColor: '#30D158' }]}>
+                  <Ionicons name="server" size={15} color="#FFFFFF" />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.settingLabel}>Giới hạn dung lượng tối đa</Text>
+                  <Text style={styles.settingDesc}>
+                    Tách riêng với Kho phim ngoại tuyến • Trần hiện tại {shortsStorageLimitGb} GB
+                  </Text>
+                </View>
+                <Text style={styles.rightValuePill}>{shortsStorageLimitGb} GB</Text>
+              </View>
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.horizontalChipsScroll}
+              >
+                {SHORTS_STORAGE_LIMIT_GB_OPTIONS.map((gb) => {
+                  const active = shortsStorageLimitGb === gb;
+                  return (
+                    <BouncyButton
+                      key={gb}
+                      activeOpacity={0.78}
+                      style={[styles.chipPill, active && styles.chipPillActive]}
+                      onPress={() => {
+                        Haptics.selectionAsync();
+                        updateShortsPreloadPolicy({ limitGb: gb });
+                        void updateSetting('shortsStorageLimitGb', gb);
+                      }}
+                    >
+                      <Text style={[styles.chipPillTxt, active && styles.chipPillTxtActive]}>
+                        {gb} GB
+                      </Text>
+                    </BouncyButton>
+                  );
+                })}
+              </ScrollView>
+            </View>
+
+            <View style={styles.insetDivider} />
+            <IosSwitchRow
+              icon="cellular"
+              badgeColor="#F59E0B"
+              label="Tải bằng dữ liệu di động"
+              desc="Tắt để chỉ tải ngầm qua Wi-Fi và tiết kiệm dung lượng 4G/5G"
+              value={settings.shortsAllowCellular}
+              onChange={(v) => {
+                updateShortsPreloadPolicy({ allowCellular: v });
+                void updateSetting('shortsAllowCellular', v);
+              }}
+            />
           </CollapsibleSettingsGroup>
 
           <View style={styles.insetDivider} />

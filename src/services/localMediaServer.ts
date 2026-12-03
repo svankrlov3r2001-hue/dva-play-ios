@@ -11,8 +11,10 @@ interface DvaNativeMediaServerBridge {
   dvaSetPipSubtitleCuesForUrl?: (url: string, cuesJson: string) => boolean;
   dvaGetSigningInfo?: () => string;
   dvaSetBackgroundDownloadActive?: (active: boolean) => boolean;
+  dvaSetBackgroundDownloadChannelActive?: (channel: string, active: boolean) => boolean;
   dvaSetVideoPlaybackActive?: (active: boolean) => boolean;
   dvaIsBackgroundDownloadActive?: () => boolean;
+  dvaMergeFiles?: (chunkPaths: string[], destPath: string, deleteChunks: boolean) => Promise<number>;
   dvaGetNetworkInfo?: () => string;
   dvaOpenAuthSession?: (url: string, callbackScheme: string) => Promise<string>;
   dvaRequestNotificationPermission?: () => Promise<string>;
@@ -187,6 +189,56 @@ export function setNativeBackgroundDownloadActive(active: boolean): boolean {
   } catch {
     return false;
   }
+}
+
+export function setNativeBackgroundDownloadChannelActive(
+  channel: 'offline' | 'shorts',
+  active: boolean
+): boolean {
+  const bridge = getNativeMediaBridge();
+  if (!bridge) return false;
+  try {
+    if (typeof bridge.dvaSetBackgroundDownloadChannelActive === 'function') {
+      return Boolean(bridge.dvaSetBackgroundDownloadChannelActive(channel, Boolean(active)));
+    }
+    if (channel === 'offline' && typeof bridge.dvaSetBackgroundDownloadActive === 'function') {
+      return Boolean(bridge.dvaSetBackgroundDownloadActive(Boolean(active)));
+    }
+  } catch {}
+  return false;
+}
+
+export function isNativeFileMergeSupported(): boolean {
+  const bridge = getNativeMediaBridge();
+  return Boolean(bridge && typeof bridge.dvaMergeFiles === 'function');
+}
+
+export async function mergeNativeFiles(
+  chunkUris: string[],
+  destUri: string,
+  deleteChunks = true
+): Promise<number> {
+  const bridge = getNativeMediaBridge();
+  if (!bridge || typeof bridge.dvaMergeFiles !== 'function') {
+    throw new Error('Native file merge helper unavailable.');
+  }
+  const toNativePath = (uri: string): string => {
+    const clean = String(uri || '').trim();
+    if (clean.startsWith('file://')) {
+      try {
+        return decodeURIComponent(clean.replace(/^file:\/\//i, ''));
+      } catch {
+        return clean.replace(/^file:\/\//i, '');
+      }
+    }
+    return clean;
+  };
+  const totalBytes = await bridge.dvaMergeFiles(
+    chunkUris.map(toNativePath),
+    toNativePath(destUri),
+    Boolean(deleteChunks)
+  );
+  return Number(totalBytes || 0);
 }
 
 export function setNativeVideoPlaybackActive(active: boolean): boolean {

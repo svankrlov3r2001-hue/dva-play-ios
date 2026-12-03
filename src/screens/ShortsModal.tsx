@@ -62,6 +62,15 @@ import {
   ShortSubtitleAvailability,
   ShortSubtitleCue,
 } from '../services/shortsService';
+import {
+  checkServerTrimmedShortFast,
+  commitEvictedShortsOnModalClose,
+  getPreloadedShortSync,
+  getShortsPlaybackDeck,
+  notifyShortsCursorMoved,
+  ResolvedShortPlaybackSource,
+  setShortsOnlineStreamingActive,
+} from '../services/shortsPreloadService';
 
 export interface ShortsModalProps {
   visible: boolean;
@@ -2418,22 +2427,82 @@ function ShortItemPlayerSurface({
 
   const directFallbackTriedRef = useRef(false);
   const pendingSeekRef = useRef<{ targetSec: number; expiresAt: number } | null>(null);
+  const initialLocalSource = useMemo(() => getPreloadedShortSync(item), [item]);
+  const [resolvedSource, setResolvedSource] = useState<ResolvedShortPlaybackSource>(() => {
+    if (initialLocalSource) return initialLocalSource;
+    return {
+      mode: 'remote_full',
+      uri: item.videoUrl,
+      actualStartSec: item.startSec,
+      durationSec: item.clipDurationSec || 300,
+    };
+  });
+
   useEffect(() => {
     directFallbackTriedRef.current = false;
     pendingSeekRef.current = null;
-  }, [item.videoUrl]);
+    const localSync = getPreloadedShortSync(item);
+    if (localSync) {
+      setResolvedSource(localSync);
+      return;
+    }
+    setResolvedSource({
+      mode: 'remote_full',
+      uri: item.videoUrl,
+      actualStartSec: item.startSec,
+      durationSec: item.clipDurationSec || 300,
+    });
+  }, [item]);
+
+  // Tier-2 instant check against balancing.dangvietanh.com/uploads_short/ when active clip has no Tier-1 local file
+  useEffect(() => {
+    if (!isActive || resolvedSource.mode !== 'remote_full') return;
+    let cancelled = false;
+    checkServerTrimmedShortFast(item, 1200)
+      .then((srvRes) => {
+        if (!cancelled && srvRes && srvRes.mode === 'server_trimmed') {
+          setResolvedSource(srvRes);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isActive, item, resolvedSource.mode]);
+
+  const isTrimmedRef = useRef<boolean>(resolvedSource.mode !== 'remote_full');
+  const trimmedBaseSecRef = useRef<number>(resolvedSource.actualStartSec);
+  const trimmedDurationRef = useRef<number>(resolvedSource.durationSec);
+  isTrimmedRef.current = resolvedSource.mode !== 'remote_full';
+  trimmedBaseSecRef.current = resolvedSource.actualStartSec;
+  trimmedDurationRef.current = resolvedSource.durationSec;
+
+  useEffect(() => {
+    if (!isActive) return;
+    const isNetworkStream = resolvedSource.mode !== 'local_trimmed';
+    setShortsOnlineStreamingActive(isNetworkStream);
+    return () => {
+      setShortsOnlineStreamingActive(false);
+    };
+  }, [isActive, resolvedSource.mode]);
 
   const source = useMemo(() => {
+    if (resolvedSource.mode === 'local_trimmed') {
+      return {
+        uri: resolvedSource.uri,
+        contentType: 'progressive' as const,
+      };
+    }
     const localPort = getCachedOfflineMediaServerPort();
     const proxied =
       localPort > 0 && isNativeMp4CodecProxySupported()
-        ? buildLocalMp4ProxyUrl(item.videoUrl, localPort)
+        ? buildLocalMp4ProxyUrl(resolvedSource.uri, localPort)
         : null;
     return {
-      uri: proxied || item.videoUrl,
+      uri: proxied || resolvedSource.uri,
       contentType: 'progressive' as const,
     };
-  }, [item.videoUrl]);
+  }, [resolvedSource]);
 
   const player = useVideoPlayer(source, (p) => {
     p.timeUpdateEventInterval = 0.2;
@@ -2444,6 +2513,15 @@ function ShortItemPlayerSurface({
     p.muted = true;
     p.volume = 0;
   });
+
+  const prevSourceUriRef = useRef<string>(source.uri);
+  useEffect(() => {
+    if (prevSourceUriRef.current === source.uri) return;
+    prevSourceUriRef.current = source.uri;
+    initialSeekDoneRef.current = false;
+    windowValidatedRef.current = false;
+    player.replaceAsync(source).catch(() => {});
+  }, [player, source]);
 
   const canPlayNow = useCallback(
     () =>
@@ -2495,7 +2573,10 @@ function ShortItemPlayerSurface({
         }
         pendingSeekRef.current = { targetSec: clamped, expiresAt: Date.now() + 5500 };
         try {
-          player.currentTime = clamped;
+          const nativeTargetSec = isTrimmedRef.current
+            ? Math.max(0, clamped - trimmedBaseSecRef.current)
+            : clamped;
+          player.currentTime = nativeTargetSec;
           onTimeUpdateRef.current(clamped);
           if (canPlayNow()) {
             player.staysActiveInBackground = false;
@@ -2527,29 +2608,50 @@ function ShortItemPlayerSurface({
       } else if (ev.status === 'readyToPlay') {
         onBufferingChangeRef.current(false);
 
-        // Validate 5-minute window against actual video duration
-        const dur = Number(player.duration || 0);
-        if (dur > 0 && !windowValidatedRef.current) {
-          windowValidatedRef.current = true;
-          const validated = pickNonOverlappingWindow(
-            item.fileKey,
-            dur,
-            item.startSec,
-            usedWindowsRef.current
-          );
-          onWindowResolvedRef.current(validated.startSec, validated.endSec);
-          seenKeysRef.current.add(
-            `${item.fileKey}|${Math.floor(validated.startSec / 60)}`
-          );
-        }
+        if (isTrimmedRef.current) {
+          const dur = Number(player.duration || 0);
+          if (!windowValidatedRef.current) {
+            windowValidatedRef.current = true;
+            const resolvedDur = dur > 5 ? dur : trimmedDurationRef.current;
+            const base = trimmedBaseSecRef.current;
+            onWindowResolvedRef.current(base, base + resolvedDur);
+            seenKeysRef.current.add(
+              `${item.fileKey}|${Math.floor(base / 60)}`
+            );
+          }
 
-        // Initial seek into the start of the 5-minute window for instant playback
-        if (!initialSeekDoneRef.current) {
-          initialSeekDoneRef.current = true;
-          try {
-            player.currentTime = windowStartRef.current;
-            onTimeUpdateRef.current(windowStartRef.current);
-          } catch {}
+          if (!initialSeekDoneRef.current) {
+            initialSeekDoneRef.current = true;
+            try {
+              player.currentTime = 0;
+              onTimeUpdateRef.current(trimmedBaseSecRef.current);
+            } catch {}
+          }
+        } else {
+          // Validate 5-minute window against actual video duration
+          const dur = Number(player.duration || 0);
+          if (dur > 0 && !windowValidatedRef.current) {
+            windowValidatedRef.current = true;
+            const validated = pickNonOverlappingWindow(
+              item.fileKey,
+              dur,
+              item.startSec,
+              usedWindowsRef.current
+            );
+            onWindowResolvedRef.current(validated.startSec, validated.endSec);
+            seenKeysRef.current.add(
+              `${item.fileKey}|${Math.floor(validated.startSec / 60)}`
+            );
+          }
+
+          // Initial seek into the start of the 5-minute window for instant playback
+          if (!initialSeekDoneRef.current) {
+            initialSeekDoneRef.current = true;
+            try {
+              player.currentTime = windowStartRef.current;
+              onTimeUpdateRef.current(windowStartRef.current);
+            } catch {}
+          }
         }
 
         try {
@@ -2564,6 +2666,18 @@ function ShortItemPlayerSurface({
           }
         } catch {}
       } else if (ev.status === 'error') {
+        if (isTrimmedRef.current && item.videoUrl) {
+          isTrimmedRef.current = false;
+          initialSeekDoneRef.current = false;
+          windowValidatedRef.current = false;
+          setResolvedSource({
+            mode: 'remote_full',
+            uri: item.videoUrl,
+            actualStartSec: item.startSec,
+            durationSec: item.clipDurationSec || 300,
+          });
+          return;
+        }
         if (!directFallbackTriedRef.current && item.videoUrl) {
           directFallbackTriedRef.current = true;
           player
@@ -2593,7 +2707,8 @@ function ShortItemPlayerSurface({
     });
 
     const timeSub = player.addListener('timeUpdate', (ev) => {
-      const t = Number(ev.currentTime || 0);
+      const rawT = Number(ev.currentTime || 0);
+      const t = isTrimmedRef.current ? trimmedBaseSecRef.current + rawT : rawT;
       const pendingSeek = pendingSeekRef.current;
       if (pendingSeek !== null) {
         if (Math.abs(t - pendingSeek.targetSec) <= 1.8 || Date.now() > pendingSeek.expiresAt) {
@@ -2923,6 +3038,21 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
       setLoadError('');
     }
     try {
+      if (isInitial) {
+        const preloadedDeck = getShortsPlaybackDeck(INITIAL_BATCH_COUNT);
+        if (preloadedDeck.length > 0) {
+          preloadedDeck.forEach((clip) => {
+            seenKeysRef.current.add(
+              `${clip.fileKey}|${Math.floor(clip.startSec / 60)}`
+            );
+          });
+          setItems(preloadedDeck);
+          setLoadingInitial(false);
+          if (preloadedDeck.length >= 6) {
+            return;
+          }
+        }
+      }
       const excludeKeys = Array.from(seenKeysRef.current);
       const count = isInitial ? INITIAL_BATCH_COUNT : NEXT_BATCH_COUNT;
       const batch = await fetchShortsBatch(count, excludeKeys);
@@ -2935,14 +3065,25 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
         setItems((prev) => {
           const existingIds = new Set(prev.map((x) => x.id));
           const unique = batch.filter((x) => !existingIds.has(x.id));
-          return isInitial ? unique : [...prev, ...unique];
+          if (isInitial && prev.length === 0) return unique;
+          return [...prev, ...unique];
         });
       } else if (isInitial) {
-        setLoadError('Không tìm thấy video ngắn nào khả dụng lúc này.');
+        setItems((prev) => {
+          if (prev.length === 0) {
+            setLoadError('Không tìm thấy video ngắn nào khả dụng lúc này.');
+          }
+          return prev;
+        });
       }
     } catch {
       if (isInitial) {
-        setLoadError('Không thể tải danh sách Shorts. Vui lòng thử lại.');
+        setItems((prev) => {
+          if (prev.length === 0) {
+            setLoadError('Không thể tải danh sách Shorts. Vui lòng thử lại.');
+          }
+          return prev;
+        });
       }
     } finally {
       fetchingMoreRef.current = false;
@@ -2955,12 +3096,15 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
     void loadBatch(true);
   }, [loadBatch]);
 
-  // 2-Tier Prefetch: prefetch next 8 items in background + fetch next batch when <= 8 remain
+  // 2-Tier Prefetch + Sliding Window cursor update
   useEffect(() => {
     if (!items.length) return;
+    const currentItem = items[activeIndex];
+    notifyShortsCursorMoved(activeIndex, currentItem);
+
     for (let offset = 1; offset <= SHORTS_PREFETCH_AHEAD_COUNT; offset += 1) {
       const target = items[activeIndex + offset];
-      if (target) {
+      if (target && !target.localVideoUri && !getPreloadedShortSync(target)) {
         prefetchShortSegment(target).catch(() => {});
       }
     }
@@ -3138,6 +3282,8 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
 
   const handleCloseClean = useCallback(() => {
     ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {});
+    setShortsOnlineStreamingActive(false);
+    commitEvictedShortsOnModalClose();
     clearShortsCache().catch(() => {});
     onClose();
   }, [onClose]);
@@ -3145,6 +3291,8 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
   const handleOpenFullMovieClean = useCallback(
     (clip: ShortClipItem, currentTimeSec: number) => {
       ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {});
+      setShortsOnlineStreamingActive(false);
+      commitEvictedShortsOnModalClose();
       clearShortsCache().catch(() => {});
       onOpenFullMovie({
         videosId: clip.videosId,
@@ -3387,6 +3535,8 @@ export function ShortsModal({
     } else if (wasVisibleRef.current) {
       wasVisibleRef.current = false;
       setNativeVideoPlaybackActive(false);
+      setShortsOnlineStreamingActive(false);
+      commitEvictedShortsOnModalClose();
       ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {});
       clearShortsCache().catch(() => {});
     }
@@ -3397,6 +3547,8 @@ export function ShortsModal({
       if (wasVisibleRef.current) {
         wasVisibleRef.current = false;
         setNativeVideoPlaybackActive(false);
+        setShortsOnlineStreamingActive(false);
+        commitEvictedShortsOnModalClose();
         ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {});
         clearShortsCache().catch(() => {});
       }

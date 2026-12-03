@@ -78,6 +78,11 @@ import {
   subscribePageCacheStats,
 } from './src/services/pageCacheService';
 import {
+  initShortsPreloadService,
+  triggerShortsPreloadEvaluation,
+  updateShortsPreloadPolicy,
+} from './src/services/shortsPreloadService';
+import {
   getLastKnownOnline,
   probeConnectivity,
   startNetworkMonitor,
@@ -296,6 +301,7 @@ function RootAppContent() {
         setIsNetworkOffline(false);
         ensureOfflineMediaServer(getOfflineRootDir()).catch(() => {});
         resumeBackgroundQueueIfNeeded(true).catch(() => {});
+        triggerShortsPreloadEvaluation();
         if (recovered) {
           setNetworkRecoveryRev((v) => v + 1);
           refreshUser().catch(() => {});
@@ -314,6 +320,7 @@ function RootAppContent() {
       } else if (kind === 'wifi' || kind === 'ethernet') {
         void resumeBackgroundQueueIfNeeded(true).catch(() => {});
       }
+      triggerShortsPreloadEvaluation();
     });
     return () => {
       stopMonitor();
@@ -357,6 +364,27 @@ function RootAppContent() {
     void setImageCacheAutoDeleteDays(days);
     void setPageCacheAutoDeleteDays(days);
   }, [settingsLoaded, settings.imageCacheAutoDeleteDays]);
+
+  useEffect(() => {
+    if (!settingsLoaded) return;
+    const policy = {
+      enabled: settings.shortsPreloadEnabled !== false,
+      preloadCount: settings.shortsPreloadCount || 20,
+      limitGb: settings.shortsStorageLimitGb || 20,
+      allowCellular: Boolean(settings.shortsAllowCellular),
+    };
+    const timer = setTimeout(() => {
+      void initShortsPreloadService(policy);
+      updateShortsPreloadPolicy(policy);
+    }, 2500);
+    return () => clearTimeout(timer);
+  }, [
+    settingsLoaded,
+    settings.shortsPreloadEnabled,
+    settings.shortsPreloadCount,
+    settings.shortsStorageLimitGb,
+    settings.shortsAllowCellular,
+  ]);
 
   const checkAppUpdateOnEntry = useCallback(async (forceOpen = false) => {
     const now = Date.now();

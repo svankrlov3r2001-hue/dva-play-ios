@@ -8,12 +8,20 @@ export interface ShortClipItem {
   id: string;
   fileKey: string;
   baseCode: string;
+  shortClipKey?: string;
+  shortServerBaseUrl?: string;
   title: string;
   episodeLabel: string;
   isTvSeries: boolean;
   videoUrl: string;
   subVnUrl: string;
   subEnUrl: string;
+  localVideoUri?: string;
+  localSubVnUri?: string;
+  localSubEnUri?: string;
+  isPreTrimmedClip?: boolean;
+  trimmedBaseSec?: number;
+  trimmedDurationSec?: number;
   startSec: number;
   endSec: number;
   clipDurationSec: number;
@@ -122,11 +130,18 @@ function normalizeShortItem(raw: any): ShortClipItem | null {
 
   const baseCode = String(raw.baseCode ?? raw.base_code ?? fileKey).trim();
   const id = String(raw.id ?? `${fileKey}|${Math.floor(startSec / 60)}`);
+  const shortClipKeyRaw = String(raw.shortClipKey ?? raw.short_clip_key ?? '').trim();
+  const shortClipKey = shortClipKeyRaw || `${fileKey}__s${startSec}_d${clipDurationSec}`;
+  const shortServerBaseUrl =
+    String(raw.shortServerBaseUrl ?? raw.short_server_base_url ?? '').trim() ||
+    'https://balancing.dangvietanh.com';
 
   return {
     id,
     fileKey,
     baseCode,
+    shortClipKey,
+    shortServerBaseUrl,
     title: String(raw.title ?? baseCode.replace(/\.+/g, ' ')).trim() || fileKey,
     episodeLabel: String(raw.episodeLabel ?? raw.episode_label ?? '').trim(),
     isTvSeries: Boolean(raw.isTvSeries ?? raw.is_tvseries),
@@ -404,12 +419,32 @@ function setSubtitleCacheEntry(key: string, cues: ShortSubtitleCue[]): void {
 async function fetchAndCacheFullSubtitles(
   fileKey: string,
   lang: 'vn' | 'en',
-  rawUrl: string
+  rawUrl: string,
+  localPreloadUri?: string
 ): Promise<ShortSubtitleCue[]> {
   const cacheKey = `${fileKey}|${lang}`;
   const cached = subtitleCueCache.get(cacheKey);
   if (cached) {
     return cached;
+  }
+
+  if (localPreloadUri) {
+    try {
+      const preInfo = await FileSystem.getInfoAsync(localPreloadUri);
+      if (preInfo.exists && !preInfo.isDirectory) {
+        const preText = await FileSystem.readAsStringAsync(localPreloadUri);
+        if (preText) {
+          const parsedPre = parseVttCues(preText).map((c) => ({
+            start: c.start,
+            end: c.end,
+            text: c.text,
+          }));
+          setSubtitleCacheEntry(cacheKey, parsedPre);
+          recordSubtitleAvailability(fileKey, lang, parsedPre.length > 0);
+          return parsedPre;
+        }
+      }
+    } catch {}
   }
 
   const existingPromise = subtitleInFlight.get(cacheKey);
@@ -512,14 +547,14 @@ export async function probeShortSubtitlesAvailability(
   }
 
   await Promise.allSettled([
-    !existing.checkedVn && item.subVnUrl
-      ? fetchAndCacheFullSubtitles(item.fileKey, 'vn', item.subVnUrl)
+    !existing.checkedVn && (item.subVnUrl || item.localSubVnUri)
+      ? fetchAndCacheFullSubtitles(item.fileKey, 'vn', item.subVnUrl, item.localSubVnUri)
       : (() => {
           if (!existing.checkedVn) recordSubtitleAvailability(item.fileKey, 'vn', false);
           return Promise.resolve([]);
         })(),
-    !existing.checkedEn && item.subEnUrl
-      ? fetchAndCacheFullSubtitles(item.fileKey, 'en', item.subEnUrl)
+    !existing.checkedEn && (item.subEnUrl || item.localSubEnUri)
+      ? fetchAndCacheFullSubtitles(item.fileKey, 'en', item.subEnUrl, item.localSubEnUri)
       : (() => {
           if (!existing.checkedEn) recordSubtitleAvailability(item.fileKey, 'en', false);
           return Promise.resolve([]);
@@ -534,9 +569,10 @@ export async function loadShortSubtitles(
   lang: 'vn' | 'en'
 ): Promise<ShortSubtitleCue[]> {
   const url = lang === 'vn' ? item.subVnUrl : item.subEnUrl;
-  if (!url) return [];
+  const localUri = lang === 'vn' ? item.localSubVnUri : item.localSubEnUri;
+  if (!url && !localUri) return [];
 
-  const allCues = await fetchAndCacheFullSubtitles(item.fileKey, lang, url);
+  const allCues = await fetchAndCacheFullSubtitles(item.fileKey, lang, url, localUri);
   if (!allCues.length) return [];
 
   const windowStart = Math.max(0, item.startSec - 10);

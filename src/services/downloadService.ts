@@ -21,7 +21,13 @@ import {
   resolveStreamApi,
   saveWatchProgressApi,
 } from './api';
-import { buildLocalOfflineUrl, isNativePipProxySupported, setNativeBackgroundDownloadActive } from './localMediaServer';
+import {
+  buildLocalOfflineUrl,
+  isNativeFileMergeSupported,
+  isNativePipProxySupported,
+  mergeNativeFiles,
+  setNativeBackgroundDownloadChannelActive,
+} from './localMediaServer';
 import {
   ensureDownloadNotificationPermissionOnce,
   notifyDownloadCompletedInBackground,
@@ -82,6 +88,7 @@ export interface OfflineWebViewRegistry {
 }
 
 const listeners = new Set<ProgressListener>();
+const priorityListeners = new Set<() => void>();
 const activeControllers = new Map<string, AbortController>();
 const activeResumables = new Map<string, FileSystem.DownloadResumable>();
 const pendingManualRestartIds = new Set<string>();
@@ -174,16 +181,45 @@ export function isCellularDownloadBlocked(): boolean {
   return activeOfflinePolicy.wifiOnlyDownload && isOnCellularNetwork();
 }
 
+let lastNotifiedOfflineBusy = false;
+
+function emitPriorityEvent(): void {
+  for (const cb of Array.from(priorityListeners)) {
+    try {
+      cb();
+    } catch {}
+  }
+}
+
+export function subscribeDownloadPriorityEvents(listener: () => void): () => void {
+  priorityListeners.add(listener);
+  return () => {
+    priorityListeners.delete(listener);
+  };
+}
+
+export function isOnlinePlaybackStreamingNow(): boolean {
+  return onlinePlaybackThrottleState.activeOnlineStreaming;
+}
+
+export function isOfflineDownloadBusy(): boolean {
+  return hasActiveDownloadWork();
+}
+
 export function setOnlinePlaybackThrottleState(state: {
   activeOnlineStreaming: boolean;
   videosId?: number;
   streamCode?: string;
 }): void {
+  const prevStreaming = onlinePlaybackThrottleState.activeOnlineStreaming;
   onlinePlaybackThrottleState = {
     activeOnlineStreaming: Boolean(state.activeOnlineStreaming),
     videosId: state.videosId || 0,
     streamCode: state.streamCode || '',
   };
+  if (prevStreaming !== onlinePlaybackThrottleState.activeOnlineStreaming) {
+    emitPriorityEvent();
+  }
 }
 
 function shouldThrottleDownloadNow(): boolean {
@@ -207,9 +243,14 @@ function hasActiveDownloadWork(): boolean {
 }
 
 function syncBackgroundDownloadGuard(): void {
+  const busy = hasActiveDownloadWork();
   try {
-    setNativeBackgroundDownloadActive(hasActiveDownloadWork());
+    setNativeBackgroundDownloadChannelActive('offline', busy);
   } catch {}
+  if (busy !== lastNotifiedOfflineBusy) {
+    lastNotifiedOfflineBusy = busy;
+    emitPriorityEvent();
+  }
 }
 
 export function getOfflineRootDir(): string {
@@ -1659,7 +1700,418 @@ async function downloadHlsItem(
   };
 }
 
-async function downloadMp4Item(
+const MP4_CHUNK_SIZE_BYTES = 2 * 1024 * 1024; // 2 MB/mảnh cho phản hồi bóp băng thông ~0.5-1s
+const MP4_CHUNK_MIN_TOTAL_BYTES = 6 * 1024 * 1024; // Chỉ chia mảnh cho MP4 >= 6 MB
+
+class Mp4RangeUnsupportedError extends Error {
+  constructor(message = 'MP4 server does not support byte ranges') {
+    super(message);
+    this.name = 'Mp4RangeUnsupportedError';
+  }
+}
+
+async function probeMp4RangeSupport(
+  url: string,
+  signal: AbortSignal
+): Promise<{ supportsRange: boolean; totalBytes: number; etag: string }> {
+  if (signal.aborted) throw createAbortError();
+
+  const parseHeaders = (res: Response) => {
+    const acceptRanges = String(res.headers.get('accept-ranges') || '').toLowerCase();
+    const contentLength = Number(res.headers.get('content-length') || 0);
+    const contentRange = String(res.headers.get('content-range') || '');
+    const etag = String(res.headers.get('etag') || '').trim();
+    let totalBytes = Number.isFinite(contentLength) && contentLength > 0 ? Math.floor(contentLength) : 0;
+    const mRange = contentRange.match(/\/(\d+)\s*$/);
+    if (mRange && mRange[1]) {
+      totalBytes = Math.max(totalBytes, parseInt(mRange[1], 10) || 0);
+    }
+    const supportsRange =
+      res.status === 206 ||
+      acceptRanges.includes('bytes') ||
+      contentRange.toLowerCase().startsWith('bytes ');
+    return { supportsRange, totalBytes, etag };
+  };
+
+  const runProbe = async (method: 'HEAD' | 'GET', headers?: Record<string, string>) => {
+    const reqCtrl = new AbortController();
+    const onParentAbort = () => reqCtrl.abort();
+    signal.addEventListener('abort', onParentAbort, { once: true });
+    const timer = setTimeout(() => reqCtrl.abort(), 8000);
+    try {
+      const res = await fetch(url, {
+        method,
+        headers,
+        signal: reqCtrl.signal,
+      });
+      if (!res.ok && res.status !== 206) {
+        return null;
+      }
+      return parseHeaders(res);
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onParentAbort);
+    }
+  };
+
+  try {
+    const headRes = await runProbe('HEAD');
+    if (headRes && headRes.supportsRange && headRes.totalBytes > 0) {
+      return headRes;
+    }
+    const rangeRes = await runProbe('GET', { Range: 'bytes=0-0' });
+    if (rangeRes && rangeRes.supportsRange && rangeRes.totalBytes > 0) {
+      return rangeRes;
+    }
+  } catch (e: any) {
+    if (signal.aborted || e?.name === 'AbortError') throw createAbortError();
+  }
+  return { supportsRange: false, totalBytes: 0, etag: '' };
+}
+
+async function downloadMp4RangeChunkSafe(
+  remoteUrl: string,
+  destUri: string,
+  startByte: number,
+  endByte: number,
+  expectedBytes: number,
+  signal: AbortSignal
+): Promise<number> {
+  if (signal.aborted) throw createAbortError();
+  let attemptUrl = remoteUrl;
+  let lastErr: Error | null = null;
+  const rangeHeader = `bytes=${startByte}-${endByte}`;
+
+  for (let attempt = 0; attempt < 5; attempt++) {
+    if (signal.aborted) throw createAbortError();
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const task = FileSystem.createDownloadResumable(attemptUrl, destUri, {
+      sessionType: FileSystem.FileSystemSessionType.FOREGROUND,
+      headers: { Range: rangeHeader },
+    });
+    const onAbort = () => {
+      task.cancelAsync().catch(() => {});
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    try {
+      const dlRes = await Promise.race([
+        task.downloadAsync(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            task.cancelAsync().catch(() => {});
+            reject(new Error('MP4_CHUNK_TIMEOUT'));
+          }, DOWNLOAD_REQUEST_TIMEOUT_MS);
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+      if (signal.aborted) {
+        await FileSystem.deleteAsync(destUri, { idempotent: true }).catch(() => {});
+        throw createAbortError();
+      }
+      if (!dlRes) throw new Error('EMPTY_MP4_CHUNK');
+      if (dlRes.status === 200) {
+        // Server ignored Range header and served full body -> immediately fall back to single-stream download
+        await FileSystem.deleteAsync(destUri, { idempotent: true }).catch(() => {});
+        throw new Mp4RangeUnsupportedError('HTTP_200_IGNORED_RANGE');
+      }
+      if (dlRes.status >= 400 || dlRes.status !== 206) {
+        throw new Error(`HTTP_${dlRes.status || 0}`);
+      }
+      const info = await FileSystem.getInfoAsync(destUri);
+      const size = info.exists && 'size' in info ? Number(info.size || 0) : 0;
+      if (!info.exists || size !== expectedBytes) {
+        await FileSystem.deleteAsync(destUri, { idempotent: true }).catch(() => {});
+        throw new Error(`CHUNK_SIZE_MISMATCH_${size}_EXPECTED_${expectedBytes}`);
+      }
+      return size;
+    } catch (e: any) {
+      if (timer) clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+      if (timedOut || signal.aborted) {
+        await FileSystem.deleteAsync(destUri, { idempotent: true }).catch(() => {});
+      }
+      if (signal.aborted || e?.name === 'AbortError') throw createAbortError();
+      if (e?.name === 'Mp4RangeUnsupportedError') throw e;
+      lastErr = e instanceof Error ? e : new Error(String(e));
+      attemptUrl = swapToFreshShard(remoteUrl);
+      await abortableSleep(450 * (attempt + 1), signal);
+    }
+  }
+  throw lastErr || new Error('Failed to download MP4 range chunk');
+}
+
+async function downloadMp4ChunkedItem(
+  item: OfflineDownloadItem,
+  mp4Url: string,
+  totalBytes: number,
+  etag: string,
+  concurrency: number,
+  signal: AbortSignal
+): Promise<{
+  localUri: string;
+  localDir: string;
+  relativeEntry: string;
+  sizeBytes: number;
+}> {
+  const itemDir = `${OFFLINE_DIR}${item.id}/`;
+  const chunksDir = `${itemDir}chunks/`;
+  const manifestUri = `${chunksDir}manifest.json`;
+  const localVideoUri = `${itemDir}video.mp4`;
+  await ensureDir(itemDir);
+  await ensureDir(chunksDir);
+
+  const totalChunks = Math.ceil(totalBytes / MP4_CHUNK_SIZE_BYTES);
+  let reuseExisting = false;
+  try {
+    const mfInfo = await FileSystem.getInfoAsync(manifestUri);
+    if (mfInfo.exists && !mfInfo.isDirectory) {
+      const mfRaw = await FileSystem.readAsStringAsync(manifestUri);
+      const mf = JSON.parse(mfRaw);
+      if (
+        Number(mf?.totalBytes) === totalBytes &&
+        Number(mf?.chunkSize) === MP4_CHUNK_SIZE_BYTES &&
+        Number(mf?.totalChunks) === totalChunks &&
+        (!etag || !mf?.etag || String(mf.etag) === etag)
+      ) {
+        reuseExisting = true;
+      }
+    }
+  } catch {}
+
+  if (!reuseExisting) {
+    await FileSystem.deleteAsync(chunksDir, { idempotent: true }).catch(() => {});
+    await ensureDir(chunksDir);
+    await FileSystem.writeAsStringAsync(
+      manifestUri,
+      JSON.stringify({ totalBytes, chunkSize: MP4_CHUNK_SIZE_BYTES, totalChunks, etag })
+    );
+  }
+
+  const tasks = Array.from({ length: totalChunks }, (_, idx) => {
+    const startByte = idx * MP4_CHUNK_SIZE_BYTES;
+    const endByte = Math.min(totalBytes - 1, startByte + MP4_CHUNK_SIZE_BYTES - 1);
+    const expectedBytes = endByte - startByte + 1;
+    const partUri = `${chunksDir}part_${String(idx).padStart(4, '0')}.bin`;
+    return { idx, startByte, endByte, expectedBytes, partUri };
+  });
+
+  const attemptController = new AbortController();
+  const onParentAbort = () => attemptController.abort();
+  signal.addEventListener('abort', onParentAbort, { once: true });
+
+  const startedAt = Date.now();
+  let lastNotifyAt = 0;
+  let lastProgressAt = startedAt;
+  let lastWindowAt = startedAt;
+  let lastWindowBytes = 0;
+  let lowSpeedSince = 0;
+  let restartReason: 'stall' | 'low_speed' | null = null;
+
+  let nextIdx = 0;
+  let completedCount = 0;
+  let downloadedBytes = 0;
+  let sessionBytes = 0;
+
+  const workerCount = Math.max(1, Math.min(6, concurrency || 6, totalChunks));
+  let activeThrottledWorkers = 0;
+  const throttleWaiters: (() => void)[] = [];
+
+  const acquireThrottleGateIfNeeded = async () => {
+    while (shouldThrottleDownloadNow() && activeThrottledWorkers >= 1) {
+      if (signal.aborted || attemptController.signal.aborted) break;
+      await new Promise<void>((res) => {
+        const wake = () => {
+          clearTimeout(timer);
+          res();
+        };
+        const timer = setTimeout(() => {
+          const i = throttleWaiters.indexOf(wake);
+          if (i >= 0) throttleWaiters.splice(i, 1);
+          res();
+        }, 250);
+        throttleWaiters.push(wake);
+      });
+    }
+    activeThrottledWorkers++;
+  };
+
+  const releaseThrottleGate = () => {
+    activeThrottledWorkers = Math.max(0, activeThrottledWorkers - 1);
+    while (
+      throttleWaiters.length > 0 &&
+      (!shouldThrottleDownloadNow() || activeThrottledWorkers === 0)
+    ) {
+      const w = throttleWaiters.shift();
+      if (w) w();
+    }
+  };
+
+  const emitProgress = (force = false) => {
+    const now = Date.now();
+    if (!force && now - lastNotifyAt < 450 && completedCount < totalChunks) return;
+    lastNotifyAt = now;
+    const elapsedSec = Math.max(0.25, (now - startedAt) / 1000);
+    const speedMbps = sessionBytes / (1024 * 1024) / elapsedSec;
+    const pct = Math.min(99, Math.round((downloadedBytes / totalBytes) * 100));
+    const throttleNote = shouldThrottleDownloadNow() ? ' (Giới hạn tốc độ)' : '';
+    updateItemInMemory(item.id, {
+      status: 'downloading',
+      media_format: 'mp4',
+      progress: pct,
+      size_bytes: downloadedBytes,
+      status_text: `Đang tải ${pct}% • ${speedMbps.toFixed(1)} MB/s (${completedCount}/${totalChunks})${throttleNote}`,
+    });
+  };
+
+  const watchdogTimer = setInterval(() => {
+    if (
+      !activeOfflinePolicy.antiStallEnabled ||
+      signal.aborted ||
+      attemptController.signal.aborted
+    ) {
+      return;
+    }
+    const now = Date.now();
+    if (now - lastProgressAt >= DOWNLOAD_WATCHDOG_TIMEOUT_MS) {
+      restartReason = 'stall';
+      attemptController.abort();
+      return;
+    }
+    if (shouldThrottleDownloadNow()) {
+      lowSpeedSince = 0;
+      lastWindowAt = now;
+      lastWindowBytes = sessionBytes;
+      return;
+    }
+    if (now - startedAt > 10000) {
+      const winSec = (now - lastWindowAt) / 1000;
+      if (winSec >= 3) {
+        const bps = (sessionBytes - lastWindowBytes) / winSec;
+        lastWindowAt = now;
+        lastWindowBytes = sessionBytes;
+        if (bps < DOWNLOAD_LOW_SPEED_THRESHOLD_BPS) {
+          if (lowSpeedSince === 0) lowSpeedSince = now;
+          else if (now - lowSpeedSince >= DOWNLOAD_LOW_SPEED_DURATION_MS) {
+            restartReason = 'low_speed';
+            attemptController.abort();
+          }
+        } else {
+          lowSpeedSince = 0;
+        }
+      }
+    }
+  }, 1000);
+
+  try {
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (nextIdx < totalChunks) {
+        if (signal.aborted) throw createAbortError();
+        if (attemptController.signal.aborted) {
+          if (restartReason) throw new DownloadRestartRequestedError(restartReason);
+          throw createAbortError();
+        }
+        const t = tasks[nextIdx++];
+
+        // Reuse valid downloaded chunk on pause/resume or shard switch
+        try {
+          const exist = await FileSystem.getInfoAsync(t.partUri);
+          const existSize = exist.exists && 'size' in exist ? Number(exist.size || 0) : 0;
+          if (exist.exists && existSize === t.expectedBytes) {
+            downloadedBytes += existSize;
+            completedCount++;
+            lastProgressAt = Date.now();
+            emitProgress();
+            continue;
+          }
+        } catch {}
+
+        await acquireThrottleGateIfNeeded();
+        const chunkStartedAt = Date.now();
+        let chunkBytes = 0;
+        try {
+          chunkBytes = await downloadMp4RangeChunkSafe(
+            mp4Url,
+            t.partUri,
+            t.startByte,
+            t.endByte,
+            t.expectedBytes,
+            attemptController.signal
+          );
+          if (shouldThrottleDownloadNow() && !attemptController.signal.aborted) {
+            const elapsedChunkMs = Date.now() - chunkStartedAt;
+            const paceMs = Math.max(60, Math.min(3500, elapsedChunkMs));
+            let waited = 0;
+            while (
+              waited < paceMs &&
+              shouldThrottleDownloadNow() &&
+              !attemptController.signal.aborted &&
+              !signal.aborted
+            ) {
+              const slice = Math.min(150, paceMs - waited);
+              await abortableSleep(slice, attemptController.signal);
+              waited += slice;
+            }
+          }
+        } finally {
+          releaseThrottleGate();
+        }
+        downloadedBytes += chunkBytes;
+        sessionBytes += chunkBytes;
+        completedCount++;
+        lastProgressAt = Date.now();
+        emitProgress();
+      }
+    });
+
+    await Promise.all(workers);
+  } catch (err: any) {
+    if (!signal.aborted && restartReason) {
+      throw new DownloadRestartRequestedError(restartReason);
+    }
+    throw err;
+  } finally {
+    clearInterval(watchdogTimer);
+    signal.removeEventListener('abort', onParentAbort);
+  }
+
+  if (signal.aborted) throw createAbortError();
+
+  updateItemInMemory(item.id, {
+    status: 'downloading',
+    media_format: 'mp4',
+    progress: 99,
+    size_bytes: totalBytes,
+    status_text: 'Đang hoàn thiện tệp phim...',
+  });
+
+  const mergedBytes = await mergeNativeFiles(
+    tasks.map((t) => t.partUri),
+    localVideoUri,
+    true
+  );
+  const finalInfo = await FileSystem.getInfoAsync(localVideoUri);
+  const finalSize = finalInfo.exists && 'size' in finalInfo ? Number(finalInfo.size || 0) : 0;
+  if (!finalInfo.exists || finalSize < totalBytes || mergedBytes < totalBytes) {
+    await FileSystem.deleteAsync(localVideoUri, { idempotent: true }).catch(() => {});
+    throw new Error(`MERGED_MP4_SIZE_MISMATCH_${finalSize}_EXPECTED_${totalBytes}`);
+  }
+  await FileSystem.deleteAsync(chunksDir, { idempotent: true }).catch(() => {});
+
+  return {
+    localUri: localVideoUri,
+    localDir: itemDir,
+    relativeEntry: `${item.id}/video.mp4`,
+    sizeBytes: finalSize,
+  };
+}
+
+async function downloadMp4SingleStream(
   item: OfflineDownloadItem,
   mp4Url: string,
   signal: AbortSignal
@@ -1791,6 +2243,43 @@ async function downloadMp4Item(
   }
 
   throw lastErr || new Error('Không thể tải dữ liệu phim ngoại tuyến.');
+}
+
+async function downloadMp4Item(
+  item: OfflineDownloadItem,
+  mp4Url: string,
+  concurrency: number,
+  signal: AbortSignal
+): Promise<{
+  localUri: string;
+  localDir: string;
+  relativeEntry: string;
+  sizeBytes: number;
+}> {
+  if (isNativeFileMergeSupported()) {
+    const probe = await probeMp4RangeSupport(mp4Url, signal);
+    if (probe.supportsRange && probe.totalBytes >= MP4_CHUNK_MIN_TOTAL_BYTES) {
+      try {
+        return await downloadMp4ChunkedItem(
+          item,
+          mp4Url,
+          probe.totalBytes,
+          probe.etag,
+          concurrency,
+          signal
+        );
+      } catch (err: any) {
+        if (signal.aborted || err?.name === 'AbortError') throw err;
+        if (err?.name !== 'Mp4RangeUnsupportedError') {
+          throw err;
+        }
+        // Fallback smoothly to full progressive stream if upstream ignores Range mid-download
+        const chunksDir = `${OFFLINE_DIR}${item.id}/chunks/`;
+        await FileSystem.deleteAsync(chunksDir, { idempotent: true }).catch(() => {});
+      }
+    }
+  }
+  return downloadMp4SingleStream(item, mp4Url, signal);
 }
 
 async function downloadSubtitlesAndPoster(
@@ -1992,7 +2481,12 @@ async function processSingleItem(id: string): Promise<void> {
             controller.signal
           );
         } else {
-          completedMedia = await downloadMp4Item(item, chosen.url, controller.signal);
+          completedMedia = await downloadMp4Item(
+            item,
+            chosen.url,
+            workerConcurrencyPref,
+            controller.signal
+          );
         }
         completedResult = {
           chosen,
@@ -2030,7 +2524,12 @@ async function processSingleItem(id: string): Promise<void> {
               controller.signal
             );
           } else {
-            completedMedia = await downloadMp4Item(item, alternate.url, controller.signal);
+            completedMedia = await downloadMp4Item(
+              item,
+              alternate.url,
+              workerConcurrencyPref,
+              controller.signal
+            );
           }
           completedResult = {
             chosen: alternate,
@@ -2360,7 +2859,8 @@ export async function resumeBackgroundQueueIfNeeded(includeRecoverable = true): 
 export async function enqueueOfflineDownload(
   params: OfflineEnqueueParams
 ): Promise<OfflineDownloadItem> {
-  setNativeBackgroundDownloadActive(true);
+  setNativeBackgroundDownloadChannelActive('offline', true);
+  emitPriorityEvent();
   if (activeOfflinePolicy.downloadNotifyEnabled) {
     void ensureDownloadNotificationPermissionOnce();
   }
@@ -2526,7 +3026,8 @@ export async function pauseOfflineDownload(id: string): Promise<void> {
 }
 
 export async function resumeOfflineDownload(id: string): Promise<void> {
-  setNativeBackgroundDownloadActive(true);
+  setNativeBackgroundDownloadChannelActive('offline', true);
+  emitPriorityEvent();
   await loadOfflineDownloads();
   const item = cachedItems.find((i) => i.id === id);
   if (!item || item.status === 'completed') return;
@@ -2570,7 +3071,8 @@ export async function resumeOfflineDownload(id: string): Promise<void> {
 }
 
 export async function restartOfflineDownload(id: string): Promise<void> {
-  setNativeBackgroundDownloadActive(true);
+  setNativeBackgroundDownloadChannelActive('offline', true);
+  emitPriorityEvent();
   await loadOfflineDownloads();
   const item = cachedItems.find((i) => i.id === id);
   if (!item || item.status === 'completed') return;
