@@ -200,6 +200,50 @@ export function showUnavailableMovieAlert(
   return true;
 }
 
+/**
+ * Displays a consistent, polished dialog when an action requires an active Internet connection
+ * (viewing uncached movie details, streaming un-downloaded episodes, or opening online-only feeds).
+ */
+export function showNetworkRequiredAlert(
+  kind: 'info' | 'playback' | 'feature',
+  itemTitle?: string,
+  onOpenOfflineLibrary?: () => void
+): void {
+  const cleanTitle = String(itemTitle || '').trim();
+  const quotedTitle = cleanTitle ? `"${cleanTitle}"` : 'bộ phim này';
+  if (kind === 'playback') {
+    const buttons: AppAlertButton[] = onOpenOfflineLibrary
+      ? [
+          { text: 'Để sau', style: 'cancel' },
+          { text: 'Mở phim đã tải', style: 'default', onPress: onOpenOfflineLibrary },
+        ]
+      : [{ text: 'Đã hiểu', style: 'default' }];
+    showAppAlert(
+      'Cần kết nối mạng',
+      `${quotedTitle} chưa được tải sẵn để xem ngoại tuyến. Vui lòng kết nối Wi-Fi hoặc dữ liệu di động để phát trực tuyến, hoặc thưởng thức các phim đã tải trong mục Tủ phim › Ngoại tuyến.`,
+      buttons,
+      { tone: 'warning', icon: 'cloud-offline-outline' }
+    );
+    return;
+  }
+  if (kind === 'feature') {
+    const featureName = cleanTitle || 'này';
+    showAppAlert(
+      'Cần kết nối mạng',
+      `Tính năng ${featureName} yêu cầu kết nối Internet ổn định. Vui lòng kiểm tra Wi-Fi hoặc dữ liệu di động và thử lại.`,
+      [{ text: 'Đã hiểu', style: 'default' }],
+      { tone: 'warning', icon: 'cloud-offline-outline' }
+    );
+    return;
+  }
+  showAppAlert(
+    'Cần kết nối mạng',
+    `Không thể tải thông tin cho ${quotedTitle} vì nội dung này chưa được lưu sẵn trong bộ nhớ đệm. Vui lòng kết nối Wi-Fi hoặc dữ liệu di động để xem chi tiết.`,
+    [{ text: 'Đã hiểu', style: 'default' }],
+    { tone: 'warning', icon: 'cloud-offline-outline' }
+  );
+}
+
 function AppAlertOverlayCard({
   current,
   hostId,

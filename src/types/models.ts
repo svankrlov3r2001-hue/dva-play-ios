@@ -438,6 +438,8 @@ export interface NativeAudioLiveState {
   gainBoostDb: number;
 }
 
+export type FaceIdLockTimeoutSec = 0 | 300 | 600 | 1800 | 3600 | -1;
+
 export interface AppSettings {
   preferredQuality: 'auto' | '1080p' | '720p' | '360p';
   autoPlayNext: boolean;
@@ -445,6 +447,7 @@ export interface AppSettings {
   autoResumeOnCrash: boolean;
   pipEnabled: boolean;
   faceIdEnabled: boolean;
+  faceIdLockTimeoutSec: FaceIdLockTimeoutSec;
   wifiOnlyDownload: boolean;
   subtitleEnabled: boolean;
   subtitleFontSize: number;

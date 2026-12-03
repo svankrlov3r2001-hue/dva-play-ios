@@ -319,7 +319,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           backgroundedAtRef.current = 0;
           return;
         }
-        backgroundedAtRef.current = Date.now();
+        if (backgroundedAtRef.current === 0) {
+          backgroundedAtRef.current = Date.now();
+        }
         return;
       }
 
@@ -332,9 +334,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         backgroundedAtRef.current = 0;
 
         if (bgAt > 0 && settingsRef.current.faceIdEnabled && userRef.current) {
-          setLockPromptVisible(false);
-          setIsLocked(true);
-          setLockSeq((s) => s + 1);
+          const timeoutSec = settingsRef.current.faceIdLockTimeoutSec ?? 600;
+          if (timeoutSec === -1) {
+            return;
+          }
+          const elapsedMs = Date.now() - bgAt;
+          if (timeoutSec === 0 || elapsedMs >= timeoutSec * 1000) {
+            setLockPromptVisible(false);
+            setIsLocked(true);
+            setLockSeq((s) => s + 1);
+          }
         }
       }
     };

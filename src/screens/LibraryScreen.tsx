@@ -113,6 +113,9 @@ interface LibraryScreenProps {
   offlineOnlyMode?: boolean;
   onReconnectOnline?: () => void;
   watchProgressRevision?: number;
+  isOffline?: boolean;
+  networkRecoveryRev?: number;
+  forceOfflineTabSeq?: number;
 }
 
 interface OfflineSeriesGroup {
@@ -141,7 +144,11 @@ export function LibraryScreen({
   offlineOnlyMode = false,
   onReconnectOnline,
   watchProgressRevision = 0,
+  isOffline = false,
+  networkRecoveryRev = 0,
+  forceOfflineTabSeq = 0,
 }: LibraryScreenProps) {
+  void isOffline;
   const insets = useSafeAreaInsets();
   const { settings } = useSettings();
   const { width: winWidth, height: winHeight } = useWindowDimensions();
@@ -165,6 +172,15 @@ export function LibraryScreen({
   const [refreshing, setRefreshing] = useState(false);
   const [networkRestored, setNetworkRestored] = useState(false);
   const lastWatchRevRef = useRef(watchProgressRevision);
+  const lastRecoveryRevRef = useRef(networkRecoveryRev);
+  const lastForceOfflineSeqRef = useRef(forceOfflineTabSeq);
+
+  useEffect(() => {
+    if (forceOfflineTabSeq > 0 && forceOfflineTabSeq !== lastForceOfflineSeqRef.current) {
+      lastForceOfflineSeqRef.current = forceOfflineTabSeq;
+      setTab('offline');
+    }
+  }, [forceOfflineTabSeq]);
 
   const wishlistDiff = useListDiffTransition(
     wishlist.map((m) => String(m.videos_id)),
@@ -234,6 +250,14 @@ export function LibraryScreen({
       void loadLibrary(false, true);
     }
   }, [watchProgressRevision, offlineOnlyMode, loadLibrary]);
+
+  useEffect(() => {
+    if (networkRecoveryRev === lastRecoveryRevRef.current) return;
+    lastRecoveryRevRef.current = networkRecoveryRev;
+    if (!offlineOnlyMode) {
+      void loadLibrary(false, true);
+    }
+  }, [networkRecoveryRev, offlineOnlyMode, loadLibrary]);
 
   useEffect(() => {
     if (activeTab === 'offline' && !offlineOnlyMode) {

@@ -20,7 +20,11 @@ import {
   useSafeAreaInsets,
 } from 'react-native-safe-area-context';
 import { AmbientAppBackground } from './src/components/AmbientAppBackground';
-import { AppAlertHost, showUnavailableMovieAlert } from './src/components/AppAlertModal';
+import {
+  AppAlertHost,
+  showNetworkRequiredAlert,
+  showUnavailableMovieAlert,
+} from './src/components/AppAlertModal';
 import { AppMenuBar, AppTabKey } from './src/components/AppMenuBar';
 import { AppUpdateModal } from './src/components/AppUpdateModal';
 import { GlassSurface } from './src/components/GlassSurface';
@@ -73,9 +77,9 @@ import {
   setPageCacheAutoDeleteDays,
 } from './src/services/pageCacheService';
 import {
+  getLastKnownOnline,
   probeConnectivity,
   startNetworkMonitor,
-  subscribeAutoOfflineRequest,
   subscribeConnectionType,
   subscribeNetworkStatus,
 } from './src/services/networkService';
@@ -143,6 +147,12 @@ function RootAppContent() {
   const [splashError, setSplashError] = useState(false);
   const [splashStatusText, setSplashStatusText] = useState('Đang kết nối...');
   const [offlineModeActive, setOfflineModeActive] = useState(false);
+  const [isNetworkOffline, setIsNetworkOffline] = useState<boolean>(() => !getLastKnownOnline());
+  const isNetworkOfflineRef = useRef(isNetworkOffline);
+  isNetworkOfflineRef.current = isNetworkOffline;
+  const wasNetworkOfflineRef = useRef(!getLastKnownOnline());
+  const [networkRecoveryRev, setNetworkRecoveryRev] = useState(0);
+  const [libraryForceOfflineSeq, setLibraryForceOfflineSeq] = useState(0);
   const [offlineItems, setOfflineItems] = useState<OfflineDownloadItem[]>([]);
   const offlineModeActiveRef = useRef(false);
   offlineModeActiveRef.current = offlineModeActive;
@@ -217,17 +227,26 @@ function RootAppContent() {
     }
     try {
       await checkAuthStatusApi();
+      wasNetworkOfflineRef.current = false;
+      setIsNetworkOffline(false);
       setSplashError(false);
       setSplashStatusText('Đang kết nối...');
       setServerReady(true);
     } catch {
-      if (offlineModeActiveRef.current) return;
-      await probeConnectivity(2000).catch(() => false);
-      if (offlineModeActiveRef.current) return;
-      setSplashStatusText('Đang chuyển sang Kho Phim Ngoại Tuyến...');
-      enterOfflineMode();
+      const reachable = await probeConnectivity(2000).catch(() => false);
+      if (reachable) {
+        wasNetworkOfflineRef.current = false;
+        setIsNetworkOffline(false);
+        setSplashError(false);
+        setServerReady(true);
+        return;
+      }
+      wasNetworkOfflineRef.current = true;
+      setIsNetworkOffline(true);
+      setSplashError(false);
+      setServerReady(true);
     }
-  }, [enterOfflineMode]);
+  }, []);
 
   useEffect(() => {
     ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {});
@@ -262,22 +281,24 @@ function RootAppContent() {
   }, []);
 
   useEffect(() => {
-    const stopMonitor = startNetworkMonitor(5000);
-    const unsubAutoOffline = subscribeAutoOfflineRequest(() => {
-      if (!offlineModeActiveRef.current && playerPhaseRef.current === 'idle') {
-        enterOfflineMode();
-      }
-    });
+    const stopMonitor = startNetworkMonitor(3500);
     const unsubNet = subscribeNetworkStatus((online) => {
       if (online) {
+        const recovered = wasNetworkOfflineRef.current;
+        wasNetworkOfflineRef.current = false;
+        setIsNetworkOffline(false);
         ensureOfflineMediaServer(getOfflineRootDir()).catch(() => {});
         resumeBackgroundQueueIfNeeded(true).catch(() => {});
-      } else if (
-        !offlineModeActiveRef.current &&
-        playerPhaseRef.current === 'idle' &&
-        !splashVisibleRef.current
-      ) {
-        enterOfflineMode();
+        if (recovered) {
+          setNetworkRecoveryRev((v) => v + 1);
+          refreshUser().catch(() => {});
+          flushPendingOfflineProgressToServer()
+            .then(() => pullOnlineProgressForOfflineItems())
+            .catch(() => {});
+        }
+      } else {
+        wasNetworkOfflineRef.current = true;
+        setIsNetworkOffline(true);
       }
     });
     const unsubConn = subscribeConnectionType((kind) => {
@@ -289,11 +310,10 @@ function RootAppContent() {
     });
     return () => {
       stopMonitor();
-      unsubAutoOffline();
       unsubNet();
       unsubConn();
     };
-  }, [enterOfflineMode, settings.wifiOnlyDownload]);
+  }, [refreshUser, settings.wifiOnlyDownload]);
 
   useEffect(() => {
     if (!settingsLoaded) return;
@@ -852,18 +872,126 @@ function RootAppContent() {
     };
   }, [clearTransitionTimers]);
 
+  const openOfflineLibraryTab = useCallback(() => {
+    setPreviewId(null);
+    setPreviewMovie(null);
+    setDetailId(null);
+    setAccountOpen(false);
+    setActiveTab('library');
+    setLibraryForceOfflineSeq((v) => v + 1);
+  }, []);
+
+  const findOfflineMatchForLaunch = useCallback(
+    (
+      opts: { videosId: number; streamCode?: string; episodeId?: number },
+      allowAnyEpisodeFallback: boolean
+    ): OfflineDownloadItem | null => {
+      const exact = findCompletedOfflineItem({
+        streamCode: opts.streamCode,
+        videosId: opts.videosId,
+        episodeId: opts.episodeId,
+      });
+      if (exact) return exact;
+      if (allowAnyEpisodeFallback && opts.videosId > 0) {
+        const movieCompleted = getOfflineDownloadsSnapshot().filter(
+          (it) => it.status === 'completed' && it.videos_id === opts.videosId
+        );
+        if (movieCompleted.length === 0) return null;
+        movieCompleted.sort((a, b) => {
+          const ua = a.resume_updated_at || 0;
+          const ub = b.resume_updated_at || 0;
+          if (ua !== ub) return ub - ua;
+          return (a.episode_number || 0) - (b.episode_number || 0);
+        });
+        return movieCompleted[0];
+      }
+      return null;
+    },
+    []
+  );
+
+  const launchMovieOrRequireNetwork = useCallback(
+    (nextParams: PlayerLaunchParams, allowAnyEpisodeFallback: boolean) => {
+      const completedAll = getOfflineDownloadsSnapshot().filter(
+        (it) => it.status === 'completed'
+      );
+      const matched = findOfflineMatchForLaunch(
+        {
+          videosId: nextParams.videosId,
+          streamCode: nextParams.streamCode,
+          episodeId: nextParams.episodeId,
+        },
+        allowAnyEpisodeFallback
+      );
+      if (isNetworkOfflineRef.current && !matched) {
+        showNetworkRequiredAlert(
+          'playback',
+          nextParams.title,
+          completedAll.length > 0 ? openOfflineLibraryTab : undefined
+        );
+        return;
+      }
+      const seriesOfflineEpisodes =
+        nextParams.videosId > 0
+          ? completedAll
+              .filter((it) => it.videos_id === nextParams.videosId)
+              .sort((a, b) => (a.episode_number || 0) - (b.episode_number || 0))
+          : [];
+      launchPlayerWithCurtain({
+        ...nextParams,
+        ...(matched
+          ? {
+              streamCode: nextParams.streamCode || matched.stream_code,
+              episodeId: nextParams.episodeId || matched.episode_id,
+              episodeTitle: nextParams.episodeTitle || matched.episode_title,
+              posterUrl:
+                nextParams.posterUrl ||
+                matched.local_poster_uri ||
+                matched.poster_url ||
+                '',
+              thumbnailUrl:
+                nextParams.thumbnailUrl ||
+                matched.local_poster_uri ||
+                matched.poster_url ||
+                '',
+              offlineUri: matched.local_uri,
+              offlineItem: matched,
+            }
+          : {}),
+        ...(seriesOfflineEpisodes.length > 0
+          ? { offlineEpisodes: seriesOfflineEpisodes }
+          : {}),
+      });
+    },
+    [findOfflineMatchForLaunch, launchPlayerWithCurtain, openOfflineLibraryTab]
+  );
+
   const handlePlayDirect = (item: MovieItem) => {
     if (showUnavailableMovieAlert(item.title_primary || item.title, item.server_episode_status)) {
       return;
     }
     if (item.stream_code) {
-      launchPlayerWithCurtain({
-        videosId: item.videos_id,
-        streamCode: item.stream_code,
-        title: item.title,
-        posterUrl: item.poster_url,
-        thumbnailUrl: item.thumbnail_url,
-      });
+      launchMovieOrRequireNetwork(
+        {
+          videosId: item.videos_id,
+          streamCode: item.stream_code,
+          title: item.title,
+          posterUrl: item.poster_url,
+          thumbnailUrl: item.thumbnail_url,
+        },
+        true
+      );
+    } else if (isNetworkOfflineRef.current) {
+      launchMovieOrRequireNetwork(
+        {
+          videosId: item.videos_id,
+          streamCode: '',
+          title: item.title,
+          posterUrl: item.poster_url,
+          thumbnailUrl: item.thumbnail_url,
+        },
+        true
+      );
     } else {
       setDetailId(item.videos_id);
     }
@@ -1191,6 +1319,8 @@ function RootAppContent() {
                     !isLocked &&
                     !splashVisible
                   }
+                  isOffline={isNetworkOffline}
+                  networkRecoveryRev={networkRecoveryRev}
                   watchProgressRevision={watchProgressRevision}
                   onOpenPreview={handleOpenPreview}
                   onOpenDetail={(id) => setDetailId(id)}
@@ -1201,6 +1331,10 @@ function RootAppContent() {
                     setUnifiedQrCastVisible(true);
                   }}
                   onOpenShorts={() => {
+                    if (isNetworkOfflineRef.current) {
+                      showNetworkRequiredAlert('feature', 'Shorts');
+                      return;
+                    }
                     if (pipMinimizedRef.current || playerParams !== null) {
                       clearTransitionTimers();
                       queuedPlayerParamsRef.current = null;
@@ -1222,11 +1356,17 @@ function RootAppContent() {
               ) : null}
 
               {activeTab === 'explore' ? (
-                <ExploreScreen onOpenPreview={handleOpenPreview} />
+                <ExploreScreen
+                  isOffline={isNetworkOffline}
+                  networkRecoveryRev={networkRecoveryRev}
+                  onOpenPreview={handleOpenPreview}
+                />
               ) : null}
 
               {activeTab === 'search' ? (
                 <SearchScreen
+                  isOffline={isNetworkOffline}
+                  networkRecoveryRev={networkRecoveryRev}
                   onOpenPreview={handleOpenPreview}
                   onOpenDetail={(id) => setDetailId(id)}
                 />
@@ -1234,6 +1374,9 @@ function RootAppContent() {
 
               {activeTab === 'library' ? (
                 <LibraryScreen
+                  isOffline={isNetworkOffline}
+                  networkRecoveryRev={networkRecoveryRev}
+                  forceOfflineTabSeq={libraryForceOfflineSeq}
                   watchProgressRevision={watchProgressRevision}
                   onOpenPreview={handleOpenPreview}
                   onOpenOfflineDetail={(vid) => setOfflineDetailId(vid)}
@@ -1263,9 +1406,11 @@ function RootAppContent() {
               videosId={detailId}
               obscuredByPlayer={hidePortraitStage}
               instantEnter={detailInstant}
+              isOffline={isNetworkOffline}
+              networkRecoveryRev={networkRecoveryRev}
               watchProgressRevision={watchProgressRevision}
               onClose={handleCloseDetail}
-              onPlay={(p) => launchPlayerWithCurtain(p)}
+              onPlay={(p) => launchMovieOrRequireNetwork(p, false)}
               onOpenCastWithMovie={(m) => {
                 setCastMovie(m);
                 setUnifiedQrCastTab('cast');
@@ -1282,16 +1427,21 @@ function RootAppContent() {
               videosId={previewId}
               initialMovie={previewMovie}
               obscuredByPlayer={hidePortraitStage}
+              isOffline={isNetworkOffline}
+              networkRecoveryRev={networkRecoveryRev}
               onClose={handleClosePreview}
               onPlay={(p) =>
-                launchPlayerWithCurtain({
-                  videosId: p.videosId,
-                  streamCode: p.streamCode,
-                  episodeId: p.episodeId,
-                  title: p.title,
-                  posterUrl: p.posterUrl,
-                  thumbnailUrl: p.thumbnailUrl,
-                })
+                launchMovieOrRequireNetwork(
+                  {
+                    videosId: p.videosId,
+                    streamCode: p.streamCode,
+                    episodeId: p.episodeId,
+                    title: p.title,
+                    posterUrl: p.posterUrl,
+                    thumbnailUrl: p.thumbnailUrl,
+                  },
+                  true
+                )
               }
               onOpenDetail={(id, opts) => {
                 setDetailInstant(Boolean(opts?.instant));
@@ -1347,7 +1497,6 @@ function RootAppContent() {
           onClose={handleClosePlayer}
           onSwitchEpisode={handleSwitchEpisode}
           onSwitchOfflineItem={handleSwitchOfflineItem}
-          onEnterOfflineMode={handleEnterOfflineModeFromPlayer}
           onWatchProgressSaved={bumpWatchProgressRevision}
         />
 

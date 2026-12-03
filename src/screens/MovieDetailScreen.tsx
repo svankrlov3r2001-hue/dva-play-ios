@@ -14,7 +14,11 @@ import { LinearGradient } from 'expo-linear-gradient';
 import * as Haptics from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AmbientAppBackground } from '../components/AmbientAppBackground';
-import { showAppAlert, showUnavailableMovieAlert } from '../components/AppAlertModal';
+import {
+  showAppAlert,
+  showNetworkRequiredAlert,
+  showUnavailableMovieAlert,
+} from '../components/AppAlertModal';
 import { BouncyButton } from '../components/BouncyButton';
 import {
   AnimatedProgressBar,
@@ -34,7 +38,9 @@ import {
   toggleWishlistApi,
 } from '../services/api';
 import {
+  getOfflineDownloadsSnapshot,
   loadOfflineDownloads,
+  loadOfflineMovieMeta,
   mergeServerEpisodeProgressToMeta,
   subscribeOfflineDownloads,
   syncOnlineProgressToOffline,
@@ -44,8 +50,10 @@ import { getCachedPageSync, setCachedPage } from '../services/pageCacheService';
 import {
   EpisodeItem,
   MovieDetail,
+  MovieEpisodeProgress,
   MovieItem,
   OfflineDownloadItem,
+  OfflineMovieMeta,
   ServerEpisodeStatus,
   SourceItem,
 } from '../types/models';
@@ -113,6 +121,72 @@ function formatCompactResumeText(raw?: string): string {
     .trim();
 }
 
+function buildDetailFromOfflineMeta(meta: OfflineMovieMeta): MovieDetail {
+  const downloadedForMovie = getOfflineDownloadsSnapshot().filter(
+    (it) => it.status === 'completed' && it.videos_id === meta.videos_id
+  );
+  const firstEp = meta.episodes?.[0];
+  const latestItem = [...downloadedForMovie].sort(
+    (a, b) => (b.resume_updated_at || 0) - (a.resume_updated_at || 0)
+  )[0];
+  const defaultCode =
+    latestItem?.stream_code || firstEp?.stream_code || '';
+  const defaultEpId =
+    latestItem?.episode_id || firstEp?.episodes_id || 0;
+  const epProgress: Record<string, MovieEpisodeProgress> = {};
+  if (meta.episode_progress) {
+    for (const [k, v] of Object.entries(meta.episode_progress)) {
+      epProgress[k] = {
+        resume_seconds: v.resume_sec || 0,
+        duration_seconds: v.duration_sec || 0,
+        progress_percent: v.progress_percent || 0,
+      };
+    }
+  }
+  const activeProg = defaultCode ? epProgress[defaultCode] : undefined;
+  return {
+    videos_id: meta.videos_id,
+    code: String(meta.videos_id),
+    stream_code: defaultCode,
+    title: meta.title,
+    slug: '',
+    description: meta.description || '',
+    release: meta.year || '',
+    year: meta.year || '',
+    runtime: meta.runtime || '',
+    video_quality: meta.video_quality || 'Full HD',
+    imdb_rating: meta.imdb_rating || '',
+    is_tvseries: meta.is_tvseries,
+    server_episode_label: meta.server_episode_label,
+    server_episode_status: meta.server_episode_status,
+    total_rating: 0,
+    total_view: 0,
+    poster_url: meta.local_backdrop_uri || meta.local_poster_uri || meta.poster_url || '',
+    thumbnail_url: meta.local_poster_uri || meta.thumbnail_url || meta.poster_url || '',
+    genres: meta.genres || [],
+    countries: [],
+    director_list: meta.director_list || [],
+    writer_list: meta.writer_list || [],
+    star_list: meta.star_list || [],
+    in_wishlist: false,
+    watch_history: {
+      viewed_rate: activeProg ? `${activeProg.progress_percent}%` : '',
+      progress_percent: activeProg?.progress_percent || 0,
+      time_remaining: '',
+      viewed_information: latestItem?.episode_title
+        ? `Đang xem ${latestItem.episode_title}`
+        : '',
+      resume_seconds: activeProg?.resume_seconds || latestItem?.resume_sec || 0,
+      last_stream_code: defaultCode,
+      last_episode_id: defaultEpId,
+    },
+    episode_progress: epProgress,
+    episodes: meta.episodes || [],
+    seasons: meta.seasons || [],
+    sources: [],
+  };
+}
+
 interface MovieDetailScreenProps {
   visible: boolean;
   videosId: number | null;
@@ -137,6 +211,8 @@ interface MovieDetailScreenProps {
   onSelectRelated: (videosId: number) => void;
   obscuredByPlayer?: boolean;
   instantEnter?: boolean;
+  isOffline?: boolean;
+  networkRecoveryRev?: number;
   watchProgressRevision?: number;
 }
 
@@ -149,6 +225,8 @@ export function MovieDetailScreen({
   onSelectRelated,
   obscuredByPlayer = false,
   instantEnter = false,
+  isOffline = false,
+  networkRecoveryRev = 0,
   watchProgressRevision = 0,
 }: MovieDetailScreenProps) {
   const insets = useSafeAreaInsets();
@@ -164,6 +242,11 @@ export function MovieDetailScreen({
   const enterAnim = useRef(new Animated.Value(0)).current;
   const detailReqSeqRef = useRef(0);
   const lastWatchRevRef = useRef(watchProgressRevision);
+  const lastRecoveryRevRef = useRef(networkRecoveryRev);
+  const isOfflineRef = useRef(isOffline);
+  isOfflineRef.current = isOffline;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const instantEnterRef = useRef(instantEnter);
   instantEnterRef.current = instantEnter;
 
@@ -194,6 +277,7 @@ export function MovieDetailScreen({
       ? getCachedPageSync<{ movie: MovieDetail; related: MovieItem[] }>(detailKey)
       : null;
 
+    let hasOfflineFallback = Boolean(cached?.data?.movie);
     if (cached?.data?.movie) {
       setLoadError(null);
       setMovie(cached.data.movie);
@@ -206,9 +290,25 @@ export function MovieDetailScreen({
       setMovie(null);
       setSelectedSeasonIdx(0);
       setActiveTab('episodes');
+
+      if (isOfflineRef.current) {
+        const offlineMeta = await loadOfflineMovieMeta(id);
+        if (detailReqSeqRef.current !== seq) return;
+        if (offlineMeta) {
+          hasOfflineFallback = true;
+          setMovie(buildDetailFromOfflineMeta(offlineMeta));
+          setRelated([]);
+          setLoading(false);
+        } else {
+          setLoading(false);
+          onCloseRef.current();
+          showNetworkRequiredAlert('info');
+          return;
+        }
+      }
     }
 
-    const effectiveSilent = silent || Boolean(cached?.data?.movie);
+    const effectiveSilent = silent || hasOfflineFallback;
 
     try {
       const fetchWithRetry = async () => {
@@ -252,11 +352,20 @@ export function MovieDetailScreen({
       }
     } catch (err: any) {
       if (detailReqSeqRef.current !== seq) return;
-      if (!effectiveSilent) {
-        setLoadError(err?.message || 'Không thể tải chi tiết phim.');
-      }
-      if (isNetworkError(err)) {
+      if (!effectiveSilent && isNetworkError(err)) {
+        const offlineMeta = await loadOfflineMovieMeta(id);
+        if (detailReqSeqRef.current !== seq) return;
+        if (offlineMeta) {
+          setMovie(buildDetailFromOfflineMeta(offlineMeta));
+          setRelated([]);
+          setLoadError(null);
+        } else {
+          onCloseRef.current();
+          showNetworkRequiredAlert('info');
+        }
         void reportNetworkFailure();
+      } else if (!effectiveSilent) {
+        setLoadError(err?.message || 'Không thể tải chi tiết phim.');
       }
     } finally {
       if (detailReqSeqRef.current === seq) setLoading(false);
@@ -288,6 +397,14 @@ export function MovieDetailScreen({
       void loadDetails(videosId, true);
     }
   }, [watchProgressRevision, visible, videosId, loadDetails]);
+
+  useEffect(() => {
+    if (networkRecoveryRev === lastRecoveryRevRef.current) return;
+    lastRecoveryRevRef.current = networkRecoveryRev;
+    if (visible && videosId) {
+      void loadDetails(videosId, true);
+    }
+  }, [networkRecoveryRev, visible, videosId, loadDetails]);
 
   const handleWishlist = async () => {
     if (!movie) return;

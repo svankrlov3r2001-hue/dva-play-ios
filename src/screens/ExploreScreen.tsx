@@ -15,6 +15,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import * as Haptics from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { showNetworkRequiredAlert } from '../components/AppAlertModal';
 import { BouncyButton } from '../components/BouncyButton';
 import { GlassSurface, WaterDropPopupView } from '../components/GlassSurface';
 import { MovieCard } from '../components/MovieCard';
@@ -58,9 +59,15 @@ const SORT_OPTIONS = [
 
 interface ExploreScreenProps {
   onOpenPreview: (item: MovieItem) => void;
+  isOffline?: boolean;
+  networkRecoveryRev?: number;
 }
 
-export function ExploreScreen({ onOpenPreview }: ExploreScreenProps) {
+export function ExploreScreen({
+  onOpenPreview,
+  isOffline = false,
+  networkRecoveryRev = 0,
+}: ExploreScreenProps) {
   const insets = useSafeAreaInsets();
   const { width: winWidth, height: winHeight } = useWindowDimensions();
   const portraitWidth = Math.min(winWidth, winHeight);
@@ -94,6 +101,7 @@ export function ExploreScreen({ onOpenPreview }: ExploreScreenProps) {
   const [loading, setLoading] = useState(!initialExploreCache);
   const [loadingMore, setLoadingMore] = useState(false);
   const requestSeqRef = useRef(0);
+  const lastRecoveryRevRef = useRef(networkRecoveryRev);
 
   const activeExploreKey = exploreCacheKey(type, genre, country, sort);
   const exploreDiff = useListDiffTransition(
@@ -181,6 +189,12 @@ export function ExploreScreen({ onOpenPreview }: ExploreScreenProps) {
   }, [loadCatalog]);
 
   useEffect(() => {
+    if (networkRecoveryRev === lastRecoveryRevRef.current) return;
+    lastRecoveryRevRef.current = networkRecoveryRev;
+    void loadCatalog(1, false);
+  }, [networkRecoveryRev, loadCatalog]);
+
+  useEffect(() => {
     if (filterSheetOpen) {
       sheetAnim.setValue(0);
       Animated.timing(sheetAnim, {
@@ -230,6 +244,10 @@ export function ExploreScreen({ onOpenPreview }: ExploreScreenProps) {
       const nextCached = getCachedPageSync<ExploreCachePayload>(
         exploreCacheKey(draftType, draftGenre, draftCountry, draftSort)
       );
+      if (!nextCached && isOffline) {
+        showNetworkRequiredAlert('info', 'bộ lọc này');
+        return;
+      }
       if (!nextCached) {
         setLoading(true);
       }

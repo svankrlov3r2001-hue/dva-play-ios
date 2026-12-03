@@ -23,7 +23,11 @@ import {
 import * as Haptics from 'expo-haptics';
 import * as ScreenOrientation from 'expo-screen-orientation';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { showAppAlert } from '../components/AppAlertModal';
+import {
+  dismissCurrentAppAlert,
+  showAppAlert,
+  showNetworkRequiredAlert,
+} from '../components/AppAlertModal';
 import { BouncyButton } from '../components/BouncyButton';
 import { CachedImage } from '../components/LazyImage';
 import {
@@ -815,6 +819,7 @@ function PlayerModalSession({
   const savedRateBeforeHoldRef = useRef(1.0);
   const [isInPip, setIsInPip] = useState(false);
   const [pipBackdropDismissing, setPipBackdropDismissing] = useState(false);
+  const [pipSubHoldAfterStop, setPipSubHoldAfterStop] = useState(false);
   const isInPipRef = useRef(false);
   isInPipRef.current = isInPip;
   const manualUserSeekedRef = useRef(false);
@@ -832,6 +837,7 @@ function PlayerModalSession({
   const pipStartedConfirmedRef = useRef(false);
   const pipStartGuardTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pipForegroundMinimizeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pipSubHoldTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const handleCloseRef = useRef<() => void>(() => {});
   const lastSentAudioDspRef = useRef<{ layer: 'A' | 'B'; json: string } | null>(null);
   const lastActiveContrastPresetRef = useRef<'high' | 'very_high' | 'low'>('high');
@@ -1124,6 +1130,10 @@ function PlayerModalSession({
       clearTimeout(pipForegroundMinimizeTimerRef.current);
       pipForegroundMinimizeTimerRef.current = null;
     }
+    if (pipSubHoldTimerRef.current) {
+      clearTimeout(pipSubHoldTimerRef.current);
+      pipSubHoldTimerRef.current = null;
+    }
   }, [clearPipRestoreTimer]);
 
   const scheduleLandscapeRestoreAfterPip = useCallback(() => {
@@ -1151,6 +1161,10 @@ function PlayerModalSession({
       unsubDl();
       unsubProxy();
       clearLockHintTimer();
+      if (pipSubHoldTimerRef.current) {
+        clearTimeout(pipSubHoldTimerRef.current);
+        pipSubHoldTimerRef.current = null;
+      }
     };
   }, [clearLockHintTimer]);
 
@@ -2832,11 +2846,30 @@ function PlayerModalSession({
       } catch {
         setFirstFrameReady(true);
         setIsBuffering(false);
-        if (onEnterOfflineModeRef.current) {
-          onEnterOfflineModeRef.current();
-        } else {
-          showAppAlert('Lỗi kết nối', 'Không thể tải dữ liệu phát phim lúc này.');
+        const offFallback = serversRef.current.find(
+          (s) => s.id === '99' && Boolean(s.streamUrl)
+        );
+        if (offFallback) {
+          const prevResolved = resolvedRef.current as {
+            server_file_key?: string;
+            title?: string;
+          } | null;
+          void playServerOnActiveLayer(offFallback, {
+            seekToSec: currentTimeRef.current,
+            serverFileKey: prevResolved?.server_file_key || '',
+            vnUrl: vnSubUrlRef.current || '',
+            enUrl: enSubUrlRef.current || '',
+            title: prevResolved?.title || params.title || '',
+          });
+          showToast('Mất kết nối', 'Đang phát từ bộ nhớ máy', 'warning', {
+            family: 'ionicons',
+            name: 'cloud-offline-outline',
+            color: '#FBBF24',
+          });
+          return;
         }
+        handleCloseRef.current();
+        showNetworkRequiredAlert('playback', params.title);
       }
     },
     [
@@ -4304,14 +4337,34 @@ function PlayerModalSession({
     recoverForegroundPlaybackIfNeeded,
   ]);
 
-  // Network loss inside Player (Item 3):
-  // - If active server is '99' (offline file): show toast "Mất kết nối" for 3s and keep playing!
-  // - If active server is online (!= '99'): exit player cleanly & switch to Kho Phim Ngoại Tuyến.
+  // Network loss inside Player (Item 4):
+  // - If active server is '99' (offline file): show toast "Mất kết nối" and keep playing.
+  // - If episode has downloaded offline copy: seamlessly switch to server '99' at current position.
+  // - Otherwise: prompt user in-player to Wait for reconnect or Close back to cached UI (never jump away).
   useEffect(() => {
     if (!visible) return;
-    const stopMon = startNetworkMonitor(5000);
+    let wasOfflineDuringPlayback = false;
+    const stopMon = startNetworkMonitor(3500);
     const unsub = subscribeNetworkStatus((online) => {
-      if (online) return;
+      if (online) {
+        if (wasOfflineDuringPlayback) {
+          wasOfflineDuringPlayback = false;
+          dismissCurrentAppAlert();
+          showToast('Đã kết nối mạng trở lại', undefined, 'success', {
+            family: 'ionicons',
+            name: 'wifi',
+            color: '#30D158',
+          });
+          if (!userExplicitlyPausedRef.current) {
+            void recoverForegroundPlaybackIfNeeded(false, true);
+          }
+          if (!resolvedRef.current && activeStreamCodeRef.current) {
+            void loadEpisodeByCodeRef.current(activeStreamCodeRef.current);
+          }
+        }
+        return;
+      }
+      wasOfflineDuringPlayback = true;
       setServers((prev) =>
         prev.map((s) =>
           s.id === '99'
@@ -4331,22 +4384,45 @@ function PlayerModalSession({
           name: 'cloud-offline-outline',
           color: '#FBBF24',
         });
-      } else if (onEnterOfflineMode) {
-        userExplicitlyPausedRef.current = true;
-        void persistCurrentProgress(false);
-        void clearActivePlaybackSession();
-        try {
-          playerA.pause();
-          playerB.pause();
-        } catch {}
-        onEnterOfflineMode();
+        return;
       }
+      const offSrv = serversRef.current.find(
+        (s) => s.id === '99' && Boolean(s.streamUrl)
+      );
+      if (offSrv) {
+        void playServerOnActiveLayer(offSrv, {
+          seekToSec: currentTimeRef.current,
+          serverFileKey: resolvedRef.current?.server_file_key || '',
+          vnUrl: vnSubUrlRef.current || '',
+          enUrl: enSubUrlRef.current || '',
+          title: resolvedRef.current?.title || params?.title || '',
+        });
+        showToast('Mất kết nối', 'Đã chuyển sang phát từ máy', 'warning', {
+          family: 'ionicons',
+          name: 'cloud-offline-outline',
+          color: '#FBBF24',
+        });
+        return;
+      }
+      showAppAlert(
+        'Mất kết nối mạng',
+        'Kết nối Internet vừa bị gián đoạn nên không thể tải tiếp luồng phát trực tuyến.',
+        [
+          { text: 'Chờ kết nối lại', style: 'cancel' },
+          {
+            text: 'Đóng trình phát',
+            style: 'destructive',
+            onPress: () => handleCloseRef.current(),
+          },
+        ],
+        { tone: 'warning', icon: 'cloud-offline-outline' }
+      );
     });
     return () => {
       stopMon();
       unsub();
     };
-  }, [visible, onEnterOfflineMode, persistCurrentProgress, playerA, playerB, showToast]);
+  }, [visible, params?.title, playServerOnActiveLayer, recoverForegroundPlaybackIfNeeded, showToast]);
 
   const clearSeekInteractionTimers = useCallback(() => {
     if (singleTapTimerRef.current) {
@@ -4812,11 +4888,37 @@ function PlayerModalSession({
   }, [visible, showPlayerSkeleton, skeletonOpacity, playerRevealOpacity]);
 
   // Close cleanup
+  const handleToggleWishlist = useCallback(async () => {
+    userInteractedHudRef.current = true;
+    Haptics.selectionAsync();
+    const prev = inWishlist;
+    setInWishlist(!prev);
+    const vid = params?.videosId ?? 0;
+    if (vid > 0) {
+      try {
+        const r = await toggleWishlistApi(vid);
+        setInWishlist(Boolean(r.in_wishlist));
+      } catch {}
+    }
+    showToast(
+      !prev ? 'Đã thêm vào danh sách của tôi' : 'Đã xóa khỏi danh sách',
+      undefined,
+      !prev ? 'success' : 'info',
+      {
+        family: 'ionicons',
+        name: !prev ? 'bookmark' : 'bookmark-outline',
+        color: '#F43F5E',
+      }
+    );
+    showHudWithTimer();
+  }, [inWishlist, params?.videosId, showToast, showHudWithTimer]);
+
   const handleClose = useCallback(() => {
     void (async () => {
       clearPipTimers();
       setFaceIdPipBypass(false, 0);
       setPipBackdropDismissing(false);
+      setPipSubHoldAfterStop(false);
       pipMinimizedRequestedRef.current = false;
       pipRestoreRequestedRef.current = false;
       pipStartedConfirmedRef.current = false;
@@ -4876,6 +4978,7 @@ function PlayerModalSession({
       clearPipTimers();
       setFaceIdPipBypass(false, 0);
       setPipBackdropDismissing(false);
+      setPipSubHoldAfterStop(false);
       pipMinimizedRequestedRef.current = false;
       pipRestoreRequestedRef.current = false;
       pipStartedConfirmedRef.current = false;
@@ -4926,8 +5029,13 @@ function PlayerModalSession({
         pipForegroundMinimizeTimerRef.current = null;
       }
       clearPipRestoreTimer();
+      if (pipSubHoldTimerRef.current) {
+        clearTimeout(pipSubHoldTimerRef.current);
+        pipSubHoldTimerRef.current = null;
+      }
       setFaceIdPipBypass(true);
       setPipBackdropDismissing(false);
+      setPipSubHoldAfterStop(false);
       pipRestoreRequestedRef.current = false;
       pipStartedConfirmedRef.current = false;
       lastPipRestoreAtRef.current = 0;
@@ -5056,6 +5164,14 @@ function PlayerModalSession({
       }
 
       // Restoring to fullscreen landscape (via PiP Expand button or inline backdrop)
+      if (pipSubHoldTimerRef.current) {
+        clearTimeout(pipSubHoldTimerRef.current);
+      }
+      setPipSubHoldAfterStop(true);
+      pipSubHoldTimerRef.current = setTimeout(() => {
+        pipSubHoldTimerRef.current = null;
+        setPipSubHoldAfterStop(false);
+      }, 280);
       if (wasMinimized) {
         onRestoreFromPipRef.current?.();
       }
@@ -6133,7 +6249,7 @@ function PlayerModalSession({
           enCues={enCues}
           currentTime={currentTime}
           isPlaying={isPlaying}
-          isInPip={isInPip}
+          isInPip={isInPip || pipSubHoldAfterStop}
           playbackRate={playbackRate}
           subHighRaw={resolved?.sub_high}
           settings={settings}
@@ -6752,28 +6868,8 @@ function PlayerModalSession({
                   <BouncyButton
                     activeOpacity={0.82}
                     pressScale={0.86}
-                    onPress={async () => {
-                      userInteractedHudRef.current = true;
-                      Haptics.selectionAsync();
-                      const prev = inWishlist;
-                      setInWishlist(!prev);
-                      if (params.videosId > 0) {
-                        try {
-                          const r = await toggleWishlistApi(params.videosId);
-                          setInWishlist(Boolean(r.in_wishlist));
-                        } catch {}
-                      }
-                      showToast(
-                        !prev ? 'Đã thêm vào danh sách của tôi' : 'Đã xóa khỏi danh sách',
-                        undefined,
-                        !prev ? 'success' : 'info',
-                        {
-                          family: 'ionicons',
-                          name: !prev ? 'bookmark' : 'bookmark-outline',
-                          color: '#F43F5E',
-                        }
-                      );
-                      showHudWithTimer();
+                    onPress={() => {
+                      void handleToggleWishlist();
                     }}
                   >
                     <GlassSurface variant="liquid" radius={22} intensity={28} style={styles.circleActionBtn}>
@@ -7446,7 +7542,9 @@ function PlayerModalSession({
           }
           onSelectSleepTimer={(m) => setSleepTimerValue(m)}
           inWishlist={inWishlist}
-          onToggleWishlist={() => {}}
+          onToggleWishlist={() => {
+            void handleToggleWishlist();
+          }}
           offlineItem={matchedOfflineItem}
           onDownloadOffline={() => setOfflineSheetOpen(true)}
           onOpenWebPlayer={() => {}}

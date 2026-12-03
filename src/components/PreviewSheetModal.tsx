@@ -18,12 +18,19 @@ import * as Haptics from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { COLORS } from '../constants/config';
 import { fetchPopupInfoApi, toggleWishlistApi } from '../services/api';
+import { loadOfflineMovieMeta } from '../services/downloadService';
 import { isNetworkError, reportNetworkFailure } from '../services/networkService';
 import { getCachedPageSync, setCachedPage } from '../services/pageCacheService';
 import { resolvePlayableTrailer } from '../services/trailerService';
-import { MovieItem, PopupInfo, ServerEpisodeStatus } from '../types/models';
+import {
+  MovieDetail,
+  MovieItem,
+  OfflineMovieMeta,
+  PopupInfo,
+  ServerEpisodeStatus,
+} from '../types/models';
 import { AmbientAppBackground } from './AmbientAppBackground';
-import { showUnavailableMovieAlert } from './AppAlertModal';
+import { showNetworkRequiredAlert, showUnavailableMovieAlert } from './AppAlertModal';
 import { BouncyButton } from './BouncyButton';
 import { AnimatedProgressBar } from './BouncyDiffMotion';
 import { GlassSurface } from './GlassSurface';
@@ -56,11 +63,83 @@ function getServerEpisodeBadgeStyle(status?: ServerEpisodeStatus) {
   };
 }
 
+function popupFromDetail(d: MovieDetail): PopupInfo {
+  const firstCode =
+    d.watch_history?.last_stream_code ||
+    d.episodes?.[0]?.stream_code ||
+    d.sources?.[0]?.stream_code ||
+    d.stream_code ||
+    '';
+  const epId = d.watch_history?.last_episode_id || d.episodes?.[0]?.episodes_id || 0;
+  return {
+    messager: 'success',
+    videos_id: d.videos_id,
+    title: d.title,
+    title_dot: d.title.replace(/\s+/g, '.'),
+    description: d.description || '',
+    image_poster_image: d.poster_url || '',
+    image_video_thumb: d.thumbnail_url || '',
+    image_name: '',
+    imdb_rating: d.imdb_rating || '',
+    runtime: d.runtime || '',
+    release: d.year || d.release || '',
+    video_quality: d.video_quality || 'Full HD',
+    is_tvseries: d.is_tvseries,
+    server_episodes_count: d.server_episodes_count,
+    total_episodes_count: d.total_episodes_count,
+    server_episode_status: d.server_episode_status,
+    server_episode_label: d.server_episode_label,
+    in_wishlist: Boolean(d.in_wishlist),
+    videos_se: 0,
+    episode_id: epId,
+    movies_url_getlink: firstCode,
+    viewed_rate: d.watch_history?.viewed_rate || '',
+    time_remaining: d.watch_history?.time_remaining || '',
+    viewed_information: d.watch_history?.viewed_information || '',
+    url_trailer_hls: '',
+    url_trailer_stream: '',
+    url_trailer_fallback: '',
+  };
+}
+
+function popupFromOfflineMeta(meta: OfflineMovieMeta): PopupInfo {
+  const firstEp = meta.episodes?.[0];
+  return {
+    messager: 'success',
+    videos_id: meta.videos_id,
+    title: meta.title,
+    title_dot: meta.title.replace(/\s+/g, '.'),
+    description: meta.description || '',
+    image_poster_image: meta.local_backdrop_uri || meta.local_poster_uri || meta.poster_url || '',
+    image_video_thumb: meta.local_poster_uri || meta.thumbnail_url || meta.poster_url || '',
+    image_name: '',
+    imdb_rating: meta.imdb_rating || '',
+    runtime: meta.runtime || '',
+    release: meta.year || '',
+    video_quality: meta.video_quality || 'Full HD',
+    is_tvseries: meta.is_tvseries,
+    server_episode_status: meta.server_episode_status,
+    server_episode_label: meta.server_episode_label,
+    in_wishlist: false,
+    videos_se: 0,
+    episode_id: firstEp?.episodes_id || 0,
+    movies_url_getlink: firstEp?.stream_code || '',
+    viewed_rate: '',
+    time_remaining: '',
+    viewed_information: '',
+    url_trailer_hls: '',
+    url_trailer_stream: '',
+    url_trailer_fallback: '',
+  };
+}
+
 interface PreviewSheetModalProps {
   visible: boolean;
   videosId: number | null;
   initialMovie?: MovieItem | null;
   obscuredByPlayer?: boolean;
+  isOffline?: boolean;
+  networkRecoveryRev?: number;
   onClose: () => void;
   onPlay: (params: {
     videosId: number;
@@ -96,6 +175,8 @@ export function PreviewSheetModal({
   videosId,
   initialMovie = null,
   obscuredByPlayer = false,
+  isOffline = false,
+  networkRecoveryRev = 0,
   onClose,
   onPlay,
   onOpenDetail,
@@ -140,6 +221,11 @@ export function PreviewSheetModal({
   videosIdRef.current = videosId;
   const initialWishlistRef = useRef(Boolean(initialMovie?.in_wishlist));
   initialWishlistRef.current = Boolean(initialMovie?.in_wishlist);
+  const initialTitleRef = useRef(initialMovie?.title_primary || initialMovie?.title || '');
+  initialTitleRef.current = initialMovie?.title_primary || initialMovie?.title || '';
+  const isOfflineRef = useRef(isOffline);
+  isOfflineRef.current = isOffline;
+  const lastRecoveryRevRef = useRef(networkRecoveryRev);
   const loadedVideosIdRef = useRef<number | null>(null);
   const trailerLoadedSigRef = useRef<string>('');
 
@@ -576,10 +662,14 @@ export function PreviewSheetModal({
     let cancelled = false;
     const popupKey = `popup:${videosId}`;
     const cached = getCachedPageSync<PopupInfo>(popupKey);
+    const cachedDetail = !cached?.data
+      ? getCachedPageSync<{ movie: MovieDetail }>(`detail:${videosId}`)
+      : null;
+    const initialDisplay = cached?.data || (cachedDetail?.data?.movie ? popupFromDetail(cachedDetail.data.movie) : null);
 
-    if (cached?.data) {
-      setInfo(cached.data);
-      setInWishlist(Boolean(cached.data.in_wishlist));
+    if (initialDisplay) {
+      setInfo(initialDisplay);
+      setInWishlist(Boolean(initialDisplay.in_wishlist));
       setLoading(false);
     } else {
       setLoading(true);
@@ -594,6 +684,22 @@ export function PreviewSheetModal({
     setIsMuted(true);
 
     (async () => {
+      let hasOfflineFallback = Boolean(initialDisplay);
+      if (!initialDisplay && isOfflineRef.current) {
+        const offlineMeta = await loadOfflineMovieMeta(videosId);
+        if (cancelled) return;
+        if (offlineMeta) {
+          hasOfflineFallback = true;
+          setInfo(popupFromOfflineMeta(offlineMeta));
+          setLoading(false);
+        } else {
+          setLoading(false);
+          onCloseRef.current();
+          showNetworkRequiredAlert('info', initialTitleRef.current);
+          return;
+        }
+      }
+
       try {
         const res = await fetchPopupInfoApi(videosId);
         if (cancelled) return;
@@ -601,8 +707,15 @@ export function PreviewSheetModal({
         setInWishlist(Boolean(res.in_wishlist));
         void setCachedPage(popupKey, res, { userScoped: true });
       } catch (err) {
-        if (!cancelled && !cached?.data && isNetworkError(err)) {
-          onCloseRef.current();
+        if (!cancelled && !hasOfflineFallback && isNetworkError(err)) {
+          const offlineMeta = await loadOfflineMovieMeta(videosId);
+          if (cancelled) return;
+          if (offlineMeta) {
+            setInfo(popupFromOfflineMeta(offlineMeta));
+          } else {
+            onCloseRef.current();
+            showNetworkRequiredAlert('info', initialTitleRef.current);
+          }
           void reportNetworkFailure();
         }
       } finally {
@@ -614,6 +727,24 @@ export function PreviewSheetModal({
       cancelled = true;
     };
   }, [visible, videosId, player, trailerOpacity]);
+
+  useEffect(() => {
+    if (networkRecoveryRev === lastRecoveryRevRef.current) return;
+    lastRecoveryRevRef.current = networkRecoveryRev;
+    if (!visible || !videosId) return;
+    let cancelled = false;
+    void fetchPopupInfoApi(videosId)
+      .then((res) => {
+        if (cancelled || !res) return;
+        setInfo(res);
+        setInWishlist(Boolean(res.in_wishlist));
+        void setCachedPage(`popup:${videosId}`, res, { userScoped: true });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [networkRecoveryRev, visible, videosId]);
 
   // Phase 2: Load & seek trailer >= 200s asynchronously after movie metadata is ready
   const trailerInfoSig =

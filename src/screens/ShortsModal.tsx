@@ -187,27 +187,41 @@ function ShortsBufferingSkeletonButton() {
 
   const sweepX = shimmer.interpolate({
     inputRange: [0, 1],
-    outputRange: [-78, 78],
+    outputRange: [-96, 96],
   });
 
   return (
     <Animated.View style={{ transform: [{ scale: pulse }] }}>
-      <ShortsGlass radius={40} intensity={36} style={styles.bufferSkBox} contentStyle={styles.centeredFill}>
-        <View style={styles.bufferSkInner}>
-          <Animated.View
-            pointerEvents="none"
-            style={[styles.bufferSkShimmerWrap, { transform: [{ translateX: sweepX }] }]}
-          >
-            <LinearGradient
-              colors={['transparent', 'rgba(255,255,255,0.42)', 'transparent']}
-              start={{ x: 0, y: 0.2 }}
-              end={{ x: 1, y: 0.8 }}
-              style={StyleSheet.absoluteFill}
-            />
-          </Animated.View>
-          <Ionicons name="play" size={26} color="rgba(255,255,255,0.58)" style={{ marginLeft: 3 }} />
-        </View>
-      </ShortsGlass>
+      <View style={styles.bufferSkBox}>
+        <LinearGradient
+          colors={['#e50914', '#d50055']}
+          start={{ x: 0, y: 0 }}
+          end={{ x: 1, y: 1 }}
+          style={styles.bufferSkGradient}
+        />
+        <Ionicons name="play" size={26} color="#FFFFFF" style={{ marginLeft: 3, opacity: 0.52 }} />
+        <View pointerEvents="none" style={styles.bufferSkOverlay} />
+        <Animated.View
+          pointerEvents="none"
+          style={[
+            styles.bufferSkSweep,
+            { transform: [{ translateX: sweepX }, { rotate: '18deg' }] },
+          ]}
+        >
+          <LinearGradient
+            colors={[
+              'transparent',
+              'rgba(255,255,255,0.22)',
+              'rgba(255,255,255,0.68)',
+              'rgba(255,255,255,0.22)',
+              'transparent',
+            ]}
+            start={{ x: 0, y: 0.5 }}
+            end={{ x: 1, y: 0.5 }}
+            style={StyleSheet.absoluteFill}
+          />
+        </Animated.View>
+      </View>
     </Animated.View>
   );
 }
@@ -294,6 +308,7 @@ interface ShortItemCardProps {
   totalCount: number;
   isActive: boolean;
   appForegroundActive: boolean;
+  isFeedScrolling: boolean;
   shouldMountPlayer: boolean;
   itemWidth: number;
   itemHeight: number;
@@ -326,6 +341,7 @@ const ShortItemCard = React.memo(function ShortItemCard({
   totalCount,
   isActive,
   appForegroundActive,
+  isFeedScrolling,
   shouldMountPlayer,
   itemWidth,
   itemHeight,
@@ -363,6 +379,7 @@ const ShortItemCard = React.memo(function ShortItemCard({
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [isBuffering, setIsBuffering] = useState<boolean>(true);
   const [userPaused, setUserPaused] = useState<boolean>(false);
+  const [aiReadyAfterPlay, setAiReadyAfterPlay] = useState<boolean>(false);
   const userPausedRef = useRef<boolean>(false);
   const autoAdvancedRef = useRef<boolean>(false);
   const initialSeekDoneRef = useRef<boolean>(false);
@@ -1137,8 +1154,37 @@ const ShortItemCard = React.memo(function ShortItemCard({
   const progressRatio = Math.max(0, Math.min(1, (displayedSec - windowStart) / clipSpan));
   const relativeElapsedSec = Math.max(0, Math.min(clipSpan, displayedSec - windowStart));
   const showAvatarImage = Boolean(item.posterUrl && !posterFailed);
+
+  useEffect(() => {
+    if (
+      !isActive ||
+      !appForegroundActive ||
+      isLandscape ||
+      isFeedScrolling ||
+      isBuffering ||
+      userPaused ||
+      !isPlaying
+    ) {
+      setAiReadyAfterPlay(false);
+      return;
+    }
+    const timer = setTimeout(() => {
+      setAiReadyAfterPlay(true);
+    }, 280);
+    return () => clearTimeout(timer);
+  }, [isActive, appForegroundActive, isLandscape, isFeedScrolling, isBuffering, userPaused, isPlaying]);
+
   const faceTrackActive =
-    isActive && appForegroundActive && !isLandscape && aiGimbalEnabled && !isManualPanned;
+    isActive &&
+    appForegroundActive &&
+    !isLandscape &&
+    aiGimbalEnabled &&
+    !isManualPanned &&
+    !isFeedScrolling &&
+    !isBuffering &&
+    !userPaused &&
+    isPlaying &&
+    aiReadyAfterPlay;
 
   return (
     <View style={[styles.itemPage, { width: itemWidth, height: itemHeight }]}>
@@ -2807,6 +2853,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
   const [isLandscapeScreenLocked, setIsLandscapeScreenLocked] = useState<boolean>(false);
   const [showPanHint, setShowPanHint] = useState<boolean>(true);
   const [toastText, setToastText] = useState<string>('');
+  const [isFeedScrolling, setIsFeedScrolling] = useState<boolean>(false);
 
   const flatListRef = useRef<FlatList<ShortClipItem> | null>(null);
   const activeIndexRef = useRef<number>(0);
@@ -2816,6 +2863,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
   const prevScreenHeightRef = useRef<number>(screenHeight);
   const rotateUnlockTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const rotateSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scrollSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fetchingMoreRef = useRef<boolean>(false);
   const seenKeysRef = useRef<Set<string>>(new Set());
   const usedWindowsRef = useRef<Map<string, Array<{ start: number; end: number }>>>(new Map());
@@ -2829,11 +2877,33 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
     }, 2200);
   }, []);
 
+  const markFeedScrolling = useCallback((settleMs = 950) => {
+    setIsFeedScrolling(true);
+    if (scrollSettleTimerRef.current) {
+      clearTimeout(scrollSettleTimerRef.current);
+    }
+    scrollSettleTimerRef.current = setTimeout(() => {
+      scrollSettleTimerRef.current = null;
+      setIsFeedScrolling(false);
+    }, settleMs);
+  }, []);
+
+  const settleFeedScrollingSoon = useCallback((delayMs = 140) => {
+    if (scrollSettleTimerRef.current) {
+      clearTimeout(scrollSettleTimerRef.current);
+    }
+    scrollSettleTimerRef.current = setTimeout(() => {
+      scrollSettleTimerRef.current = null;
+      setIsFeedScrolling(false);
+    }, delayMs);
+  }, []);
+
   useEffect(() => {
     return () => {
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
       if (rotateUnlockTimerRef.current) clearTimeout(rotateUnlockTimerRef.current);
       if (rotateSettleTimerRef.current) clearTimeout(rotateSettleTimerRef.current);
+      if (scrollSettleTimerRef.current) clearTimeout(scrollSettleTimerRef.current);
     };
   }, []);
 
@@ -3039,13 +3109,14 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
       }
       setIsManualPanLocked(false);
       setIsLandscapeScreenLocked(false);
+      markFeedScrolling(520);
       try {
         flatListRef.current?.scrollToIndex({ index: targetIdx, animated: true });
       } catch {
         setActiveIndex(targetIdx);
       }
     },
-    [items.length, showToast]
+    [items.length, showToast, markFeedScrolling]
   );
 
   const handleAutoAdvance = useCallback(
@@ -3054,6 +3125,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
       const nextIndex = fromIndex + 1;
       if (nextIndex < items.length) {
         setIsManualPanLocked(false);
+        markFeedScrolling(520);
         try {
           flatListRef.current?.scrollToIndex({ index: nextIndex, animated: true });
         } catch {
@@ -3061,7 +3133,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
         }
       }
     },
-    [items.length]
+    [items.length, markFeedScrolling]
   );
 
   const handleCloseClean = useCallback(() => {
@@ -3107,6 +3179,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
 
   const handleMomentumScrollEnd = useCallback(
     (e: { nativeEvent: { contentOffset: { y: number } } }) => {
+      settleFeedScrollingSoon(140);
       if (
         isRotatingRef.current ||
         lockedRotationIndexRef.current !== null ||
@@ -3119,17 +3192,28 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
         setActiveIndex(idx);
       }
     },
-    [screenHeight, items.length]
+    [screenHeight, items.length, settleFeedScrollingSoon]
   );
 
   const handleFlatListScrollBeginDrag = useCallback(() => {
+    markFeedScrolling(950);
     isRotatingRef.current = false;
     lockedRotationIndexRef.current = null;
     if (rotateUnlockTimerRef.current) {
       clearTimeout(rotateUnlockTimerRef.current);
       rotateUnlockTimerRef.current = null;
     }
-  }, []);
+  }, [markFeedScrolling]);
+
+  const handleFlatListScrollEndDrag = useCallback(
+    (e: { nativeEvent: { velocity?: { y: number } } }) => {
+      const vy = Math.abs(e.nativeEvent?.velocity?.y ?? 0);
+      if (vy < 0.05) {
+        settleFeedScrollingSoon(140);
+      }
+    },
+    [settleFeedScrollingSoon]
+  );
 
   const handleFlatListLayout = useCallback(
     (e: LayoutChangeEvent) => {
@@ -3165,6 +3249,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
         totalCount={items.length}
         isActive={index === activeIndex}
         appForegroundActive={appForegroundActive}
+        isFeedScrolling={isFeedScrolling}
         shouldMountPlayer={index >= activeIndex - 1 && index <= activeIndex + 2}
         itemWidth={screenWidth}
         itemHeight={screenHeight}
@@ -3194,6 +3279,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
     [
       activeIndex,
       appForegroundActive,
+      isFeedScrolling,
       items.length,
       screenWidth,
       screenHeight,
@@ -3261,11 +3347,12 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
           onLayout={handleFlatListLayout}
           onContentSizeChange={handleFlatListContentSizeChange}
           onScrollBeginDrag={handleFlatListScrollBeginDrag}
+          onScrollEndDrag={handleFlatListScrollEndDrag}
           onMomentumScrollEnd={handleMomentumScrollEnd}
           onViewableItemsChanged={onViewableItemsChanged}
           viewabilityConfig={viewabilityConfig}
           onScrollToIndexFailed={() => {}}
-          extraData={`${activeIndex}-${appForegroundActive}-${items.length}-${isLandscape}-${landscapeFillMode}-${isMuted}-${subLang}-${aiGimbalEnabled}-${showPanHint}-${isManualPanLocked}-${isLandscapeScreenLocked}`}
+          extraData={`${activeIndex}-${appForegroundActive}-${isFeedScrolling}-${items.length}-${isLandscape}-${landscapeFillMode}-${isMuted}-${subLang}-${aiGimbalEnabled}-${showPanHint}-${isManualPanLocked}-${isLandscapeScreenLocked}`}
         />
       )}
 
@@ -3390,25 +3477,39 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  /* Buffering Skeleton Play Button (matches PlayerModal) */
+  /* Buffering Skeleton Play Button (matches Hero3DCarousel) */
   bufferSkBox: {
-    width: 78,
-    height: 78,
-  },
-  bufferSkInner: {
-    width: 54,
-    height: 54,
-    borderRadius: 27,
-    backgroundColor: 'rgba(255, 255, 255, 0.14)',
+    width: 64,
+    height: 64,
+    borderRadius: 32,
+    overflow: 'hidden',
     alignItems: 'center',
     justifyContent: 'center',
-    overflow: 'hidden',
+    shadowColor: '#e50914',
+    shadowOpacity: 0.45,
+    shadowRadius: 12,
+    shadowOffset: { width: 0, height: 4 },
   },
-  bufferSkShimmerWrap: {
+  bufferSkGradient: {
     position: 'absolute',
     top: 0,
+    right: 0,
     bottom: 0,
-    width: 56,
+    left: 0,
+  },
+  bufferSkOverlay: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    backgroundColor: 'rgba(14, 17, 26, 0.42)',
+  },
+  bufferSkSweep: {
+    position: 'absolute',
+    top: -18,
+    bottom: -18,
+    width: 52,
   },
   centerFeedbackGlass: {
     width: 74,

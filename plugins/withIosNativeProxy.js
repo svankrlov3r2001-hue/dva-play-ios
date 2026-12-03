@@ -4848,7 +4848,7 @@ private final class DvaSendableBox<T>: @unchecked Sendable {
 internal final class DvaFaceGimbalTracker: NSObject, @unchecked Sendable {
   static let shared = DvaFaceGimbalTracker()
 
-  private let visionQueue = DispatchQueue(label: "com.dangvietanh.dvaplay.facegimbal", qos: .userInitiated)
+  private let visionQueue = DispatchQueue(label: "com.dangvietanh.dvaplay.facegimbal", qos: .utility)
   private let stateLock = NSLock()
   private var sampleTimer: Timer?
   private struct DvaLipTrack {
@@ -4965,7 +4965,6 @@ internal final class DvaFaceGimbalTracker: NSObject, @unchecked Sendable {
       }
       stateLock.unlock()
       self.isEnabled = true
-      self.tickSample()
     } else {
       if player == nil || observedPlayer === player {
         self.isEnabled = false
@@ -5136,7 +5135,7 @@ internal final class DvaFaceGimbalTracker: NSObject, @unchecked Sendable {
         let timer = Timer(timeInterval: 0.18, repeats: true) { [weak self] _ in
           self?.tickSample()
         }
-        RunLoop.main.add(timer, forMode: .common)
+        RunLoop.main.add(timer, forMode: .default)
         sampleTimer = timer
       }
     } else {
@@ -5155,7 +5154,12 @@ internal final class DvaFaceGimbalTracker: NSObject, @unchecked Sendable {
       attachToItem(player.currentItem)
     }
     guard let item = attachedItem else { return }
-    guard player.rate > 0.01 || !hasFaceLock else { return }
+    guard player.rate > 0.01,
+          player.timeControlStatus == .playing,
+          item.status == .readyToPlay,
+          item.isPlaybackLikelyToKeepUp || !item.isPlaybackBufferEmpty else {
+      return
+    }
 
     var pixelBuffer: CVPixelBuffer? = nil
     if let output = ensureOutputAttached() {
@@ -7037,6 +7041,7 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
   private var dvaPendingRestoreCompletion: ((Bool) -> Void)? = nil
   private var dvaPendingRestoreGeneration: Int = 0
   private var dvaContrastResumeGen: Int = 0
+  private var dvaPipSubCleanupGen: Int = 0
   private weak var dvaAttachedChildController: UIViewController?
   private let dvaPipSubRenderer = DvaPipSubtitleRenderer()
   private weak var dvaObservedAvPlayer: AVPlayer?
@@ -7352,6 +7357,7 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
   private func dvaPreparePipForEntry() {
     guard let avPlayer = self.player?.ref, avPlayer.currentItem != nil else { return }
     avPlayer.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+    dvaPipSubCleanupGen += 1
     dvaPipRestoreRequested = false
     dvaIsStoppingPip = false
     if !dvaIsInPip {
@@ -7411,12 +7417,53 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     let attrs: [String: Any] = [
       kCMTextMarkupAttribute_ForegroundColorARGB as String: clear,
       kCMTextMarkupAttribute_BackgroundColorARGB as String: clear,
-      kCMTextMarkupAttribute_CharacterEdgeStyle as String: kCMTextMarkupCharacterEdgeStyle_None as String
+      kCMTextMarkupAttribute_CharacterBackgroundColorARGB as String: clear,
+      kCMTextMarkupAttribute_CharacterEdgeStyle as String: kCMTextMarkupCharacterEdgeStyle_None as String,
+      kCMTextMarkupAttribute_RelativeFontSize as String: NSNumber(value: 0)
     ]
     if let rule = AVTextStyleRule(textMarkupAttributes: attrs) {
       return [rule]
     }
     return nil
+  }
+
+  private func dvaDisableNativeSubtitlesHard(avPlayer: AVPlayer, item: AVPlayerItem) {
+    let offCriteria = AVPlayerMediaSelectionCriteria(preferredLanguages: [], preferredMediaCharacteristics: [.legible])
+    avPlayer.setMediaSelectionCriteria(offCriteria, forMediaCharacteristic: .legible)
+    avPlayer.appliesMediaSelectionCriteriaAutomatically = false
+    for track in item.tracks {
+      if let mType = track.assetTrack?.mediaType,
+         mType == .subtitle || mType == .text || mType == .closedCaption {
+        if track.isEnabled {
+          track.isEnabled = false
+        }
+      }
+    }
+    if dvaCachedLegibleItem === item, let cachedGroup = dvaCachedLegibleGroup {
+      if item.currentMediaSelection.selectedMediaOption(in: cachedGroup) != nil {
+        item.select(nil, in: cachedGroup)
+      }
+    } else if #available(iOS 15.0, *) {
+      Task { @MainActor [weak self, weak item] in
+        guard let self,
+              let currentAvPlayer = self.player?.ref,
+              let currentItem = currentAvPlayer.currentItem,
+              currentItem === item,
+              !self.dvaIsInPip,
+              !self.dvaIsPreparingPip,
+              !self.playerViewController.isInPictureInPicture else {
+          return
+        }
+        if let group = try? await currentItem.asset.loadMediaSelectionGroup(for: .legible),
+           currentAvPlayer.currentItem === currentItem,
+           !self.dvaIsInPip,
+           !self.dvaIsPreparingPip,
+           !self.playerViewController.isInPictureInPicture,
+           currentItem.currentMediaSelection.selectedMediaOption(in: group) != nil {
+          currentItem.select(nil, in: group)
+        }
+      }
+    }
   }
 
   private func dvaApplySelectionGroup(
@@ -7537,9 +7584,25 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     guard let avPlayer = self.player?.ref, let item = avPlayer.currentItem else {
       return
     }
-    // Hide native PiP subtitles cleanly via zero-alpha style rules instead of mutating
-    // media selection / track.isEnabled, avoiding AVFoundation decoder pipeline flushes & stutter.
+    // Hide immediately with alpha=0 rules, then hard-disable muxed tx3g tracks 0.24s later
+    // after PiP expand transition finishes so no double subtitles appear and expand stays smooth.
     item.textStyleRules = dvaBuildPipHiddenTextStyleRules()
+    dvaPipSubCleanupGen += 1
+    let gen = dvaPipSubCleanupGen
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) { [weak self, weak item] in
+      guard let self,
+            self.dvaPipSubCleanupGen == gen,
+            !self.dvaIsInPip,
+            !self.dvaIsPreparingPip,
+            !self.dvaIsStoppingPip,
+            !self.playerViewController.isInPictureInPicture,
+            let currentAvPlayer = self.player?.ref,
+            let currentItem = currentAvPlayer.currentItem,
+            currentItem === item else {
+        return
+      }
+      self.dvaDisableNativeSubtitlesHard(avPlayer: currentAvPlayer, item: currentItem)
+    }
   }
   #endif`
   );
@@ -7650,6 +7713,7 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
     pipDelegateTarget,
     `  #if !os(tvOS)
   public func playerViewControllerWillStartPictureInPicture(_ playerViewController: AVPlayerViewController) {
+    dvaPipSubCleanupGen += 1
     dvaIsStoppingPip = false
     dvaPipRestoreRequested = false
     dvaIsPreparingPip = true
@@ -7736,6 +7800,7 @@ public final class VideoView: ExpoView, AVPlayerViewControllerDelegate {`
 
   public func playerViewControllerDidStartPictureInPicture(_ playerViewController: AVPlayerViewController) {
     #if !os(tvOS)
+    dvaPipSubCleanupGen += 1
     dvaIsInPip = true
     dvaIsPreparingPip = false
     dvaIsStoppingPip = false

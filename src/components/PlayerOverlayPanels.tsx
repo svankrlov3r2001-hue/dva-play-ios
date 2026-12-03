@@ -6,6 +6,7 @@ import {
   StyleSheet,
   Switch,
   Text,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
@@ -14,9 +15,11 @@ import { BouncyButton } from './BouncyButton';
 import { GlassSurface, WaterDropPopupView } from './GlassSurface';
 import { CachedImage } from './LazyImage';
 import { COLORS, RADII } from '../constants/config';
+import { getCachedPageSync } from '../services/pageCacheService';
 import {
   AppSettings,
   EpisodeItem,
+  MovieDetail,
   OfflineDownloadItem,
   SeasonItem,
   ServerEpisodeStatus,
@@ -236,6 +239,7 @@ export function PlayerOverlayPanels({
   onOpenCast,
   user,
 }: PlayerOverlayPanelsProps) {
+  const { width: winWidth, height: winHeight } = useWindowDimensions();
   const [selectedSeasonId, setSelectedSeasonId] = useState<number | null>(null);
   const [infoTab, setInfoTab] = useState<'movie' | 'member'>('movie');
 
@@ -260,27 +264,129 @@ export function PlayerOverlayPanels({
 
   if (!activePanel) return null;
 
-  const isWide = activePanel === 'episodes' || activePanel === 'info';
+  const isInfoPanel = activePanel === 'info';
+  const isWide = activePanel === 'episodes' || isInfoPanel;
+  const infoPanelWidth = Math.min(
+    640,
+    Math.max(440, Math.round(winWidth * 0.78))
+  );
+  const infoBodyMaxH = Math.max(190, Math.min(310, Math.round(winHeight - 118)));
+
   const movieCtx = resolved?.movie;
+  const cachedDetail = movieCtx?.videos_id
+    ? getCachedPageSync<{ movie: MovieDetail }>(`detail:${movieCtx.videos_id}`)?.data?.movie
+    : null;
+  const genreNames = (cachedDetail?.genres || []).map((g) => g.name).filter(Boolean);
+  const countryNames = (cachedDetail?.countries || []).map((c) => c.name).filter(Boolean);
+  const starNames = (cachedDetail?.star_list || [])
+    .slice(0, 4)
+    .map((s) => s.name)
+    .filter(Boolean);
+
   const member = resolved?.member;
   const displayName = member?.name || user?.name || user?.username || 'Thành viên';
   const avatarUri = member?.avatar_url || user?.avatar_url;
-  const vipDaysPct = member?.days_left ? Math.min(100, Math.round((member.days_left / 365) * 100)) : 0;
+  const vipDaysPct = member?.days_left
+    ? Math.min(100, Math.max(4, Math.round((member.days_left / 365) * 100)))
+    : 0;
+  const roleLabel =
+    user?.role?.toLowerCase() === 'admin'
+      ? 'Quản trị viên'
+      : Number(user?.CTV) === 1
+        ? 'Cộng tác viên'
+        : member?.is_vip
+          ? 'Thành viên VIP'
+          : 'Thành viên';
+
+  const moviePosterUri = movieCtx?.poster_url || cachedDetail?.poster_url || '';
+  const movieTitleText = movieCtx?.title || cachedDetail?.title || title;
+  const movieDescText = movieCtx?.description || cachedDetail?.description || '';
+  const movieYearText = movieCtx?.year || cachedDetail?.year || '';
+  const movieRuntimeText = movieCtx?.runtime || cachedDetail?.runtime || '';
+  const movieQualText = movieCtx?.video_quality || cachedDetail?.video_quality || '';
+  const movieImdbText = movieCtx?.imdb_rating || cachedDetail?.imdb_rating || '';
+  const movieEpLabel = movieCtx?.server_episode_label || cachedDetail?.server_episode_label || '';
+  const movieEpStatus =
+    movieCtx?.server_episode_status || cachedDetail?.server_episode_status;
 
   return (
     <View style={styles.overlayWrap} pointerEvents="box-none">
       <Pressable style={styles.backdrop} onPress={onClose} />
-      <WaterDropPopupView visible={Boolean(activePanel)} triggerKey={activePanel} from="center">
-        <GlassSurface variant="liquid" intensity={34} radius={40} style={[styles.panelCard, isWide && styles.panelCardWide]}>
-          <View style={styles.panelHeader}>
-            <Text style={styles.panelTitle}>{PANEL_TITLES[activePanel]}</Text>
+      <WaterDropPopupView
+        visible={Boolean(activePanel)}
+        triggerKey={activePanel}
+        from="center"
+        style={isInfoPanel ? { width: infoPanelWidth } : undefined}
+      >
+        <GlassSurface
+          variant="liquid"
+          intensity={34}
+          radius={40}
+          style={[
+            styles.panelCard,
+            isWide && styles.panelCardWide,
+            isInfoPanel && [styles.panelCardInfo, { width: infoPanelWidth }],
+          ]}
+        >
+          <View style={[styles.panelHeader, isInfoPanel && styles.panelHeaderCompact]}>
+            {isInfoPanel ? (
+              <>
+                <Text style={styles.panelTitleCompact} numberOfLines={1}>
+                  Thông tin &amp; Thành viên
+                </Text>
+                <View style={styles.infoTabSwitchPill}>
+                  <BouncyButton
+                    bounciness="gentle"
+                    style={[styles.infoTabBtn, infoTab === 'movie' && styles.infoTabBtnActive]}
+                    onPress={() => {
+                      Haptics.selectionAsync();
+                      setInfoTab('movie');
+                    }}
+                  >
+                    <Text
+                      style={[
+                        styles.infoTabBtnTxt,
+                        infoTab === 'movie' && styles.infoTabBtnTxtActive,
+                      ]}
+                      numberOfLines={1}
+                    >
+                      Thông tin phim
+                    </Text>
+                  </BouncyButton>
+                  <BouncyButton
+                    bounciness="gentle"
+                    style={[styles.infoTabBtn, infoTab === 'member' && styles.infoTabBtnActive]}
+                    onPress={() => {
+                      Haptics.selectionAsync();
+                      setInfoTab('member');
+                    }}
+                  >
+                    <Text
+                      style={[
+                        styles.infoTabBtnTxt,
+                        infoTab === 'member' && styles.infoTabBtnTxtActive,
+                      ]}
+                      numberOfLines={1}
+                    >
+                      Hồ sơ thành viên
+                    </Text>
+                  </BouncyButton>
+                </View>
+              </>
+            ) : (
+              <Text style={styles.panelTitle}>{PANEL_TITLES[activePanel]}</Text>
+            )}
             <BouncyButton style={styles.closeIconBtn} onPress={onClose}>
-              <Ionicons name="close" size={22} color="#FFF" />
+              <Ionicons name="close" size={20} color="#FFF" />
             </BouncyButton>
           </View>
 
           <ScrollView
-            style={[styles.panelBody, { marginHorizontal: -12, marginTop: -4 }]}
+            style={[
+              styles.panelBody,
+              isInfoPanel && { maxHeight: infoBodyMaxH },
+              { marginHorizontal: -12, marginTop: -4 },
+            ]}
             contentContainerStyle={{ gap: 8, paddingHorizontal: 12, paddingTop: 4, paddingBottom: 8 }}
             showsVerticalScrollIndicator={false}
           >
@@ -538,110 +644,188 @@ export function PlayerOverlayPanels({
           ) : null}
 
           {activePanel === 'info' ? (
-            <>
-              <View style={styles.chipRow}>
-                <BouncyButton
-                  style={[styles.chip, infoTab === 'movie' && styles.chipActive]}
-                  onPress={() => setInfoTab('movie')}
-                >
-                  <Text style={styles.chipTxt}>Thông tin phim</Text>
-                </BouncyButton>
-                <BouncyButton
-                  style={[styles.chip, infoTab === 'member' && styles.chipActive]}
-                  onPress={() => setInfoTab('member')}
-                >
-                  <Text style={styles.chipTxt}>Hồ sơ thành viên</Text>
-                </BouncyButton>
-              </View>
-
-              {infoTab === 'movie' ? (
-                <View style={styles.infoCard}>
-                  <View style={styles.infoTop}>
-                    {movieCtx?.poster_url ? (
-                      <CachedImage
-                        source={{ uri: movieCtx.poster_url }}
-                        cacheKey={movieCtx?.videos_id ? `poster:${movieCtx.videos_id}` : undefined}
-                        style={styles.infoPoster}
-                      />
-                    ) : null}
-                    <View style={{ flex: 1, gap: 4 }}>
-                      <Text style={styles.infoTitle}>{movieCtx?.title || title}</Text>
-                      {episodeTitle ? <Text style={styles.optionSub}>{episodeTitle}</Text> : null}
-                      <View style={styles.metaBadges}>
-                        {movieCtx?.year ? <Text style={styles.metaChip}>{movieCtx.year}</Text> : null}
-                        {movieCtx?.video_quality ? <Text style={styles.metaChip}>{movieCtx.video_quality}</Text> : null}
-                        {movieCtx?.imdb_rating ? <Text style={styles.metaChip}>IMDb {movieCtx.imdb_rating}</Text> : null}
-                        {movieCtx?.server_episode_label ? (() => {
-                          const epBadge = getServerEpisodeBadgeStyle(movieCtx.server_episode_status);
-                          return (
-                            <View style={[styles.epStatusPill, epBadge.box]}>
-                              <Text style={[styles.epStatusText, epBadge.text]}>
-                                {movieCtx.server_episode_label}
-                              </Text>
-                            </View>
-                          );
-                        })() : null}
-                      </View>
+            infoTab === 'movie' ? (
+              <View style={styles.infoMovieLayout}>
+                <View style={styles.infoPosterCol}>
+                  {moviePosterUri ? (
+                    <CachedImage
+                      source={{ uri: moviePosterUri }}
+                      cacheKey={movieCtx?.videos_id ? `poster:${movieCtx.videos_id}` : undefined}
+                      style={styles.infoPosterLarge}
+                      resizeMode="cover"
+                    />
+                  ) : (
+                    <View style={[styles.infoPosterLarge, styles.avatarPlaceholder]}>
+                      <Ionicons name="film-outline" size={28} color={COLORS.muted} />
                     </View>
+                  )}
+                  <BouncyButton
+                    bounciness="gentle"
+                    activeOpacity={0.82}
+                    style={[styles.infoSavePill, inWishlist && styles.infoSavePillActive]}
+                    onPress={() => {
+                      Haptics.selectionAsync();
+                      onToggleWishlist();
+                    }}
+                  >
+                    <Ionicons
+                      name={inWishlist ? 'bookmark' : 'bookmark-outline'}
+                      size={14}
+                      color="#FFFFFF"
+                    />
+                    <Text style={styles.infoSavePillTxt} numberOfLines={1}>
+                      {inWishlist ? 'Đã lưu' : 'Lưu phim'}
+                    </Text>
+                  </BouncyButton>
+                </View>
+
+                <View style={styles.infoDetailsCol}>
+                  <Text style={styles.infoTitleLarge} numberOfLines={2}>
+                    {movieTitleText}
+                  </Text>
+                  {episodeTitle ? (
+                    <View style={styles.infoEpisodeBadge}>
+                      <Ionicons name="play-circle" size={13} color="#FCA5A5" />
+                      <Text style={styles.infoEpisodeBadgeTxt} numberOfLines={1}>
+                        Đang xem • {episodeTitle}
+                      </Text>
+                    </View>
+                  ) : null}
+
+                  <View style={styles.metaBadges}>
+                    {movieYearText ? <Text style={styles.metaChip}>{movieYearText}</Text> : null}
+                    {movieRuntimeText ? <Text style={styles.metaChip}>{movieRuntimeText}</Text> : null}
+                    {movieQualText ? <Text style={styles.metaChip}>{movieQualText}</Text> : null}
+                    {movieImdbText ? <Text style={styles.metaChip}>IMDb {movieImdbText}</Text> : null}
+                    {movieEpLabel ? (() => {
+                      const epBadge = getServerEpisodeBadgeStyle(movieEpStatus);
+                      return (
+                        <View style={[styles.epStatusPill, epBadge.box]}>
+                          <Text style={[styles.epStatusText, epBadge.text]}>
+                            {movieEpLabel}
+                          </Text>
+                        </View>
+                      );
+                    })() : null}
                   </View>
-                  {movieCtx?.description ? (
-                    <Text style={styles.infoDesc} numberOfLines={4}>
-                      {movieCtx.description}
+
+                  {genreNames.length > 0 || countryNames.length > 0 ? (
+                    <Text style={styles.infoExtraLine} numberOfLines={2}>
+                      {[
+                        genreNames.length > 0 ? `Thể loại: ${genreNames.slice(0, 4).join(', ')}` : '',
+                        countryNames.length > 0 ? `Quốc gia: ${countryNames.slice(0, 2).join(', ')}` : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' • ')}
                     </Text>
                   ) : null}
-                  <OptionRow
-                    icon={inWishlist ? 'bookmark' : 'bookmark-outline'}
-                    label={inWishlist ? 'Đã lưu trong Danh sách của tôi' : 'Lưu vào Danh sách của tôi'}
-                    selected={inWishlist}
-                    onPress={onToggleWishlist}
-                  />
+
+                  {starNames.length > 0 ? (
+                    <Text style={styles.infoExtraLine} numberOfLines={1}>
+                      Diễn viên: {starNames.join(', ')}
+                    </Text>
+                  ) : null}
+
+                  {movieDescText ? (
+                    <Text style={styles.infoDescFull}>{movieDescText}</Text>
+                  ) : (
+                    <Text style={styles.infoExtraLine}>Chưa có mô tả chi tiết cho phim này.</Text>
+                  )}
                 </View>
-              ) : (
-                <View style={styles.infoCard}>
-                  <View style={styles.memberHead}>
-                    {avatarUri ? (
-                      <CachedImage source={{ uri: avatarUri }} style={styles.memberAvatar} />
-                    ) : (
-                      <View style={[styles.memberAvatar, styles.avatarPlaceholder]}>
-                        <Ionicons name="person" size={24} color="#FFF" />
-                      </View>
-                    )}
-                    <View style={{ flex: 1, gap: 4 }}>
-                      <Text style={styles.infoTitle}>{displayName}</Text>
-                      <View style={styles.metaBadges}>
-                        <Text style={[styles.metaChip, { backgroundColor: 'rgba(229,9,20,0.32)' }]}>
-                          {member?.rank || 'Thành viên'}
+              </View>
+            ) : (
+              <View style={styles.infoMemberCard}>
+                <View style={styles.memberHead}>
+                  {avatarUri ? (
+                    <CachedImage source={{ uri: avatarUri }} style={styles.memberAvatar} />
+                  ) : (
+                    <View style={[styles.memberAvatar, styles.avatarPlaceholder]}>
+                      <Ionicons name="person" size={26} color="#FFF" />
+                    </View>
+                  )}
+                  <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+                    <Text style={styles.infoTitleLarge} numberOfLines={1}>
+                      {displayName}
+                    </Text>
+                    {user?.email ? (
+                      <Text style={styles.memberEmailLine} numberOfLines={1}>
+                        {user.email}
+                      </Text>
+                    ) : null}
+                    <View style={styles.metaBadges}>
+                      <Text style={[styles.metaChip, { backgroundColor: 'rgba(229,9,20,0.38)' }]}>
+                        {member?.rank || 'Thành viên'}
+                      </Text>
+                      <Text style={styles.metaChip}>
+                        {member ? `${member.points.toLocaleString('vi-VN')} điểm` : roleLabel}
+                      </Text>
+                      <Text style={styles.metaChip}>{roleLabel}</Text>
+                    </View>
+                  </View>
+                </View>
+
+                {member ? (
+                  <>
+                    <View style={styles.memberStatsRow}>
+                      <View style={styles.statBoxWide}>
+                        <Text
+                          style={styles.statVal}
+                          numberOfLines={1}
+                          adjustsFontSizeToFit
+                          minimumFontScale={0.8}
+                        >
+                          {member.is_vip ? `${member.days_left} ngày` : 'Miễn phí'}
                         </Text>
-                        <Text style={styles.metaChip}>
-                          {member ? `${member.points.toLocaleString('vi-VN')} điểm` : user?.role || 'DVA Play'}
+                        <Text style={styles.statLabel} numberOfLines={1}>
+                          Gói thành viên
+                        </Text>
+                      </View>
+                      <View style={styles.statBoxWide}>
+                        <Text
+                          style={styles.statVal}
+                          numberOfLines={1}
+                          adjustsFontSizeToFit
+                          minimumFontScale={0.8}
+                        >
+                          {member.join_date || '--'}
+                        </Text>
+                        <Text style={styles.statLabel} numberOfLines={1}>
+                          Ngày đăng ký
+                        </Text>
+                      </View>
+                      <View style={styles.statBoxWide}>
+                        <Text
+                          style={styles.statVal}
+                          numberOfLines={1}
+                          adjustsFontSizeToFit
+                          minimumFontScale={0.8}
+                        >
+                          {member.expiry_date || '--'}
+                        </Text>
+                        <Text style={styles.statLabel} numberOfLines={1}>
+                          Ngày hết hạn
                         </Text>
                       </View>
                     </View>
-                  </View>
-                  {member ? (
-                    <>
-                      <View style={styles.memberStatsRow}>
-                        <View style={styles.statBox}>
-                          <Text style={styles.statVal}>{member.is_vip ? `${member.days_left} ngày` : 'Miễn phí'}</Text>
-                          <Text style={styles.statLabel}>Gói thành viên</Text>
-                        </View>
-                        <View style={styles.statBox}>
-                          <Text style={styles.statVal}>{member.join_date || '--'}</Text>
-                          <Text style={styles.statLabel}>Ngày đăng ký</Text>
-                        </View>
-                        <View style={styles.statBox}>
-                          <Text style={styles.statVal}>{member.expiry_date || '--'}</Text>
-                          <Text style={styles.statLabel}>Ngày hết hạn</Text>
-                        </View>
+                    <View style={styles.vipProgressWrap}>
+                      <View style={styles.vipProgressLabelRow}>
+                        <Text style={styles.vipProgressLabel}>Thời hạn gói VIP</Text>
+                        <Text style={styles.vipProgressRight}>
+                          {member.is_vip ? `Còn ${member.days_left} ngày` : 'Tài khoản tiêu chuẩn'}
+                        </Text>
                       </View>
                       <View style={styles.vipTrack}>
                         <View style={[styles.vipFill, { width: `${vipDaysPct}%` }]} />
                       </View>
-                    </>
-                  ) : null}
-                </View>
-              )}
-            </>
+                    </View>
+                  </>
+                ) : (
+                  <Text style={styles.infoExtraLine}>
+                    Đang hiển thị thông tin tài khoản cơ bản. Kết nối mạng để đồng bộ chi tiết gói thành viên và điểm thưởng.
+                  </Text>
+                )}
+              </View>
+            )
           ) : null}
 
           {activePanel === 'more' ? (
@@ -714,16 +898,58 @@ const styles = StyleSheet.create({
     width: '80%',
     maxWidth: 600,
   },
+  panelCardInfo: {
+    maxWidth: 740,
+    maxHeight: '92%',
+    paddingHorizontal: 22,
+    paddingVertical: 18,
+  },
   panelHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     marginBottom: 14,
   },
+  panelHeaderCompact: {
+    marginBottom: 10,
+    gap: 10,
+  },
   panelTitle: {
     color: '#FFF',
     fontSize: 18,
     fontWeight: '800',
+  },
+  panelTitleCompact: {
+    color: '#FFF',
+    fontSize: 16,
+    fontWeight: '800',
+    flexShrink: 1,
+  },
+  infoTabSwitchPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: 'rgba(255,255,255,0.08)',
+    borderRadius: RADII.pill,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.12)',
+    padding: 3,
+    gap: 4,
+  },
+  infoTabBtn: {
+    paddingHorizontal: 13,
+    paddingVertical: 6,
+    borderRadius: RADII.pill,
+  },
+  infoTabBtnActive: {
+    backgroundColor: COLORS.accent,
+  },
+  infoTabBtnTxt: {
+    color: COLORS.textSecondary,
+    fontSize: 12.5,
+    fontWeight: '700',
+  },
+  infoTabBtnTxtActive: {
+    color: '#FFFFFF',
   },
   closeIconBtn: {
     width: 36,
@@ -884,6 +1110,93 @@ const styles = StyleSheet.create({
     gap: 10,
     marginTop: 4,
   },
+  infoMovieLayout: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 16,
+    marginTop: 2,
+  },
+  infoPosterCol: {
+    width: 112,
+    gap: 10,
+    alignItems: 'stretch',
+  },
+  infoPosterLarge: {
+    width: 112,
+    height: 160,
+    borderRadius: 14,
+    backgroundColor: COLORS.cardPlaceholder,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.14)',
+  },
+  infoSavePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: RADII.pill,
+    backgroundColor: 'rgba(255,255,255,0.12)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.18)',
+  },
+  infoSavePillActive: {
+    backgroundColor: COLORS.accent,
+    borderColor: 'rgba(255,255,255,0.28)',
+  },
+  infoSavePillTxt: {
+    color: '#FFFFFF',
+    fontSize: 12.5,
+    fontWeight: '700',
+  },
+  infoDetailsCol: {
+    flex: 1,
+    minWidth: 0,
+    gap: 8,
+  },
+  infoTitleLarge: {
+    color: '#FFFFFF',
+    fontSize: 16.5,
+    fontWeight: '800',
+    lineHeight: 22,
+  },
+  infoEpisodeBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'flex-start',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: RADII.pill,
+    backgroundColor: 'rgba(229,9,20,0.22)',
+    borderWidth: 1,
+    borderColor: 'rgba(229,9,20,0.42)',
+  },
+  infoEpisodeBadgeTxt: {
+    color: '#FECACA',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  infoExtraLine: {
+    color: COLORS.muted,
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  infoDescFull: {
+    color: COLORS.textSecondary,
+    fontSize: 13,
+    lineHeight: 19,
+    marginTop: 2,
+  },
+  infoMemberCard: {
+    gap: 14,
+    marginTop: 2,
+  },
+  memberEmailLine: {
+    color: COLORS.muted,
+    fontSize: 12.5,
+  },
   infoTop: {
     flexDirection: 'row',
     gap: 12,
@@ -980,6 +1293,18 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(255,255,255,0.06)',
     alignItems: 'center',
   },
+  statBoxWide: {
+    flex: 1,
+    minWidth: 0,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    borderRadius: RADII.md,
+    backgroundColor: 'rgba(255,255,255,0.06)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.1)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   statVal: {
     color: '#FFF',
     fontSize: 13.5,
@@ -989,6 +1314,25 @@ const styles = StyleSheet.create({
     color: COLORS.muted,
     fontSize: 11,
     marginTop: 2,
+  },
+  vipProgressWrap: {
+    gap: 6,
+  },
+  vipProgressLabelRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  vipProgressLabel: {
+    color: COLORS.textSecondary,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  vipProgressRight: {
+    color: '#FFF',
+    fontSize: 12,
+    fontWeight: '700',
   },
   vipTrack: {
     height: 5,

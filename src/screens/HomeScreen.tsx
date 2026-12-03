@@ -18,7 +18,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import * as Haptics from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { showAppAlert } from '../components/AppAlertModal';
+import { showAppAlert, showNetworkRequiredAlert } from '../components/AppAlertModal';
 import { BouncyButton } from '../components/BouncyButton';
 import { GlassSurface, WaterDropPopupView } from '../components/GlassSurface';
 import { Hero3DCarousel } from '../components/Hero3DCarousel';
@@ -180,6 +180,8 @@ interface HomeScreenProps {
   onOpenAccount: () => void;
   onNavigateExplore?: () => void;
   isFocused?: boolean;
+  isOffline?: boolean;
+  networkRecoveryRev?: number;
   watchProgressRevision?: number;
 }
 
@@ -192,6 +194,8 @@ export function HomeScreen({
   onOpenAccount,
   onNavigateExplore,
   isFocused = true,
+  isOffline = false,
+  networkRecoveryRev = 0,
   watchProgressRevision = 0,
 }: HomeScreenProps) {
   const insets = useSafeAreaInsets();
@@ -233,6 +237,12 @@ export function HomeScreen({
   const revealRafRef = useRef<number | null>(null);
   const requestSeqRef = useRef(0);
   const lastWatchRevRef = useRef(watchProgressRevision);
+  const lastRecoveryRevRef = useRef(networkRecoveryRev);
+  const wasOfflineBannerRef = useRef(isOffline);
+  const [reconnectBannerVisible, setReconnectBannerVisible] = useState(false);
+  const netBannerOpacity = useRef(new Animated.Value(isOffline ? 1 : 0)).current;
+  const isOfflineRef = useRef(isOffline);
+  isOfflineRef.current = isOffline;
 
   const revealVisibleSections = useCallback((scrollY: number, viewportH: number) => {
     if (viewportH <= 0) return;
@@ -373,6 +383,14 @@ export function HomeScreen({
         const nextCached = getCachedPageSync<HomeHubCachePayload>(
           homeCacheKey(nextMode, nextGenreId)
         );
+        if (!nextCached && isOfflineRef.current) {
+          const catLabel =
+            nextGenreName ||
+            HEADER_TABS.find((t) => t.key === nextMode)?.label ||
+            'danh mục này';
+          showNetworkRequiredAlert('info', catLabel);
+          return;
+        }
         if (!nextCached) {
           setLoading(true);
         }
@@ -404,6 +422,48 @@ export function HomeScreen({
     lastWatchRevRef.current = watchProgressRevision;
     void loadData(mode, selectedGenreId, false, true);
   }, [watchProgressRevision, mode, selectedGenreId, loadData]);
+
+  useEffect(() => {
+    if (networkRecoveryRev === lastRecoveryRevRef.current) return;
+    lastRecoveryRevRef.current = networkRecoveryRev;
+    void loadData(mode, selectedGenreId, false, true);
+  }, [networkRecoveryRev, mode, selectedGenreId, loadData]);
+
+  useEffect(() => {
+    let hideTimer: ReturnType<typeof setTimeout> | null = null;
+    if (isOffline) {
+      wasOfflineBannerRef.current = true;
+      setReconnectBannerVisible(false);
+      netBannerOpacity.stopAnimation();
+      Animated.timing(netBannerOpacity, {
+        toValue: 1,
+        duration: 220,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }).start();
+    } else if (wasOfflineBannerRef.current) {
+      wasOfflineBannerRef.current = false;
+      setReconnectBannerVisible(true);
+      netBannerOpacity.stopAnimation();
+      netBannerOpacity.setValue(1);
+      hideTimer = setTimeout(() => {
+        Animated.timing(netBannerOpacity, {
+          toValue: 0,
+          duration: 260,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        }).start(({ finished }) => {
+          if (finished) setReconnectBannerVisible(false);
+        });
+      }, 1600);
+    } else {
+      netBannerOpacity.setValue(0);
+      setReconnectBannerVisible(false);
+    }
+    return () => {
+      if (hideTimer) clearTimeout(hideTimer);
+    };
+  }, [isOffline, netBannerOpacity]);
 
   const handleToggleWishlist = async (item: MovieItem) => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
@@ -623,6 +683,38 @@ export function HomeScreen({
             );
           })}
         </ScrollView>
+
+        {isOffline || reconnectBannerVisible ? (
+          <Animated.View
+            pointerEvents="none"
+            style={[styles.netStatusBannerWrap, { opacity: netBannerOpacity }]}
+          >
+            <GlassSurface
+              intensity={30}
+              radius={18}
+              style={[
+                styles.netStatusBanner,
+                isOffline ? styles.netStatusBannerOffline : styles.netStatusBannerOnline,
+              ]}
+            >
+              <Ionicons
+                name={isOffline ? 'cloud-offline-outline' : 'checkmark-circle'}
+                size={16}
+                color={isOffline ? '#FBBF24' : '#30D158'}
+              />
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text style={styles.netStatusTitle} numberOfLines={1}>
+                  {isOffline ? 'Không có kết nối mạng' : 'Đã kết nối mạng trở lại'}
+                </Text>
+                <Text style={styles.netStatusSub} numberOfLines={1}>
+                  {isOffline
+                    ? 'Đang dùng nội dung lưu tạm • Tự động cập nhật khi có mạng'
+                    : 'Đang tự động cập nhật nội dung mới nhất...'}
+                </Text>
+              </View>
+            </GlassSurface>
+          </Animated.View>
+        ) : null}
       </View>
 
       <SkeletonCrossfade
@@ -993,6 +1085,36 @@ const styles = StyleSheet.create({
   modeChipTextActive: {
     color: '#FFF',
     fontWeight: '700',
+  },
+  netStatusBannerWrap: {
+    marginTop: 8,
+  },
+  netStatusBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingHorizontal: 13,
+    paddingVertical: 8.5,
+  },
+  netStatusBannerOffline: {
+    backgroundColor: 'rgba(18, 16, 12, 0.72)',
+    borderWidth: 1,
+    borderColor: 'rgba(245, 158, 11, 0.35)',
+  },
+  netStatusBannerOnline: {
+    backgroundColor: 'rgba(10, 24, 18, 0.72)',
+    borderWidth: 1,
+    borderColor: 'rgba(48, 209, 88, 0.42)',
+  },
+  netStatusTitle: {
+    color: '#FFFFFF',
+    fontSize: 12.5,
+    fontWeight: '700',
+  },
+  netStatusSub: {
+    color: 'rgba(255, 255, 255, 0.68)',
+    fontSize: 11,
+    marginTop: 1,
   },
   centerLoader: {
     flex: 1,

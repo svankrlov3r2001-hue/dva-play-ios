@@ -17,6 +17,7 @@ import {
   AudioPresetId,
   AudioProfile,
   ContrastLevelOption,
+  FaceIdLockTimeoutSec,
   VideoColorProfile,
 } from '../types/models';
 
@@ -66,6 +67,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoResumeOnCrash: true,
   pipEnabled: true,
   faceIdEnabled: false,
+  faceIdLockTimeoutSec: 600,
   wifiOnlyDownload: true,
   subtitleFontSize: 17,
   subtitleBottomOffset: 34,
@@ -273,6 +275,11 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
                 1,
                 Math.min(90, Math.round(Number(merged.imageCacheAutoDeleteDays) || 3))
               );
+              const validFaceIdTimeouts: FaceIdLockTimeoutSec[] = [0, 300, 600, 1800, 3600, -1];
+              const parsedTimeout = Number(parsed.faceIdLockTimeoutSec) as FaceIdLockTimeoutSec;
+              merged.faceIdLockTimeoutSec = validFaceIdTimeouts.includes(parsedTimeout)
+                ? parsedTimeout
+                : 600;
               settingsRef.current = merged;
               setSettings(merged);
               if (needsPlayerDefaultsV2 && FileSystem.documentDirectory) {

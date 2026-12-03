@@ -51,6 +51,12 @@ function checkAndNotifyConnectionKind(): void {
         cb(next);
       } catch {}
     });
+    if (next === 'none') {
+      consecutiveFailures = 2;
+      setOnlineState(false);
+    } else if (prev === 'none') {
+      void probeConnectivity(2400);
+    }
   }
 }
 
@@ -137,10 +143,15 @@ export async function probeConnectivity(timeoutMs = 3000): Promise<boolean> {
         return true;
       }
       consecutiveFailures += 1;
-      setOnlineState(false);
+      if (consecutiveFailures >= 2) {
+        setOnlineState(false);
+      }
       return false;
     } catch {
       consecutiveFailures += 1;
+      if (consecutiveFailures >= 2) {
+        setOnlineState(false);
+      }
       return false;
     } finally {
       clearTimeout(timer);
@@ -156,7 +167,6 @@ export async function reportNetworkFailure(): Promise<boolean> {
   if (!reachable) {
     consecutiveFailures = 2;
     setOnlineState(false);
-    requestEnterOfflineMode();
     return false;
   }
   return true;
@@ -165,7 +175,7 @@ export async function reportNetworkFailure(): Promise<boolean> {
 let activeMonitorRefs = 0;
 let monitorTimer: ReturnType<typeof setInterval> | null = null;
 let monitorAppStateSub: { remove: () => void } | null = null;
-let monitorIntervalMs = 4500;
+let monitorIntervalMs = 3500;
 
 async function runMonitorTick() {
   checkAndNotifyConnectionKind();

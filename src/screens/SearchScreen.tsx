@@ -12,6 +12,7 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { showNetworkRequiredAlert } from '../components/AppAlertModal';
 import { BouncyButton } from '../components/BouncyButton';
 import { BouncyDiffItem, useListDiffTransition } from '../components/BouncyDiffMotion';
 import { GlassSurface } from '../components/GlassSurface';
@@ -41,9 +42,15 @@ const RECOMMENDED_TTL_MS = 30 * 60 * 1000;
 interface SearchScreenProps {
   onOpenPreview: (item: MovieItem) => void;
   onOpenDetail: (videosId: number) => void;
+  isOffline?: boolean;
+  networkRecoveryRev?: number;
 }
 
-export function SearchScreen({ onOpenPreview }: SearchScreenProps) {
+export function SearchScreen({
+  onOpenPreview,
+  isOffline = false,
+  networkRecoveryRev = 0,
+}: SearchScreenProps) {
   const insets = useSafeAreaInsets();
   const { width: winWidth, height: winHeight } = useWindowDimensions();
   const portraitWidth = Math.min(winWidth, winHeight);
@@ -64,6 +71,11 @@ export function SearchScreen({ onOpenPreview }: SearchScreenProps) {
   const recSeqRef = useRef(0);
   const suggestSeqRef = useRef(0);
   const searchSeqRef = useRef(0);
+  const lastRecoveryRevRef = useRef(networkRecoveryRev);
+  const submittedRef = useRef(submitted);
+  submittedRef.current = submitted;
+  const queryRef = useRef(query);
+  queryRef.current = query;
 
   const recDiff = useListDiffTransition(
     recommended.map((m) => String(m.videos_id)),
@@ -83,6 +95,10 @@ export function SearchScreen({ onOpenPreview }: SearchScreenProps) {
   );
 
   const loadRecommended = useCallback(async (forceRefresh = false) => {
+    if (forceRefresh && isOffline) {
+      showNetworkRequiredAlert('feature', 'Đổi gợi ý phim');
+      return;
+    }
     const cached = getCachedPageSync<MovieItem[]>(SEARCH_RECOMMENDED_KEY);
     if (!forceRefresh && cached?.data && cached.data.length > 0) {
       setRecommended(cached.data);
@@ -116,12 +132,28 @@ export function SearchScreen({ onOpenPreview }: SearchScreenProps) {
         setLoadingRecommended(false);
       }
     }
-  }, []);
+  }, [isOffline]);
 
   useEffect(() => {
     setHistory(getSearchHistorySync());
     void loadRecommended(false);
   }, [loadRecommended]);
+
+  useEffect(() => {
+    if (networkRecoveryRev === lastRecoveryRevRef.current) return;
+    lastRecoveryRevRef.current = networkRecoveryRev;
+    void loadRecommended(false);
+    const activeQ = queryRef.current.trim();
+    if (submittedRef.current && activeQ.length > 0) {
+      void fetchMoviesCatalogApi({ q: activeQ, limit: 36, page: 1 })
+        .then((res) => {
+          const list = res.data || [];
+          setResults(list);
+          void setCachedPage(`search:query:${activeQ.toLowerCase()}`, list, { userScoped: false });
+        })
+        .catch(() => {});
+    }
+  }, [networkRecoveryRev, loadRecommended]);
 
   useEffect(() => {
     const q = query.trim();
@@ -177,12 +209,18 @@ export function SearchScreen({ onOpenPreview }: SearchScreenProps) {
     const q = (keyword ?? query).trim();
     if (!q) return;
     Keyboard.dismiss();
+
+    const queryKey = `search:query:${q.toLowerCase()}`;
+    const cached = getCachedPageSync<MovieItem[]>(queryKey);
+    if (isOffline && !cached?.data) {
+      showNetworkRequiredAlert('info', `từ khóa "${q}"`);
+      return;
+    }
+
     if (keyword) setQuery(keyword);
     setSubmitted(true);
     void recordSearchKeyword(q).then(setHistory).catch(() => {});
 
-    const queryKey = `search:query:${q.toLowerCase()}`;
-    const cached = getCachedPageSync<MovieItem[]>(queryKey);
     if (cached?.data) {
       setResults(cached.data);
       setSearching(false);
@@ -200,6 +238,10 @@ export function SearchScreen({ onOpenPreview }: SearchScreenProps) {
     } catch (err) {
       if (isNetworkError(err)) {
         void reportNetworkFailure();
+        if (!cached?.data && seq === searchSeqRef.current) {
+          setSubmitted(false);
+          showNetworkRequiredAlert('info', `từ khóa "${q}"`);
+        }
       }
     } finally {
       if (seq === searchSeqRef.current) {

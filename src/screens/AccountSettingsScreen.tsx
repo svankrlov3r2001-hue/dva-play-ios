@@ -98,7 +98,39 @@ import {
   syncDeferredUpdateNotificationReminder,
   syncMovieNotificationsConfig,
 } from '../services/notificationService';
-import { OfflineDownloadItem, VersionHistoryEntry, VersionManifest } from '../types/models';
+import {
+  OfflineDownloadItem,
+  FaceIdLockTimeoutSec,
+  VersionHistoryEntry,
+  VersionManifest,
+} from '../types/models';
+
+const SETTINGS_SECTION_TITLES = [
+  { key: 'experience', label: 'Trải nghiệm xem phim' },
+  { key: 'storage', label: 'Lưu trữ & Ngoại tuyến' },
+  { key: 'notifications', label: 'Thông báo' },
+  { key: 'security', label: 'Bảo mật & Kết nối' },
+  { key: 'app', label: 'Ứng dụng & Cập nhật' },
+] as const;
+
+type SettingsSectionKey = (typeof SETTINGS_SECTION_TITLES)[number]['key'];
+
+const FACE_ID_TIMEOUT_OPTIONS: {
+  sec: FaceIdLockTimeoutSec;
+  label: string;
+  shortDesc: string;
+}[] = [
+  { sec: 0, label: 'Tức thì', shortDesc: 'Hỏi lại ngay mỗi khi rời ứng dụng' },
+  { sec: 300, label: '5 phút', shortDesc: 'Hỏi lại sau 5 phút rời ứng dụng' },
+  { sec: 600, label: '10 phút', shortDesc: 'Hỏi lại sau 10 phút rời ứng dụng' },
+  { sec: 1800, label: '30 phút', shortDesc: 'Hỏi lại sau 30 phút rời ứng dụng' },
+  { sec: 3600, label: '1 giờ', shortDesc: 'Hỏi lại sau 1 giờ rời ứng dụng' },
+  {
+    sec: -1,
+    label: 'Chỉ khi mở lại app',
+    shortDesc: 'Chỉ hỏi khi mở lại ứng dụng sau khi đóng hoàn toàn',
+  },
+];
 
 const QUALITY_OPTIONS: ('auto' | '1080p' | '720p' | '360p')[] = [
   'auto',
@@ -186,7 +218,93 @@ export function AccountSettingsScreen({
   const [testingMovieNotif, setTestingMovieNotif] = useState(false);
   const [imageCacheStats, setImageCacheStats] = useState<ImageCacheStats>({ count: 0, totalBytes: 0 });
   const [pageCacheStats, setPageCacheStats] = useState<PageCacheStats>({ count: 0, totalBytes: 0 });
+  const [expAdvancedOpen, setExpAdvancedOpen] = useState(false);
+  const [storageRetentionOpen, setStorageRetentionOpen] = useState(false);
+  const [storageAdvancedOpen, setStorageAdvancedOpen] = useState(false);
+  const [proxyConfigOpen, setProxyConfigOpen] = useState(false);
+  const [displayedHeaderLabel, setDisplayedHeaderLabel] = useState<string | null>(null);
   const enterAnim = useRef(new Animated.Value(0)).current;
+  const headerTitleOpacity = useRef(new Animated.Value(1)).current;
+  const headerTitleTranslateY = useRef(new Animated.Value(0)).current;
+  const headerAnimRef = useRef<Animated.CompositeAnimation | null>(null);
+  const targetHeaderLabelRef = useRef<string | null>(null);
+  const sectionYsRef = useRef<Partial<Record<SettingsSectionKey, number>>>({});
+  const lastScrollYRef = useRef(0);
+
+  const animateHeaderLabel = useCallback(
+    (nextLabel: string | null) => {
+      if (targetHeaderLabelRef.current === nextLabel) return;
+      targetHeaderLabelRef.current = nextLabel;
+      if (headerAnimRef.current) {
+        headerAnimRef.current.stop();
+        headerAnimRef.current = null;
+      }
+      const fadeOut = Animated.parallel([
+        Animated.timing(headerTitleOpacity, {
+          toValue: 0,
+          duration: 85,
+          easing: Easing.out(Easing.quad),
+          useNativeDriver: true,
+        }),
+        Animated.timing(headerTitleTranslateY, {
+          toValue: nextLabel ? -5 : 5,
+          duration: 85,
+          easing: Easing.out(Easing.quad),
+          useNativeDriver: true,
+        }),
+      ]);
+      headerAnimRef.current = fadeOut;
+      fadeOut.start(({ finished }) => {
+        if (!finished || targetHeaderLabelRef.current !== nextLabel) return;
+        setDisplayedHeaderLabel(nextLabel);
+        headerTitleTranslateY.setValue(nextLabel ? 5 : -5);
+        const fadeIn = Animated.parallel([
+          Animated.timing(headerTitleOpacity, {
+            toValue: 1,
+            duration: 135,
+            easing: Easing.out(Easing.cubic),
+            useNativeDriver: true,
+          }),
+          Animated.timing(headerTitleTranslateY, {
+            toValue: 0,
+            duration: 135,
+            easing: Easing.out(Easing.cubic),
+            useNativeDriver: true,
+          }),
+        ]);
+        headerAnimRef.current = fadeIn;
+        fadeIn.start();
+      });
+    },
+    [headerTitleOpacity, headerTitleTranslateY]
+  );
+
+  const evaluateActiveSectionHeader = useCallback(
+    (scrollY: number) => {
+      const firstY = sectionYsRef.current.experience;
+      if (typeof firstY !== 'number' || scrollY < firstY - 14) {
+        animateHeaderLabel(null);
+        return;
+      }
+      let matchedLabel: string | null = SETTINGS_SECTION_TITLES[0].label;
+      for (const sec of SETTINGS_SECTION_TITLES) {
+        const y = sectionYsRef.current[sec.key];
+        if (typeof y === 'number' && scrollY >= y - 22) {
+          matchedLabel = sec.label;
+        }
+      }
+      animateHeaderLabel(matchedLabel);
+    },
+    [animateHeaderLabel]
+  );
+
+  const handleSectionHeaderLayout = useCallback(
+    (key: SettingsSectionKey, y: number) => {
+      sectionYsRef.current[key] = y;
+      evaluateActiveSectionHeader(lastScrollYRef.current);
+    },
+    [evaluateActiveSectionHeader]
+  );
 
   const ensureNotificationPermission = useCallback(async (): Promise<boolean> => {
     if (!isNativeNotificationsSupported()) {
@@ -354,6 +472,11 @@ export function AccountSettingsScreen({
     const unsubImg = subscribeImageCacheStats(setImageCacheStats);
     const unsubPage = subscribePageCacheStats(setPageCacheStats);
     if (visible) {
+      lastScrollYRef.current = 0;
+      targetHeaderLabelRef.current = null;
+      setDisplayedHeaderLabel(null);
+      headerTitleOpacity.setValue(1);
+      headerTitleTranslateY.setValue(0);
       getImageCacheStats().then(setImageCacheStats).catch(() => {});
       getPageCacheStats().then(setPageCacheStats).catch(() => {});
       enterAnim.setValue(0);
@@ -364,6 +487,10 @@ export function AccountSettingsScreen({
         useNativeDriver: true,
       }).start();
     } else {
+      if (headerAnimRef.current) {
+        headerAnimRef.current.stop();
+        headerAnimRef.current = null;
+      }
       setDirectUpdateOpen(false);
       setResetModalOpen(false);
       enterAnim.stopAnimation();
@@ -373,7 +500,7 @@ export function AccountSettingsScreen({
       unsubImg();
       unsubPage();
     };
-  }, [visible, enterAnim]);
+  }, [visible, enterAnim, headerTitleOpacity, headerTitleTranslateY]);
 
   useEffect(() => {
     loadOfflineDownloads()
@@ -502,6 +629,7 @@ export function AccountSettingsScreen({
     }
 
     setApplyingProxy(true);
+    setProxyConfigOpen(true);
     try {
       await enableProxyAsync(resolveProxyPresetApi);
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
@@ -848,6 +976,40 @@ export function AccountSettingsScreen({
     outputRange: [44, 0],
   });
 
+  const activeFaceIdTimeoutOpt =
+    FACE_ID_TIMEOUT_OPTIONS.find((o) => o.sec === settings.faceIdLockTimeoutSec) ||
+    FACE_ID_TIMEOUT_OPTIONS[2];
+
+  const autoDeleteDayLabel =
+    AUTO_DELETE_DAY_OPTIONS.find((d) => d.days === settings.offlineAutoDeleteDays)?.label ||
+    `${settings.offlineAutoDeleteDays} ngày`;
+  const cacheAutoDeleteDayLabel =
+    IMAGE_CACHE_DAY_OPTIONS.find((d) => d.days === (settings.imageCacheAutoDeleteDays || 3))
+      ?.label || `${settings.imageCacheAutoDeleteDays || 3} ngày`;
+
+  const expAdvancedSummary = `Tương phản: ${
+    settings.highContrastMode ? 'Bật' : 'Tắt'
+  } • Quay lại phim: ${settings.autoResumeOnCrash ? 'Bật' : 'Tắt'}`;
+
+  const storageRetentionSummary = `Giới hạn ${storageLimitGb} GB • Phim cũ: ${
+    settings.offlineAutoDeleteEnabled ? autoDeleteDayLabel : 'Tắt'
+  } • Dọn đệm: ${cacheAutoDeleteDayLabel}`;
+
+  const storageAdvancedSummary = `${settings.offlineDownloadConcurrency || 3} luồng • ${
+    settings.preferOfflineWhenOnline ? 'Ưu tiên phát từ máy' : 'Phát trực tuyến'
+  } • ${settings.wifiOnlyDownload ? 'Chỉ Wi-Fi' : 'Cả di động'}`;
+
+  const activePresetName =
+    proxyPresets.find((p) => p.id === proxyCfg.presetId)?.name ||
+    proxyCfg.presetName ||
+    'Máy chủ sẵn có';
+  const proxyConfigSummary =
+    proxyCfg.mode === 'custom'
+      ? proxyCfg.customHost
+        ? `${proxyCfg.customHost}:${proxyCfg.customPort || '8080'}`
+        : 'Proxy tự cấu hình'
+      : activePresetName;
+
   return (
     <Animated.View
       style={[
@@ -869,7 +1031,23 @@ export function AccountSettingsScreen({
         >
           <Ionicons name="chevron-back" size={20} color="#FFFFFF" />
         </BouncyButton>
-        <Text style={styles.navTitle}>Cài đặt</Text>
+        <View style={styles.navTitleCenter}>
+          <Animated.Text
+            style={[
+              styles.navTitle,
+              {
+                opacity: headerTitleOpacity,
+                transform: [{ translateY: headerTitleTranslateY }],
+              },
+            ]}
+            numberOfLines={1}
+            adjustsFontSizeToFit
+            minimumFontScale={0.78}
+            ellipsizeMode="tail"
+          >
+            {displayedHeaderLabel ? `Cài đặt - ${displayedHeaderLabel}` : 'Cài đặt'}
+          </Animated.Text>
+        </View>
         <View style={styles.navRightSpacer} />
       </View>
 
@@ -882,6 +1060,12 @@ export function AccountSettingsScreen({
         }}
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
+        scrollEventThrottle={16}
+        onScroll={(e) => {
+          const y = e.nativeEvent.contentOffset.y;
+          lastScrollYRef.current = y;
+          evaluateActiveSectionHeader(y);
+        }}
       >
         {/* Apple Account Profile Card */}
         <GlassSurface variant="liquid" intensity={28} radius={40} style={styles.profileCard}>
@@ -914,7 +1098,12 @@ export function AccountSettingsScreen({
         </GlassSurface>
 
         {/* Section 1: Playback & Experience */}
-        <Text style={styles.sectionHeader}>TRẢI NGHIỆM XEM PHIM</Text>
+        <Text
+          style={styles.sectionHeader}
+          onLayout={(e) => handleSectionHeaderLayout('experience', e.nativeEvent.layout.y)}
+        >
+          TRẢI NGHIỆM XEM PHIM
+        </Text>
         <GlassSurface variant="liquid" radius={40} intensity={28} style={styles.insetGroup}>
 
           <View style={styles.groupedColumnRow}>
@@ -980,28 +1169,42 @@ export function AccountSettingsScreen({
           />
 
           <View style={styles.insetDivider} />
-          <IosSwitchRow
-            icon="contrast"
+          <CollapsibleSettingsGroup
+            icon="options"
             badgeColor="#BF5AF2"
-            label="Tăng cường tương phản hình ảnh"
-            desc="Tăng chiều sâu vùng tối và độ sắc nét khung hình"
-            value={settings.highContrastMode}
-            onChange={(v) => void updateSetting('highContrastMode', v)}
-          />
+            title="Hình ảnh & Khôi phục phiên xem"
+            summary={expAdvancedSummary}
+            expanded={expAdvancedOpen}
+            onToggle={() => setExpAdvancedOpen((v) => !v)}
+          >
+            <IosSwitchRow
+              icon="contrast"
+              badgeColor="#BF5AF2"
+              label="Tăng cường tương phản hình ảnh"
+              desc="Tăng chiều sâu vùng tối và độ sắc nét khung hình"
+              value={settings.highContrastMode}
+              onChange={(v) => void updateSetting('highContrastMode', v)}
+            />
 
-          <View style={styles.insetDivider} />
-          <IosSwitchRow
-            icon="arrow-undo"
-            badgeColor="#30D158"
-            label="Tự động quay lại phim"
-            desc="Mở lại ngay bộ phim đang phát khi ứng dụng bị thoát đột ngột"
-            value={settings.autoResumeOnCrash}
-            onChange={(v) => void updateSetting('autoResumeOnCrash', v)}
-          />
+            <View style={styles.insetDivider} />
+            <IosSwitchRow
+              icon="arrow-undo"
+              badgeColor="#30D158"
+              label="Tự động quay lại phim"
+              desc="Mở lại ngay bộ phim đang phát khi ứng dụng bị thoát đột ngột"
+              value={settings.autoResumeOnCrash}
+              onChange={(v) => void updateSetting('autoResumeOnCrash', v)}
+            />
+          </CollapsibleSettingsGroup>
         </GlassSurface>
 
         {/* Section 2: Offline Storage & Retention (Item 8) */}
-        <Text style={styles.sectionHeader}>LƯU TRỮ &amp; NGOẠI TUYẾN</Text>
+        <Text
+          style={styles.sectionHeader}
+          onLayout={(e) => handleSectionHeaderLayout('storage', e.nativeEvent.layout.y)}
+        >
+          LƯU TRỮ &amp; NGOẠI TUYẾN
+        </Text>
         <GlassSurface variant="liquid" radius={40} intensity={28} style={styles.insetGroup}>
 
           {/* Storage Usage Bar */}
@@ -1036,136 +1239,6 @@ export function AccountSettingsScreen({
 
           <View style={styles.insetDivider} />
           <View style={styles.groupedColumnRow}>
-            <View style={styles.rowHeaderTop}>
-              <View style={[styles.iosBadge, { backgroundColor: '#30D158' }]}>
-                <Ionicons name="pie-chart" size={15} color="#FFFFFF" />
-              </View>
-              <View style={{ flex: 1 }}>
-                <Text style={styles.settingLabel}>Giới hạn dung lượng tối đa</Text>
-                <Text style={styles.settingDesc}>
-                  {freeDiskGb !== null
-                    ? `${storageLimitGb} GB / ${formatGbCompact(freeDiskGb)} GB (Còn khả dụng) • Tự dọn phim cũ nhất khi vượt giới hạn`
-                    : `Tự dọn phim xem cũ nhất khi vượt quá ${storageLimitGb} GB`}
-                </Text>
-              </View>
-              <Text
-                style={[
-                  styles.rightValuePill,
-                  isLimitExceedingFree && styles.rightValuePillWarning,
-                ]}
-              >
-                {freeDiskGb !== null
-                  ? `${storageLimitGb} GB / ${formatGbCompact(freeDiskGb)} GB`
-                  : `${storageLimitGb} GB`}
-              </Text>
-            </View>
-            {isLimitExceedingFree && freeDiskGb !== null ? (
-              <View style={styles.storageWarningBox}>
-                <Ionicons name="warning-outline" size={16} color="#FDE68A" />
-                <Text style={styles.storageWarningTxt}>
-                  {`Cảnh báo: Mức ${storageLimitGb} GB cao hơn dung lượng còn khả dụng trên máy (${formatGbCompact(freeDiskGb)} GB). Hãy giảm giới hạn hoặc giải phóng bộ nhớ.`}
-                </Text>
-              </View>
-            ) : null}
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={styles.horizontalChipsScroll}
-            >
-              {STORAGE_LIMIT_GB_OPTIONS.map((gb) => {
-                const active = storageLimitGb === gb;
-                return (
-                  <BouncyButton
-                    key={gb}
-                    activeOpacity={0.78}
-                    style={[styles.chipPill, active && styles.chipPillActive]}
-                    onPress={() => {
-                      if (freeDiskGb !== null && gb > freeDiskGb) {
-                        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
-                        showAppAlert(
-                          'Dung lượng khả dụng không đủ',
-                          `Bạn đang chọn giới hạn ${gb} GB nhưng bộ nhớ máy chỉ còn khả dụng ${formatGbCompact(freeDiskGb)} GB. Tải quá mức khả dụng có thể gây lỗi lưu phim.`,
-                          [
-                            { text: 'Hủy', style: 'cancel' },
-                            {
-                              text: `Vẫn đặt ${gb} GB`,
-                              style: 'destructive',
-                              onPress: () => updateOfflinePolicyAndEnforce({ offlineStorageLimitGb: gb }),
-                            },
-                          ]
-                        );
-                        return;
-                      }
-                      Haptics.selectionAsync();
-                      updateOfflinePolicyAndEnforce({ offlineStorageLimitGb: gb });
-                    }}
-                  >
-                    <Text style={[styles.chipPillTxt, active && styles.chipPillTxtActive]}>
-                      {gb} GB
-                    </Text>
-                  </BouncyButton>
-                );
-              })}
-            </ScrollView>
-          </View>
-
-          <View style={styles.insetDivider} />
-          <View style={styles.groupedColumnRow}>
-            <View style={styles.switchRowInner}>
-              <View style={[styles.iosBadge, { backgroundColor: '#FF453A' }]}>
-                <Ionicons name="trash-bin" size={15} color="#FFFFFF" />
-              </View>
-              <View style={{ flex: 1 }}>
-                <Text style={styles.settingLabel}>Tự động xóa phim cũ theo thời gian</Text>
-                <Text style={styles.settingDesc}>
-                  {settings.offlineAutoDeleteEnabled
-                    ? `Tự xóa phim đã tải sau ${
-                        AUTO_DELETE_DAY_OPTIONS.find((d) => d.days === settings.offlineAutoDeleteDays)
-                          ?.label || `${settings.offlineAutoDeleteDays} ngày`
-                      }`
-                    : 'Giữ lại phim ngoại tuyến không giới hạn thời gian'}
-                </Text>
-              </View>
-              <Switch
-                value={settings.offlineAutoDeleteEnabled}
-                onValueChange={(v) => {
-                  Haptics.selectionAsync();
-                  updateOfflinePolicyAndEnforce({ offlineAutoDeleteEnabled: v });
-                }}
-                trackColor={{ false: 'rgba(255,255,255,0.2)', true: COLORS.accent }}
-                thumbColor="#FFFFFF"
-              />
-            </View>
-            {settings.offlineAutoDeleteEnabled ? (
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                contentContainerStyle={styles.horizontalChipsScroll}
-              >
-                {AUTO_DELETE_DAY_OPTIONS.map((opt) => {
-                  const active = (settings.offlineAutoDeleteDays || 7) === opt.days;
-                  return (
-                    <BouncyButton
-                      key={opt.days}
-                      activeOpacity={0.78}
-                      style={[styles.chipPill, active && styles.chipPillActive]}
-                      onPress={() => {
-                        Haptics.selectionAsync();
-                        updateOfflinePolicyAndEnforce({ offlineAutoDeleteDays: opt.days });
-                      }}
-                    >
-                      <Text style={[styles.chipPillTxt, active && styles.chipPillTxtActive]}>
-                        {opt.label}
-                      </Text>
-                    </BouncyButton>
-                  );
-                })}
-              </ScrollView>
-            ) : null}
-          </View>
-
-          <View style={styles.insetDivider} />
-          <View style={styles.groupedColumnRow}>
             <View style={styles.storageTopRow}>
               <View style={[styles.iosBadge, { backgroundColor: '#EC4899' }]}>
                 <Ionicons name="layers" size={16} color="#FFFFFF" />
@@ -1188,100 +1261,6 @@ export function AccountSettingsScreen({
               >
                 <Text style={styles.cleanPillTxt}>Dọn sạch</Text>
               </BouncyButton>
-            </View>
-          </View>
-
-          <View style={styles.insetDivider} />
-          <View style={styles.groupedColumnRow}>
-            <View style={styles.rowHeaderTop}>
-              <View style={[styles.iosBadge, { backgroundColor: '#FF9F0A' }]}>
-                <Ionicons name="time" size={15} color="#FFFFFF" />
-              </View>
-              <View style={{ flex: 1 }}>
-                <Text style={styles.settingLabel}>Tự động dọn bộ nhớ đệm</Text>
-                <Text style={styles.settingDesc}>
-                  {`Tự động xóa ảnh & dữ liệu sau ${
-                    IMAGE_CACHE_DAY_OPTIONS.find(
-                      (d) => d.days === (settings.imageCacheAutoDeleteDays || 3)
-                    )?.label || `${settings.imageCacheAutoDeleteDays || 3} ngày`
-                  } không dùng để nhường chỗ cho nội dung mới`}
-                </Text>
-              </View>
-              <Text style={styles.rightValuePill}>
-                {IMAGE_CACHE_DAY_OPTIONS.find(
-                  (d) => d.days === (settings.imageCacheAutoDeleteDays || 3)
-                )?.label || `${settings.imageCacheAutoDeleteDays || 3} ngày`}
-              </Text>
-            </View>
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={styles.horizontalChipsScroll}
-            >
-              {IMAGE_CACHE_DAY_OPTIONS.map((opt) => {
-                const active = (settings.imageCacheAutoDeleteDays || 3) === opt.days;
-                return (
-                  <BouncyButton
-                    key={opt.days}
-                    activeOpacity={0.78}
-                    style={[styles.chipPill, active && styles.chipPillActive]}
-                    onPress={() => {
-                      Haptics.selectionAsync();
-                      void updateSetting('imageCacheAutoDeleteDays', opt.days);
-                      void setImageCacheAutoDeleteDays(opt.days);
-                      void setPageCacheAutoDeleteDays(opt.days);
-                    }}
-                  >
-                    <Text style={[styles.chipPillTxt, active && styles.chipPillTxtActive]}>
-                      {opt.label}
-                    </Text>
-                  </BouncyButton>
-                );
-              })}
-            </ScrollView>
-          </View>
-
-          <View style={styles.insetDivider} />
-          <IosSwitchRow
-            icon="shield-checkmark"
-            badgeColor="#10B981"
-            label="Chống treo & tự đổi liên kết tải chậm"
-            desc="Tự khởi động lại tiến trình khi tải bị đứng hoặc tốc độ thấp"
-            value={settings.offlineAntiStallEnabled}
-            onChange={(v) => updateOfflinePolicyAndEnforce({ offlineAntiStallEnabled: v })}
-          />
-
-          <View style={styles.insetDivider} />
-          <View style={styles.groupedColumnRow}>
-            <View style={styles.rowHeaderTop}>
-              <View style={[styles.iosBadge, { backgroundColor: '#6366F1' }]}>
-                <Ionicons name="git-branch" size={16} color="#FFFFFF" />
-              </View>
-              <View style={{ flex: 1 }}>
-                <Text style={styles.settingLabel}>Số luồng tải song song</Text>
-                <Text style={styles.settingDesc}>Tăng tốc độ lưu phim ngoại tuyến</Text>
-              </View>
-              <Text style={styles.rightValuePill}>{settings.offlineDownloadConcurrency || 3} luồng</Text>
-            </View>
-            <View style={styles.segmentedControlRow}>
-              {THREAD_COUNT_OPTIONS.map((n) => {
-                const active = (settings.offlineDownloadConcurrency || 3) === n;
-                return (
-                  <BouncyButton
-                    key={n}
-                    activeOpacity={0.78}
-                    style={[styles.segmentOption, active && styles.segmentOptionActive]}
-                    onPress={() => {
-                      Haptics.selectionAsync();
-                      void updateSetting('offlineDownloadConcurrency', n);
-                    }}
-                  >
-                    <Text style={[styles.segmentOptionTxt, active && styles.segmentOptionTxtActive]}>
-                      {n}
-                    </Text>
-                  </BouncyButton>
-                );
-              })}
             </View>
           </View>
 
@@ -1343,48 +1322,284 @@ export function AccountSettingsScreen({
           </View>
 
           <View style={styles.insetDivider} />
-          <IosSwitchRow
-            icon="phone-portrait"
-            badgeColor="#14B8A6"
-            label="Ưu tiên phát từ máy khi có mạng"
-            desc="Dùng ngay bản ngoại tuyến đã tải để mở tức thì"
-            value={settings.preferOfflineWhenOnline}
-            onChange={(v) => void updateSetting('preferOfflineWhenOnline', v)}
-          />
+          <CollapsibleSettingsGroup
+            icon="pie-chart"
+            badgeColor="#30D158"
+            title="Quản lý dung lượng & Tự động dọn"
+            summary={storageRetentionSummary}
+            expanded={storageRetentionOpen}
+            onToggle={() => setStorageRetentionOpen((v) => !v)}
+          >
+            <View style={styles.groupedColumnRow}>
+              <View style={styles.rowHeaderTop}>
+                <View style={[styles.iosBadge, { backgroundColor: '#30D158' }]}>
+                  <Ionicons name="pie-chart" size={15} color="#FFFFFF" />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.settingLabel}>Giới hạn dung lượng tối đa</Text>
+                  <Text style={styles.settingDesc}>
+                    {freeDiskGb !== null
+                      ? `${storageLimitGb} GB / ${formatGbCompact(freeDiskGb)} GB (Còn khả dụng) • Tự dọn phim cũ nhất khi vượt giới hạn`
+                      : `Tự dọn phim xem cũ nhất khi vượt quá ${storageLimitGb} GB`}
+                  </Text>
+                </View>
+                <Text
+                  style={[
+                    styles.rightValuePill,
+                    isLimitExceedingFree && styles.rightValuePillWarning,
+                  ]}
+                >
+                  {freeDiskGb !== null
+                    ? `${storageLimitGb} GB / ${formatGbCompact(freeDiskGb)} GB`
+                    : `${storageLimitGb} GB`}
+                </Text>
+              </View>
+              {isLimitExceedingFree && freeDiskGb !== null ? (
+                <View style={styles.storageWarningBox}>
+                  <Ionicons name="warning-outline" size={16} color="#FDE68A" />
+                  <Text style={styles.storageWarningTxt}>
+                    {`Cảnh báo: Mức ${storageLimitGb} GB cao hơn dung lượng còn khả dụng trên máy (${formatGbCompact(freeDiskGb)} GB). Hãy giảm giới hạn hoặc giải phóng bộ nhớ.`}
+                  </Text>
+                </View>
+              ) : null}
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.horizontalChipsScroll}
+              >
+                {STORAGE_LIMIT_GB_OPTIONS.map((gb) => {
+                  const active = storageLimitGb === gb;
+                  return (
+                    <BouncyButton
+                      key={gb}
+                      activeOpacity={0.78}
+                      style={[styles.chipPill, active && styles.chipPillActive]}
+                      onPress={() => {
+                        if (freeDiskGb !== null && gb > freeDiskGb) {
+                          Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+                          showAppAlert(
+                            'Dung lượng khả dụng không đủ',
+                            `Bạn đang chọn giới hạn ${gb} GB nhưng bộ nhớ máy chỉ còn khả dụng ${formatGbCompact(freeDiskGb)} GB. Tải quá mức khả dụng có thể gây lỗi lưu phim.`,
+                            [
+                              { text: 'Hủy', style: 'cancel' },
+                              {
+                                text: `Vẫn đặt ${gb} GB`,
+                                style: 'destructive',
+                                onPress: () => updateOfflinePolicyAndEnforce({ offlineStorageLimitGb: gb }),
+                              },
+                            ]
+                          );
+                          return;
+                        }
+                        Haptics.selectionAsync();
+                        updateOfflinePolicyAndEnforce({ offlineStorageLimitGb: gb });
+                      }}
+                    >
+                      <Text style={[styles.chipPillTxt, active && styles.chipPillTxtActive]}>
+                        {gb} GB
+                      </Text>
+                    </BouncyButton>
+                  );
+                })}
+              </ScrollView>
+            </View>
+
+            <View style={styles.insetDivider} />
+            <View style={styles.groupedColumnRow}>
+              <View style={styles.switchRowInner}>
+                <View style={[styles.iosBadge, { backgroundColor: '#FF453A' }]}>
+                  <Ionicons name="trash-bin" size={15} color="#FFFFFF" />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.settingLabel}>Tự động xóa phim cũ theo thời gian</Text>
+                  <Text style={styles.settingDesc}>
+                    {settings.offlineAutoDeleteEnabled
+                      ? `Tự xóa phim đã tải sau ${autoDeleteDayLabel}`
+                      : 'Giữ lại phim ngoại tuyến không giới hạn thời gian'}
+                  </Text>
+                </View>
+                <Switch
+                  value={settings.offlineAutoDeleteEnabled}
+                  onValueChange={(v) => {
+                    Haptics.selectionAsync();
+                    updateOfflinePolicyAndEnforce({ offlineAutoDeleteEnabled: v });
+                  }}
+                  trackColor={{ false: 'rgba(255,255,255,0.2)', true: COLORS.accent }}
+                  thumbColor="#FFFFFF"
+                />
+              </View>
+              {settings.offlineAutoDeleteEnabled ? (
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={styles.horizontalChipsScroll}
+                >
+                  {AUTO_DELETE_DAY_OPTIONS.map((opt) => {
+                    const active = (settings.offlineAutoDeleteDays || 7) === opt.days;
+                    return (
+                      <BouncyButton
+                        key={opt.days}
+                        activeOpacity={0.78}
+                        style={[styles.chipPill, active && styles.chipPillActive]}
+                        onPress={() => {
+                          Haptics.selectionAsync();
+                          updateOfflinePolicyAndEnforce({ offlineAutoDeleteDays: opt.days });
+                        }}
+                      >
+                        <Text style={[styles.chipPillTxt, active && styles.chipPillTxtActive]}>
+                          {opt.label}
+                        </Text>
+                      </BouncyButton>
+                    );
+                  })}
+                </ScrollView>
+              ) : null}
+            </View>
+
+            <View style={styles.insetDivider} />
+            <View style={styles.groupedColumnRow}>
+              <View style={styles.rowHeaderTop}>
+                <View style={[styles.iosBadge, { backgroundColor: '#FF9F0A' }]}>
+                  <Ionicons name="time" size={15} color="#FFFFFF" />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.settingLabel}>Tự động dọn bộ nhớ đệm</Text>
+                  <Text style={styles.settingDesc}>
+                    {`Tự động xóa ảnh & dữ liệu sau ${cacheAutoDeleteDayLabel} không dùng để nhường chỗ cho nội dung mới`}
+                  </Text>
+                </View>
+                <Text style={styles.rightValuePill}>{cacheAutoDeleteDayLabel}</Text>
+              </View>
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.horizontalChipsScroll}
+              >
+                {IMAGE_CACHE_DAY_OPTIONS.map((opt) => {
+                  const active = (settings.imageCacheAutoDeleteDays || 3) === opt.days;
+                  return (
+                    <BouncyButton
+                      key={opt.days}
+                      activeOpacity={0.78}
+                      style={[styles.chipPill, active && styles.chipPillActive]}
+                      onPress={() => {
+                        Haptics.selectionAsync();
+                        void updateSetting('imageCacheAutoDeleteDays', opt.days);
+                        void setImageCacheAutoDeleteDays(opt.days);
+                        void setPageCacheAutoDeleteDays(opt.days);
+                      }}
+                    >
+                      <Text style={[styles.chipPillTxt, active && styles.chipPillTxtActive]}>
+                        {opt.label}
+                      </Text>
+                    </BouncyButton>
+                  );
+                })}
+              </ScrollView>
+            </View>
+          </CollapsibleSettingsGroup>
 
           <View style={styles.insetDivider} />
-          <IosSwitchRow
-            icon="cellular"
-            badgeColor="#F59E0B"
-            label="Tải bằng dữ liệu di động"
-            desc="Tắt để chỉ tải qua Wi-Fi và tiết kiệm dung lượng 4G/5G"
-            value={!settings.wifiOnlyDownload}
-            onChange={(allowCellular) => {
-              const nextWifiOnly = !allowCellular;
-              setOfflineRuntimePolicy({ wifiOnlyDownload: nextWifiOnly });
-              void updateSetting('wifiOnlyDownload', nextWifiOnly);
-              if (allowCellular) {
-                void resumeBackgroundQueueIfNeeded(true).catch(() => {});
-              }
-            }}
-          />
+          <CollapsibleSettingsGroup
+            icon="construct"
+            badgeColor="#6366F1"
+            title="Tùy chọn tải & phát nâng cao"
+            summary={storageAdvancedSummary}
+            expanded={storageAdvancedOpen}
+            onToggle={() => setStorageAdvancedOpen((v) => !v)}
+          >
+            <IosSwitchRow
+              icon="phone-portrait"
+              badgeColor="#14B8A6"
+              label="Ưu tiên phát từ máy khi có mạng"
+              desc="Dùng ngay bản ngoại tuyến đã tải để mở tức thì"
+              value={settings.preferOfflineWhenOnline}
+              onChange={(v) => void updateSetting('preferOfflineWhenOnline', v)}
+            />
 
-          <View style={styles.insetDivider} />
-          <IosSwitchRow
-            icon="speedometer"
-            badgeColor="#8B5CF6"
-            label="Ưu tiên băng thông khi đang xem"
-            desc="Giảm ~50% tốc độ tải khi đang phát trực tuyến để tránh giật hình; tự tăng tối đa khi phát từ máy"
-            value={settings.offlineThrottleWhileWatching}
-            onChange={(v) => {
-              setOfflineRuntimePolicy({ throttleWhileWatching: v });
-              void updateSetting('offlineThrottleWhileWatching', v);
-            }}
-          />
+            <View style={styles.insetDivider} />
+            <View style={styles.groupedColumnRow}>
+              <View style={styles.rowHeaderTop}>
+                <View style={[styles.iosBadge, { backgroundColor: '#6366F1' }]}>
+                  <Ionicons name="git-branch" size={16} color="#FFFFFF" />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.settingLabel}>Số luồng tải song song</Text>
+                  <Text style={styles.settingDesc}>Tăng tốc độ lưu phim ngoại tuyến</Text>
+                </View>
+                <Text style={styles.rightValuePill}>{settings.offlineDownloadConcurrency || 3} luồng</Text>
+              </View>
+              <View style={styles.segmentedControlRow}>
+                {THREAD_COUNT_OPTIONS.map((n) => {
+                  const active = (settings.offlineDownloadConcurrency || 3) === n;
+                  return (
+                    <BouncyButton
+                      key={n}
+                      activeOpacity={0.78}
+                      style={[styles.segmentOption, active && styles.segmentOptionActive]}
+                      onPress={() => {
+                        Haptics.selectionAsync();
+                        void updateSetting('offlineDownloadConcurrency', n);
+                      }}
+                    >
+                      <Text style={[styles.segmentOptionTxt, active && styles.segmentOptionTxtActive]}>
+                        {n}
+                      </Text>
+                    </BouncyButton>
+                  );
+                })}
+              </View>
+            </View>
+
+            <View style={styles.insetDivider} />
+            <IosSwitchRow
+              icon="shield-checkmark"
+              badgeColor="#10B981"
+              label="Chống treo & tự đổi liên kết tải chậm"
+              desc="Tự khởi động lại tiến trình khi tải bị đứng hoặc tốc độ thấp"
+              value={settings.offlineAntiStallEnabled}
+              onChange={(v) => updateOfflinePolicyAndEnforce({ offlineAntiStallEnabled: v })}
+            />
+
+            <View style={styles.insetDivider} />
+            <IosSwitchRow
+              icon="cellular"
+              badgeColor="#F59E0B"
+              label="Tải bằng dữ liệu di động"
+              desc="Tắt để chỉ tải qua Wi-Fi và tiết kiệm dung lượng 4G/5G"
+              value={!settings.wifiOnlyDownload}
+              onChange={(allowCellular) => {
+                const nextWifiOnly = !allowCellular;
+                setOfflineRuntimePolicy({ wifiOnlyDownload: nextWifiOnly });
+                void updateSetting('wifiOnlyDownload', nextWifiOnly);
+                if (allowCellular) {
+                  void resumeBackgroundQueueIfNeeded(true).catch(() => {});
+                }
+              }}
+            />
+
+            <View style={styles.insetDivider} />
+            <IosSwitchRow
+              icon="speedometer"
+              badgeColor="#8B5CF6"
+              label="Ưu tiên băng thông khi đang xem"
+              desc="Giảm ~50% tốc độ tải khi đang phát trực tuyến để tránh giật hình; tự tăng tối đa khi phát từ máy"
+              value={settings.offlineThrottleWhileWatching}
+              onChange={(v) => {
+                setOfflineRuntimePolicy({ throttleWhileWatching: v });
+                void updateSetting('offlineThrottleWhileWatching', v);
+              }}
+            />
+          </CollapsibleSettingsGroup>
         </GlassSurface>
 
         {/* Section 2.5: Notifications */}
-        <Text style={styles.sectionHeader}>THÔNG BÁO</Text>
+        <Text
+          style={styles.sectionHeader}
+          onLayout={(e) => handleSectionHeaderLayout('notifications', e.nativeEvent.layout.y)}
+        >
+          THÔNG BÁO
+        </Text>
         <GlassSurface variant="liquid" radius={40} intensity={28} style={styles.insetGroup}>
           <IosSwitchRow
             icon="cloud-done"
@@ -1443,33 +1658,84 @@ export function AccountSettingsScreen({
         </GlassSurface>
 
         {/* Section 3: Security, Proxy & TV Cast */}
-        <Text style={styles.sectionHeader}>BẢO MẬT &amp; KẾT NỐI</Text>
+        <Text
+          style={styles.sectionHeader}
+          onLayout={(e) => handleSectionHeaderLayout('security', e.nativeEvent.layout.y)}
+        >
+          BẢO MẬT &amp; KẾT NỐI
+        </Text>
         <GlassSurface variant="liquid" radius={40} intensity={28} style={styles.insetGroup}>
 
-          <IosSwitchRow
-            icon="scan"
-            badgeColor="#30D158"
-            label="Khóa bằng Face ID / Touch ID"
-            desc="Yêu cầu xác thực sinh trắc học khi mở ứng dụng"
-            value={settings.faceIdEnabled}
-            onChange={async (v) => {
-              if (!v) {
-                await updateSetting('faceIdEnabled', false);
-                return;
-              }
-              const res = await verifyBiometricsForEnable();
-              if (res.ok) {
-                Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-                await updateSetting('faceIdEnabled', true);
-              } else {
-                Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
-                showAppAlert(
-                  'Không thể bật khóa Face ID',
-                  res.reason || 'Vui lòng kiểm tra quyền Face ID hoặc mật mã trong Cài đặt iPhone.'
-                );
-              }
-            }}
-          />
+          <View style={styles.groupedColumnRow}>
+            <View style={styles.switchRowInner}>
+              <View style={[styles.iosBadge, { backgroundColor: '#30D158' }]}>
+                <Ionicons name="scan" size={15} color="#FFFFFF" />
+              </View>
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text style={styles.settingLabel}>Khóa bằng Face ID / Touch ID</Text>
+                <Text style={styles.settingDesc}>
+                  {settings.faceIdEnabled
+                    ? activeFaceIdTimeoutOpt.shortDesc
+                    : 'Yêu cầu xác thực sinh trắc học khi mở ứng dụng'}
+                </Text>
+              </View>
+              <Switch
+                value={settings.faceIdEnabled}
+                onValueChange={async (v) => {
+                  Haptics.selectionAsync();
+                  if (!v) {
+                    await updateSetting('faceIdEnabled', false);
+                    return;
+                  }
+                  const res = await verifyBiometricsForEnable();
+                  if (res.ok) {
+                    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+                    await updateSetting('faceIdEnabled', true);
+                  } else {
+                    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+                    showAppAlert(
+                      'Không thể bật khóa Face ID',
+                      res.reason || 'Vui lòng kiểm tra quyền Face ID hoặc mật mã trong Cài đặt iPhone.'
+                    );
+                  }
+                }}
+                trackColor={{ false: 'rgba(255,255,255,0.2)', true: COLORS.accent }}
+                thumbColor="#FFFFFF"
+              />
+            </View>
+            {settings.faceIdEnabled ? (
+              <>
+                <View style={styles.faceIdSubHeader}>
+                  <Text style={styles.faceIdSubLabel}>Hỏi lại sau khi rời ứng dụng</Text>
+                  <Text style={styles.rightValuePill}>{activeFaceIdTimeoutOpt.label}</Text>
+                </View>
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={styles.horizontalChipsScroll}
+                >
+                  {FACE_ID_TIMEOUT_OPTIONS.map((opt) => {
+                    const active = (settings.faceIdLockTimeoutSec ?? 600) === opt.sec;
+                    return (
+                      <BouncyButton
+                        key={String(opt.sec)}
+                        activeOpacity={0.78}
+                        style={[styles.chipPill, active && styles.chipPillActive]}
+                        onPress={() => {
+                          Haptics.selectionAsync();
+                          void updateSetting('faceIdLockTimeoutSec', opt.sec);
+                        }}
+                      >
+                        <Text style={[styles.chipPillTxt, active && styles.chipPillTxtActive]}>
+                          {opt.label}
+                        </Text>
+                      </BouncyButton>
+                    );
+                  })}
+                </ScrollView>
+              </>
+            ) : null}
+          </View>
 
           <View style={styles.insetDivider} />
           <BouncyButton
@@ -1536,324 +1802,357 @@ export function AccountSettingsScreen({
               />
             </View>
 
-            {!nativeProxyReady ? (
-              <View style={styles.proxyNoticeBanner}>
-                <Ionicons name="information-circle-outline" size={16} color="#FDE68A" />
-                <Text style={styles.proxyNoticeTxt}>
-                  Cần cài đặt bản ứng dụng iOS mới nhất để bật kết nối Proxy trực tiếp trên iPhone.
-                </Text>
-              </View>
-            ) : null}
-
-            <View style={styles.proxyModeRow}>
-              <BouncyButton
-                style={[
-                  styles.segmentOption,
-                  proxyCfg.mode === 'preset' && styles.segmentOptionActive,
-                ]}
-                onPress={() => {
-                  Haptics.selectionAsync();
-                  setProxyStatusMsg(null);
-                  void applyProxyOverride({ mode: 'preset' });
-                }}
-              >
-                <Text
-                  style={[
-                    styles.segmentOptionTxt,
-                    proxyCfg.mode === 'preset' && styles.segmentOptionTxtActive,
-                  ]}
-                >
-                  Máy chủ sẵn có
-                </Text>
-              </BouncyButton>
-              <BouncyButton
-                style={[
-                  styles.segmentOption,
-                  proxyCfg.mode === 'custom' && styles.segmentOptionActive,
-                ]}
-                onPress={async () => {
-                  Haptics.selectionAsync();
-                  setProxyStatusMsg(null);
-                  const validCustom = Boolean(
-                    normalizeCustomProxyInput(proxyCfg.customHost, proxyCfg.customPort)
-                  );
-                  if (proxyCfg.enabled && validCustom) {
-                    await applyProxyOverride({ mode: 'custom' });
-                  } else {
-                    if (proxyCfg.enabled && !validCustom) {
-                      await disableProxyAsync().catch(() => {});
-                    }
-                    setProxyConfig({ mode: 'custom', enabled: false });
-                  }
-                }}
-              >
-                <Text
-                  style={[
-                    styles.segmentOptionTxt,
-                    proxyCfg.mode === 'custom' && styles.segmentOptionTxtActive,
-                  ]}
-                >
-                  Proxy tự cấu hình
-                </Text>
-              </BouncyButton>
-
-              <BouncyButton
-                style={styles.reloadProxyIconBtn}
-                onPress={() => handleReloadPresets(true)}
-                disabled={reloadingPresets || applyingProxy}
-                activeOpacity={0.78}
-              >
-                {reloadingPresets ? (
-                  <ActivityIndicator size="small" color="#FFFFFF" />
-                ) : (
-                  <Ionicons name="refresh" size={16} color="#FFFFFF" />
-                )}
-              </BouncyButton>
-            </View>
-
-            {proxyCfg.mode === 'preset' ? (
-              <View style={styles.presetList}>
-                {proxyPresets.length === 0 ? (
-                  <View style={styles.presetEmptyBox}>
-                    <Text style={styles.presetEmptyTxt}>
-                      Chưa có máy chủ sẵn có nào. Nhấn làm mới hoặc chọn Proxy tự cấu hình.
-                    </Text>
-                  </View>
-                ) : (
-                  proxyPresets.map((preset) => {
-                    const selected = proxyCfg.presetId === preset.id;
-                    const probe = presetProbeMap[preset.id];
-                    return (
-                      <BouncyButton
-                        key={preset.id}
-                        bounciness="gentle"
-                        activeOpacity={0.85}
-                        style={[styles.presetCard, selected && styles.presetCardActive]}
-                        onPress={() => {
-                          Haptics.selectionAsync();
-                          setProxyStatusMsg(null);
-                          void applyProxyOverride({
-                            mode: 'preset',
-                            presetId: preset.id,
-                            presetName: preset.name,
-                          });
-                        }}
-                      >
-                        <View style={{ flex: 1, paddingRight: 8 }}>
-                          <Text style={styles.presetName} numberOfLines={1}>
-                            {preset.name}
-                          </Text>
-                          <Text style={styles.presetRegion} numberOfLines={1}>
-                            {preset.region}
-                          </Text>
-                        </View>
-                        <View style={styles.presetRightWrap}>
-                          {probe ? (
-                            <View
-                              style={[
-                                styles.presetLatencyPill,
-                                probe.status === 'testing'
-                                  ? styles.presetLatencyTesting
-                                  : probe.status === 'ok'
-                                  ? styles.presetLatencyOk
-                                  : probe.status === 'timeout'
-                                  ? styles.presetLatencyTimeout
-                                  : styles.presetLatencyErr,
-                              ]}
-                            >
-                              {probe.status === 'testing' ? (
-                                <>
-                                  <ActivityIndicator
-                                    size="small"
-                                    color="#93C5FD"
-                                    style={styles.presetLatencySpinner}
-                                  />
-                                  <Text style={[styles.presetLatencyTxt, { color: '#BFDBFE' }]}>
-                                    Đang đo
-                                  </Text>
-                                </>
-                              ) : probe.status === 'ok' ? (
-                                <>
-                                  <View
-                                    style={[
-                                      styles.presetLatencyDot,
-                                      { backgroundColor: '#30D158' },
-                                    ]}
-                                  />
-                                  <Text style={[styles.presetLatencyTxt, { color: '#4ADE80' }]}>
-                                    {probe.latencyMs} ms
-                                  </Text>
-                                </>
-                              ) : probe.status === 'timeout' ? (
-                                <>
-                                  <View
-                                    style={[
-                                      styles.presetLatencyDot,
-                                      { backgroundColor: '#F59E0B' },
-                                    ]}
-                                  />
-                                  <Text style={[styles.presetLatencyTxt, { color: '#FDE68A' }]}>
-                                    Quá 3s
-                                  </Text>
-                                </>
-                              ) : (
-                                <>
-                                  <View
-                                    style={[
-                                      styles.presetLatencyDot,
-                                      { backgroundColor: '#EF4444' },
-                                    ]}
-                                  />
-                                  <Text style={[styles.presetLatencyTxt, { color: '#FCA5A5' }]}>
-                                    Lỗi
-                                  </Text>
-                                </>
-                              )}
-                            </View>
-                          ) : null}
-                          <Ionicons
-                            name={selected ? 'checkmark-circle' : 'ellipse-outline'}
-                            size={20}
-                            color={selected ? COLORS.accent : COLORS.muted}
-                          />
-                        </View>
-                      </BouncyButton>
-                    );
-                  })
-                )}
-              </View>
-            ) : (
-              <View style={styles.customProxyForm}>
-                <View style={styles.customRowPair}>
-                  <View style={{ flex: 2 }}>
-                    <Text style={styles.inputLabel}>Địa chỉ IP / Host</Text>
-                    <TextInput
-                      style={styles.proxyInput}
-                      value={proxyCfg.customHost}
-                      onChangeText={(txt) =>
-                        setProxyConfig({ customHost: txt.trim(), enabled: false })
-                      }
-                      placeholder="Ví dụ: 203.0.113.10"
-                      placeholderTextColor="rgba(255,255,255,0.36)"
-                      autoCapitalize="none"
-                      autoCorrect={false}
-                    />
-                  </View>
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.inputLabel}>Cổng (Port)</Text>
-                    <TextInput
-                      style={styles.proxyInput}
-                      value={proxyCfg.customPort}
-                      onChangeText={(txt) =>
-                        setProxyConfig({
-                          customPort: txt.replace(/[^0-9]/g, ''),
-                          enabled: false,
-                        })
-                      }
-                      placeholder="8080"
-                      placeholderTextColor="rgba(255,255,255,0.36)"
-                      keyboardType="number-pad"
-                      maxLength={5}
-                    />
-                  </View>
-                </View>
-
-                <View style={styles.customRowPair}>
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.inputLabel}>Tài khoản (TK)</Text>
-                    <TextInput
-                      style={styles.proxyInput}
-                      value={proxyCfg.customUsername}
-                      onChangeText={(txt) =>
-                        setProxyConfig({ customUsername: txt, enabled: false })
-                      }
-                      placeholder="Không bắt buộc"
-                      placeholderTextColor="rgba(255,255,255,0.36)"
-                      autoCapitalize="none"
-                      autoCorrect={false}
-                    />
-                  </View>
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.inputLabel}>Mật khẩu (MK)</Text>
-                    <View style={styles.passwordInputWrap}>
-                      <TextInput
-                        style={styles.passwordInputField}
-                        value={proxyCfg.customPassword}
-                        onChangeText={(txt) =>
-                          setProxyConfig({ customPassword: txt, enabled: false })
-                        }
-                        placeholder="Không bắt buộc"
-                        placeholderTextColor="rgba(255,255,255,0.36)"
-                        secureTextEntry={!showProxyPass}
-                        autoCapitalize="none"
-                        autoCorrect={false}
-                      />
-                      <BouncyButton
-                        onPress={() => setShowProxyPass((v) => !v)}
-                        hitSlop={8}
-                        style={{ paddingLeft: 6 }}
-                      >
-                        <Ionicons
-                          name={showProxyPass ? 'eye-outline' : 'eye-off-outline'}
-                          size={17}
-                          color={COLORS.muted}
-                        />
-                      </BouncyButton>
-                    </View>
-                  </View>
-                </View>
-              </View>
-            )}
-
-            <View style={styles.proxyFooterRow}>
+            {!proxyCfg.enabled ? (
               <BouncyButton
                 bounciness="gentle"
-                style={styles.testProxyBtn}
-                onPress={handleTestProxyConnection}
-                disabled={testingProxy}
+                activeOpacity={0.78}
+                style={styles.proxySubToggleRow}
+                onPress={() => {
+                  Haptics.selectionAsync();
+                  setProxyConfigOpen((v) => !v);
+                }}
               >
-                {testingProxy ? (
-                  <>
-                    <ActivityIndicator size="small" color="#FFFFFF" />
-                    <Text style={styles.testProxyBtnTxt}>Đang kiểm tra...</Text>
-                  </>
-                ) : (
-                  <>
-                    <Ionicons name="pulse-outline" size={16} color="#FFFFFF" />
-                    <Text style={styles.testProxyBtnTxt}>Kiểm tra kết nối</Text>
-                  </>
-                )}
-              </BouncyButton>
-
-              {proxyStatusMsg ? (
-                <View
-                  style={[
-                    styles.proxyStatusPill,
-                    proxyStatusMsg.ok ? styles.proxyStatusOk : styles.proxyStatusErr,
-                  ]}
-                >
-                  <Ionicons
-                    name={proxyStatusMsg.ok ? 'checkmark-circle' : 'alert-circle'}
-                    size={14}
-                    color={proxyStatusMsg.ok ? '#30D158' : '#FCA5A5'}
-                  />
-                  <Text
-                    style={[
-                      styles.proxyStatusTxt,
-                      { color: proxyStatusMsg.ok ? '#D8FFE2' : '#FECACA' },
-                    ]}
-                    numberOfLines={2}
-                  >
-                    {proxyStatusMsg.text}
+                <View style={{ flex: 1, paddingRight: 8 }}>
+                  <Text style={styles.proxySubToggleTitle}>Cấu hình máy chủ Proxy</Text>
+                  <Text style={styles.proxySubToggleSummary} numberOfLines={1}>
+                    {proxyConfigSummary}
                   </Text>
                 </View>
-              ) : null}
-            </View>
+                <Ionicons
+                  name={proxyConfigOpen ? 'chevron-up' : 'chevron-down'}
+                  size={16}
+                  color="rgba(255,255,255,0.52)"
+                />
+              </BouncyButton>
+            ) : null}
+
+            {proxyConfigOpen || proxyCfg.enabled ? (
+              <>
+                {!nativeProxyReady ? (
+                  <View style={styles.proxyNoticeBanner}>
+                    <Ionicons name="information-circle-outline" size={16} color="#FDE68A" />
+                    <Text style={styles.proxyNoticeTxt}>
+                      Cần cài đặt bản ứng dụng iOS mới nhất để bật kết nối Proxy trực tiếp trên iPhone.
+                    </Text>
+                  </View>
+                ) : null}
+
+                <View style={styles.proxyModeRow}>
+                  <BouncyButton
+                    style={[
+                      styles.segmentOption,
+                      proxyCfg.mode === 'preset' && styles.segmentOptionActive,
+                    ]}
+                    onPress={() => {
+                      Haptics.selectionAsync();
+                      setProxyStatusMsg(null);
+                      void applyProxyOverride({ mode: 'preset' });
+                    }}
+                  >
+                    <Text
+                      style={[
+                        styles.segmentOptionTxt,
+                        proxyCfg.mode === 'preset' && styles.segmentOptionTxtActive,
+                      ]}
+                    >
+                      Máy chủ sẵn có
+                    </Text>
+                  </BouncyButton>
+                  <BouncyButton
+                    style={[
+                      styles.segmentOption,
+                      proxyCfg.mode === 'custom' && styles.segmentOptionActive,
+                    ]}
+                    onPress={async () => {
+                      Haptics.selectionAsync();
+                      setProxyStatusMsg(null);
+                      const validCustom = Boolean(
+                        normalizeCustomProxyInput(proxyCfg.customHost, proxyCfg.customPort)
+                      );
+                      if (proxyCfg.enabled && validCustom) {
+                        await applyProxyOverride({ mode: 'custom' });
+                      } else {
+                        if (proxyCfg.enabled && !validCustom) {
+                          await disableProxyAsync().catch(() => {});
+                        }
+                        setProxyConfig({ mode: 'custom', enabled: false });
+                      }
+                    }}
+                  >
+                    <Text
+                      style={[
+                        styles.segmentOptionTxt,
+                        proxyCfg.mode === 'custom' && styles.segmentOptionTxtActive,
+                      ]}
+                    >
+                      Proxy tự cấu hình
+                    </Text>
+                  </BouncyButton>
+
+                  <BouncyButton
+                    style={styles.reloadProxyIconBtn}
+                    onPress={() => handleReloadPresets(true)}
+                    disabled={reloadingPresets || applyingProxy}
+                    activeOpacity={0.78}
+                  >
+                    {reloadingPresets ? (
+                      <ActivityIndicator size="small" color="#FFFFFF" />
+                    ) : (
+                      <Ionicons name="refresh" size={16} color="#FFFFFF" />
+                    )}
+                  </BouncyButton>
+                </View>
+
+                {proxyCfg.mode === 'preset' ? (
+                  <View style={styles.presetList}>
+                    {proxyPresets.length === 0 ? (
+                      <View style={styles.presetEmptyBox}>
+                        <Text style={styles.presetEmptyTxt}>
+                          Chưa có máy chủ sẵn có nào. Nhấn làm mới hoặc chọn Proxy tự cấu hình.
+                        </Text>
+                      </View>
+                    ) : (
+                      proxyPresets.map((preset) => {
+                        const selected = proxyCfg.presetId === preset.id;
+                        const probe = presetProbeMap[preset.id];
+                        return (
+                          <BouncyButton
+                            key={preset.id}
+                            bounciness="gentle"
+                            activeOpacity={0.85}
+                            style={[styles.presetCard, selected && styles.presetCardActive]}
+                            onPress={() => {
+                              Haptics.selectionAsync();
+                              setProxyStatusMsg(null);
+                              void applyProxyOverride({
+                                mode: 'preset',
+                                presetId: preset.id,
+                                presetName: preset.name,
+                              });
+                            }}
+                          >
+                            <View style={{ flex: 1, paddingRight: 8 }}>
+                              <Text style={styles.presetName} numberOfLines={1}>
+                                {preset.name}
+                              </Text>
+                              <Text style={styles.presetRegion} numberOfLines={1}>
+                                {preset.region}
+                              </Text>
+                            </View>
+                            <View style={styles.presetRightWrap}>
+                              {probe ? (
+                                <View
+                                  style={[
+                                    styles.presetLatencyPill,
+                                    probe.status === 'testing'
+                                      ? styles.presetLatencyTesting
+                                      : probe.status === 'ok'
+                                      ? styles.presetLatencyOk
+                                      : probe.status === 'timeout'
+                                      ? styles.presetLatencyTimeout
+                                      : styles.presetLatencyErr,
+                                  ]}
+                                >
+                                  {probe.status === 'testing' ? (
+                                    <>
+                                      <ActivityIndicator
+                                        size="small"
+                                        color="#93C5FD"
+                                        style={styles.presetLatencySpinner}
+                                      />
+                                      <Text style={[styles.presetLatencyTxt, { color: '#BFDBFE' }]}>
+                                        Đang đo
+                                      </Text>
+                                    </>
+                                  ) : probe.status === 'ok' ? (
+                                    <>
+                                      <View
+                                        style={[
+                                          styles.presetLatencyDot,
+                                          { backgroundColor: '#30D158' },
+                                        ]}
+                                      />
+                                      <Text style={[styles.presetLatencyTxt, { color: '#4ADE80' }]}>
+                                        {probe.latencyMs} ms
+                                      </Text>
+                                    </>
+                                  ) : probe.status === 'timeout' ? (
+                                    <>
+                                      <View
+                                        style={[
+                                          styles.presetLatencyDot,
+                                          { backgroundColor: '#F59E0B' },
+                                        ]}
+                                      />
+                                      <Text style={[styles.presetLatencyTxt, { color: '#FDE68A' }]}>
+                                        Quá 3s
+                                      </Text>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <View
+                                        style={[
+                                          styles.presetLatencyDot,
+                                          { backgroundColor: '#EF4444' },
+                                        ]}
+                                      />
+                                      <Text style={[styles.presetLatencyTxt, { color: '#FCA5A5' }]}>
+                                        Lỗi
+                                      </Text>
+                                    </>
+                                  )}
+                                </View>
+                              ) : null}
+                              <Ionicons
+                                name={selected ? 'checkmark-circle' : 'ellipse-outline'}
+                                size={20}
+                                color={selected ? COLORS.accent : COLORS.muted}
+                              />
+                            </View>
+                          </BouncyButton>
+                        );
+                      })
+                    )}
+                  </View>
+                ) : (
+                  <View style={styles.customProxyForm}>
+                    <View style={styles.customRowPair}>
+                      <View style={{ flex: 2 }}>
+                        <Text style={styles.inputLabel}>Địa chỉ IP / Host</Text>
+                        <TextInput
+                          style={styles.proxyInput}
+                          value={proxyCfg.customHost}
+                          onChangeText={(txt) =>
+                            setProxyConfig({ customHost: txt.trim(), enabled: false })
+                          }
+                          placeholder="Ví dụ: 203.0.113.10"
+                          placeholderTextColor="rgba(255,255,255,0.36)"
+                          autoCapitalize="none"
+                          autoCorrect={false}
+                        />
+                      </View>
+                      <View style={{ flex: 1 }}>
+                        <Text style={styles.inputLabel}>Cổng (Port)</Text>
+                        <TextInput
+                          style={styles.proxyInput}
+                          value={proxyCfg.customPort}
+                          onChangeText={(txt) =>
+                            setProxyConfig({
+                              customPort: txt.replace(/[^0-9]/g, ''),
+                              enabled: false,
+                            })
+                          }
+                          placeholder="8080"
+                          placeholderTextColor="rgba(255,255,255,0.36)"
+                          keyboardType="number-pad"
+                          maxLength={5}
+                        />
+                      </View>
+                    </View>
+
+                    <View style={styles.customRowPair}>
+                      <View style={{ flex: 1 }}>
+                        <Text style={styles.inputLabel}>Tài khoản (TK)</Text>
+                        <TextInput
+                          style={styles.proxyInput}
+                          value={proxyCfg.customUsername}
+                          onChangeText={(txt) =>
+                            setProxyConfig({ customUsername: txt, enabled: false })
+                          }
+                          placeholder="Không bắt buộc"
+                          placeholderTextColor="rgba(255,255,255,0.36)"
+                          autoCapitalize="none"
+                          autoCorrect={false}
+                        />
+                      </View>
+                      <View style={{ flex: 1 }}>
+                        <Text style={styles.inputLabel}>Mật khẩu (MK)</Text>
+                        <View style={styles.passwordInputWrap}>
+                          <TextInput
+                            style={styles.passwordInputField}
+                            value={proxyCfg.customPassword}
+                            onChangeText={(txt) =>
+                              setProxyConfig({ customPassword: txt, enabled: false })
+                            }
+                            placeholder="Không bắt buộc"
+                            placeholderTextColor="rgba(255,255,255,0.36)"
+                            secureTextEntry={!showProxyPass}
+                            autoCapitalize="none"
+                            autoCorrect={false}
+                          />
+                          <BouncyButton
+                            onPress={() => setShowProxyPass((v) => !v)}
+                            hitSlop={8}
+                            style={{ paddingLeft: 6 }}
+                          >
+                            <Ionicons
+                              name={showProxyPass ? 'eye-outline' : 'eye-off-outline'}
+                              size={17}
+                              color={COLORS.muted}
+                            />
+                          </BouncyButton>
+                        </View>
+                      </View>
+                    </View>
+                  </View>
+                )}
+
+                <View style={styles.proxyFooterRow}>
+                  <BouncyButton
+                    bounciness="gentle"
+                    style={styles.testProxyBtn}
+                    onPress={handleTestProxyConnection}
+                    disabled={testingProxy}
+                  >
+                    {testingProxy ? (
+                      <>
+                        <ActivityIndicator size="small" color="#FFFFFF" />
+                        <Text style={styles.testProxyBtnTxt}>Đang kiểm tra...</Text>
+                      </>
+                    ) : (
+                      <>
+                        <Ionicons name="pulse-outline" size={16} color="#FFFFFF" />
+                        <Text style={styles.testProxyBtnTxt}>Kiểm tra kết nối</Text>
+                      </>
+                    )}
+                  </BouncyButton>
+
+                  {proxyStatusMsg ? (
+                    <View
+                      style={[
+                        styles.proxyStatusPill,
+                        proxyStatusMsg.ok ? styles.proxyStatusOk : styles.proxyStatusErr,
+                      ]}
+                    >
+                      <Ionicons
+                        name={proxyStatusMsg.ok ? 'checkmark-circle' : 'alert-circle'}
+                        size={14}
+                        color={proxyStatusMsg.ok ? '#30D158' : '#FCA5A5'}
+                      />
+                      <Text
+                        style={[
+                          styles.proxyStatusTxt,
+                          { color: proxyStatusMsg.ok ? '#D8FFE2' : '#FECACA' },
+                        ]}
+                        numberOfLines={2}
+                      >
+                        {proxyStatusMsg.text}
+                      </Text>
+                    </View>
+                  ) : null}
+                </View>
+              </>
+            ) : null}
           </View>
         </GlassSurface>
 
         {/* Section 4: App & Updates */}
-        <Text style={styles.sectionHeader}>ỨNG DỤNG &amp; CẬP NHẬT</Text>
+        <Text
+          style={styles.sectionHeader}
+          onLayout={(e) => handleSectionHeaderLayout('app', e.nativeEvent.layout.y)}
+        >
+          ỨNG DỤNG &amp; CẬP NHẬT
+        </Text>
         <GlassSurface variant="liquid" radius={40} intensity={28} style={styles.insetGroup}>
 
           <View style={styles.navRow}>
@@ -2030,6 +2329,59 @@ export function AccountSettingsScreen({
   );
 }
 
+function CollapsibleSettingsGroup({
+  icon,
+  badgeColor,
+  title,
+  summary,
+  expanded,
+  onToggle,
+  children,
+}: {
+  icon: keyof typeof Ionicons.glyphMap;
+  badgeColor: string;
+  title: string;
+  summary: string;
+  expanded: boolean;
+  onToggle: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <View>
+      <BouncyButton
+        bounciness="gentle"
+        activeOpacity={0.78}
+        style={styles.navRow}
+        onPress={() => {
+          Haptics.selectionAsync();
+          onToggle();
+        }}
+      >
+        <View style={[styles.iosBadge, { backgroundColor: badgeColor }]}>
+          <Ionicons name={icon} size={15} color="#FFFFFF" />
+        </View>
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <Text style={styles.settingLabel}>{title}</Text>
+          <Text style={styles.settingDesc} numberOfLines={1}>
+            {summary}
+          </Text>
+        </View>
+        <Ionicons
+          name={expanded ? 'chevron-up' : 'chevron-down'}
+          size={17}
+          color="rgba(255,255,255,0.48)"
+        />
+      </BouncyButton>
+      {expanded ? (
+        <View style={styles.collapsibleInnerWrap}>
+          <View style={styles.insetDivider} />
+          {children}
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
 function IosSwitchRow({
   icon,
   badgeColor,
@@ -2094,11 +2446,58 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  navTitleCenter: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 8,
+  },
   navTitle: {
     color: '#FFFFFF',
-    fontSize: 18,
+    fontSize: 17,
     fontWeight: '800',
     letterSpacing: -0.2,
+    textAlign: 'center',
+  },
+  collapsibleInnerWrap: {
+    backgroundColor: 'rgba(255, 255, 255, 0.025)',
+    borderRadius: 20,
+    marginHorizontal: 4,
+    marginBottom: 4,
+  },
+  faceIdSubHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginLeft: 42,
+    gap: 8,
+  },
+  faceIdSubLabel: {
+    color: 'rgba(255,255,255,0.68)',
+    fontSize: 12.5,
+    fontWeight: '600',
+  },
+  proxySubToggleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginLeft: 42,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: 12,
+    backgroundColor: 'rgba(255, 255, 255, 0.055)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.08)',
+  },
+  proxySubToggleTitle: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  proxySubToggleSummary: {
+    color: 'rgba(255,255,255,0.52)',
+    fontSize: 11.5,
+    marginTop: 1,
   },
   navRightSpacer: {
     width: 36,
