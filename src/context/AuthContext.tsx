@@ -334,7 +334,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         backgroundedAtRef.current = 0;
 
         if (bgAt > 0 && settingsRef.current.faceIdEnabled && userRef.current) {
-          const timeoutSec = settingsRef.current.faceIdLockTimeoutSec ?? 600;
+          const timeoutSec = settingsRef.current.faceIdLockTimeoutSec ?? -1;
           if (timeoutSec === -1) {
             return;
           }

@@ -2,6 +2,7 @@ import * as FileSystem from 'expo-file-system/legacy';
 import { API_BASE_URL } from '../constants/config';
 import { getApiAuthToken } from './api';
 import { encodeSubtitlePathUrl, parseVttCues } from './subtitleService';
+import { normalizeIndexFallbackStreamUrl } from './trailerService';
 
 export interface ShortClipItem {
   id: string;
@@ -102,7 +103,7 @@ function normalizeShortItem(raw: any): ShortClipItem | null {
   if (!raw || typeof raw !== 'object') return null;
 
   const fileKey = String(raw.fileKey ?? raw.server_file_key ?? '').trim();
-  const videoUrl = String(raw.videoUrl ?? raw.video_url ?? '').trim();
+  const videoUrl = normalizeIndexFallbackStreamUrl(String(raw.videoUrl ?? raw.video_url ?? ''));
   if (!fileKey || !videoUrl) return null;
 
   const clipDurationSec = Math.max(

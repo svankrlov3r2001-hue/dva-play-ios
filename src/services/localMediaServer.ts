@@ -28,6 +28,7 @@ interface DvaNativeMediaServerBridge {
     body: string,
     url: string
   ) => boolean;
+  dvaSyncSmartReminders?: (payloadJson: string) => boolean;
   dvaClearPipSubtitleCaches?: () => number;
   dvaClearNativeCaches?: () => Promise<number>;
 }
@@ -373,6 +374,18 @@ export function scheduleNativeUpdateReminder(
         String(url || '')
       )
     );
+  } catch {
+    return false;
+  }
+}
+
+export function syncNativeSmartReminders(payloadJson: string): boolean {
+  const bridge = getNativeMediaBridge();
+  if (!bridge || typeof bridge.dvaSyncSmartReminders !== 'function') {
+    return false;
+  }
+  try {
+    return Boolean(bridge.dvaSyncSmartReminders(String(payloadJson || '')));
   } catch {
     return false;
   }

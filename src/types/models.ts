@@ -469,6 +469,8 @@ export interface AppSettings {
   offlineThrottleWhileWatching: boolean;
   offlineDownloadNotifyEnabled: boolean;
   movieNotificationsEnabled: boolean;
+  smartPushRemindersEnabled: boolean;
+  v1082DefaultsMigrated?: boolean;
   // General player settings (ported from setting_ST)
   autoOptimalServer: boolean;
   autoDubNext: boolean;

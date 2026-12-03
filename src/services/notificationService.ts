@@ -1,6 +1,8 @@
 import { AppState } from 'react-native';
 import { API_BASE_URL } from '../constants/config';
-import { OfflineDownloadItem } from '../types/models';
+import { HomeSection, MovieItem, OfflineDownloadItem } from '../types/models';
+import { getOfflineDownloadsSnapshot } from './downloadService';
+import { getCachedImageUriSync } from './imageCacheService';
 import {
   configureNativeMovieNotifications,
   consumeNativePendingNotificationTap,
@@ -12,15 +14,19 @@ import {
   postNativeLocalNotification,
   requestNativeNotificationPermission,
   scheduleNativeUpdateReminder,
+  syncNativeSmartReminders,
 } from './localMediaServer';
+import { getCachedPageSync } from './pageCacheService';
 
 export const NOTIFICATIONS_API_URL = `${API_BASE_URL}/notifications.php`;
 
 export interface NotificationTapPayload {
-  kind: 'download' | 'movie' | 'test' | 'update' | 'info';
+  kind: 'download' | 'movie' | 'test' | 'update' | 'info' | 'smart_new' | 'smart_resume';
   videosId: number;
   title: string;
   url: string;
+  streamCode?: string;
+  resumeSec?: number;
 }
 
 interface ServerMovieNotificationItem {
@@ -228,7 +234,9 @@ export function consumePendingNotificationTap(): NotificationTapPayload | null {
       parsed?.kind === 'download' ||
       parsed?.kind === 'movie' ||
       parsed?.kind === 'test' ||
-      parsed?.kind === 'update'
+      parsed?.kind === 'update' ||
+      parsed?.kind === 'smart_new' ||
+      parsed?.kind === 'smart_resume'
         ? parsed.kind
         : 'info';
     return {
@@ -236,6 +244,8 @@ export function consumePendingNotificationTap(): NotificationTapPayload | null {
       videosId: Math.max(0, Math.trunc(Number(parsed?.videosId) || 0)),
       title: String(parsed?.title || ''),
       url: String(parsed?.url || ''),
+      streamCode: String(parsed?.streamCode || ''),
+      resumeSec: Math.max(0, Number(parsed?.resumeSec) || 0),
     };
   } catch {
     return null;
@@ -254,4 +264,379 @@ export function syncDeferredUpdateNotificationReminder(opts: {
     opts.changelog || '',
     opts.url || ''
   );
+}
+
+const SMART_NEW_DELAY_MINUTES = [10, 20, 30, 60, 120];
+const SMART_RESUME_DELAY_MINUTES = [60, 120, 180, 240, 300];
+const MIN_SMART_SEPARATION_MINUTES = 30;
+
+let smartRerollTimer: ReturnType<typeof setTimeout> | null = null;
+let lastPickedNewMovieIds: number[] = [];
+let lastPickedResumeMovieIds: number[] = [];
+let lastSmartOfflineSnapshot: OfflineDownloadItem[] = [];
+
+function clearSmartRerollTimer(): void {
+  if (smartRerollTimer) {
+    clearTimeout(smartRerollTimer);
+    smartRerollTimer = null;
+  }
+}
+
+function shuffleCopy<T>(list: readonly T[]): T[] {
+  const arr = [...list];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+function pickRandomMoviesAvoidingRecent<T extends { videosId: number }>(
+  pool: T[],
+  count: number,
+  recentIds: number[]
+): T[] {
+  if (pool.length <= count) {
+    return shuffleCopy(pool).slice(0, count);
+  }
+  const recentSet = new Set(recentIds);
+  const fresh = shuffleCopy(pool.filter((item) => !recentSet.has(item.videosId)));
+  const picked = fresh.slice(0, count);
+  if (picked.length < count) {
+    const pickedSet = new Set(picked.map((p) => p.videosId));
+    const fallback = shuffleCopy(pool.filter((item) => !pickedSet.has(item.videosId)));
+    for (const item of fallback) {
+      if (picked.length >= count) break;
+      picked.push(item);
+    }
+  }
+  return picked;
+}
+
+function formatResumeClock(totalSec: number): string {
+  const safe = Math.max(0, Math.floor(totalSec));
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  if (hrs > 0) {
+    return `${pad2(hrs)}:${pad2(mins)}:${pad2(secs)}`;
+  }
+  return `${pad2(mins)}:${pad2(secs)}`;
+}
+
+function resolveNotificationPosterUri(remoteOrLocal?: string): string {
+  const raw = String(remoteOrLocal || '').trim();
+  if (!raw) return '';
+  if (raw.startsWith('file://')) return raw;
+  return getCachedImageUriSync(raw);
+}
+
+interface SmartNewCandidate {
+  videosId: number;
+  title: string;
+  description: string;
+  imageUrl: string;
+}
+
+interface SmartResumeCandidate {
+  videosId: number;
+  title: string;
+  streamCode: string;
+  resumeSec: number;
+  isTvSeries: boolean;
+  episodeLabel: string;
+  imageUrl: string;
+}
+
+function collectLatestMoviesPool(limit = 20): SmartNewCandidate[] {
+  const homeCache = getCachedPageSync<{
+    hero?: MovieItem[];
+    sections?: HomeSection[];
+  }>('home:home:all');
+  if (!homeCache?.data) return [];
+
+  const seen = new Set<number>();
+  const out: SmartNewCandidate[] = [];
+  const pushMovie = (m: MovieItem | undefined) => {
+    if (!m || !m.videos_id || seen.has(m.videos_id)) return;
+    const st = String(m.server_episode_status || '').trim().toLowerCase();
+    if (st === 'upcoming' || st === 'stopped') return;
+    seen.add(m.videos_id);
+    const title = String(m.title_primary || m.title || '').trim();
+    if (!title) return;
+    const desc = String(m.description || '').replace(/\s+/g, ' ').trim();
+    const img = resolveNotificationPosterUri(m.poster_url || m.thumbnail_url || m.thumb_url);
+    out.push({
+      videosId: m.videos_id,
+      title,
+      description: desc,
+      imageUrl: img,
+    });
+  };
+
+  for (const h of homeCache.data.hero || []) {
+    pushMovie(h);
+    if (out.length >= limit) return out;
+  }
+  for (const sec of homeCache.data.sections || []) {
+    if (sec.id === 'watched') continue;
+    for (const item of sec.items || []) {
+      pushMovie(item);
+      if (out.length >= limit) return out;
+    }
+    for (const row of sec.hub_rows || []) {
+      for (const item of row.items || []) {
+        pushMovie(item);
+        if (out.length >= limit) return out;
+      }
+    }
+  }
+  return out;
+}
+
+function extractEpisodeLabel(raw?: string): string {
+  const clean = String(raw || '').trim();
+  const match = clean.match(/(Tập\s*\d+)/i);
+  if (match) return match[1].replace(/\s+/g, ' ');
+  return '';
+}
+
+function collectResumeWatchingPool(offlineItems: OfflineDownloadItem[]): SmartResumeCandidate[] {
+  const byVideoId = new Map<number, SmartResumeCandidate>();
+
+  const upsertOnlineMovie = (m: MovieItem | undefined) => {
+    if (!m || !m.videos_id) return;
+    const resumeSec = Math.floor(Number(m.resume_seconds || 0));
+    const pct = Number(m.progress_percent || 0);
+    const streamCode = String(m.stream_code || '').trim();
+    if (resumeSec < 60 || pct >= 95 || !streamCode) return;
+
+    const title = String(m.title_primary || m.title || '').trim();
+    if (!title) return;
+    const isTv = Number(m.is_tvseries) === 1;
+    const epLabel = isTv
+      ? extractEpisodeLabel(m.viewed_info || m.episode_badge || m.server_episode_label) || 'Tập đang xem'
+      : '';
+    const img = resolveNotificationPosterUri(m.poster_url || m.thumbnail_url || m.thumb_url);
+    if (!byVideoId.has(m.videos_id)) {
+      byVideoId.set(m.videos_id, {
+        videosId: m.videos_id,
+        title,
+        streamCode,
+        resumeSec,
+        isTvSeries: isTv,
+        episodeLabel: epLabel,
+        imageUrl: img,
+      });
+    }
+  };
+
+  const homeCache = getCachedPageSync<{ sections?: HomeSection[] }>('home:home:all');
+  const watchedSection = homeCache?.data?.sections?.find((s) => s.id === 'watched');
+  for (const item of watchedSection?.items || []) {
+    upsertOnlineMovie(item);
+  }
+
+  const libCache = getCachedPageSync<{ watched?: MovieItem[] }>('library:main');
+  for (const item of libCache?.data?.watched || []) {
+    upsertOnlineMovie(item);
+  }
+
+  const completedOffline = (offlineItems.length > 0 ? offlineItems : getOfflineDownloadsSnapshot())
+    .filter((it) => it.status === 'completed' && (it.resume_sec || 0) >= 60 && it.videos_id > 0)
+    .sort((a, b) => (b.resume_updated_at || 0) - (a.resume_updated_at || 0));
+
+  for (const off of completedOffline) {
+    const resumeSec = Math.floor(Number(off.resume_sec || 0));
+    const durSec = Math.floor(Number(off.duration_sec || 0));
+    const pct = durSec > 0 ? (resumeSec / durSec) * 100 : 0;
+    if (pct >= 95) continue;
+
+    const existing = byVideoId.get(off.videos_id);
+    if (existing && existing.resumeSec >= resumeSec) continue;
+
+    const epLabel = off.episode_title
+      ? extractEpisodeLabel(off.episode_title) || off.episode_title.trim()
+      : off.episode_number && off.episode_number > 0
+        ? `Tập ${off.episode_number}`
+        : '';
+    const img = resolveNotificationPosterUri(
+      off.local_poster_uri || off.poster_url || off.thumbnail_url
+    );
+    byVideoId.set(off.videos_id, {
+      videosId: off.videos_id,
+      title: String(off.title || '').trim(),
+      streamCode: String(off.stream_code || '').trim(),
+      resumeSec,
+      isTvSeries: Boolean(epLabel),
+      episodeLabel: epLabel,
+      imageUrl: img || existing?.imageUrl || '',
+    });
+  }
+
+  return Array.from(byVideoId.values());
+}
+
+function buildNewMovieNotificationText(candidate: SmartNewCandidate, variantIdx: number): string {
+  if (candidate.description) {
+    const prefixes = ['', 'Mới cập nhật • ', 'Đáng xem hôm nay • '];
+    const prefix = prefixes[variantIdx % prefixes.length];
+    return `${prefix}${candidate.description}`;
+  }
+  return 'Phim mới vừa cập nhật trên Đặng Việt Anh — Chạm để khám phá ngay!';
+}
+
+function buildResumeNotificationCopy(
+  candidate: SmartResumeCandidate,
+  variantIdx: number
+): { title: string; body: string } {
+  const clock = formatResumeClock(candidate.resumeSec);
+  const title = `Tiếp tục xem • ${candidate.title}`;
+  if (candidate.isTvSeries && candidate.episodeLabel) {
+    const body =
+      variantIdx % 2 === 0
+        ? `${candidate.episodeLabel} đang dừng ở ${clock} — Chạm để xem tiếp ngay từ đoạn đang dở.`
+        : `Bạn còn dang dở ${candidate.episodeLabel} tại ${clock}. Quay lại theo dõi diễn biến tiếp theo nhé!`;
+    return { title, body };
+  }
+  const body =
+    variantIdx % 2 === 0
+      ? `Đang dừng ở ${clock} — Chạm để tiếp tục thưởng thức bộ phim.`
+      : `Bộ phim đang tạm dừng tại ${clock}. Bạn muốn xem tiếp ngay lúc này chứ?`;
+  return { title, body };
+}
+
+export function stopSmartPushReminders(): void {
+  clearSmartRerollTimer();
+  if (!isNativeNotificationsSupported()) return;
+  syncNativeSmartReminders(JSON.stringify({ enabled: false, items: [] }));
+}
+
+export function syncSmartPushReminders(opts: {
+  enabled: boolean;
+  reason?: 'active' | 'background' | 'data' | 'reroll';
+  offlineItems?: OfflineDownloadItem[];
+}): void {
+  clearSmartRerollTimer();
+  if (opts.offlineItems) {
+    lastSmartOfflineSnapshot = opts.offlineItems;
+  }
+
+  if (!opts.enabled || !isNativeNotificationsSupported()) {
+    syncNativeSmartReminders(JSON.stringify({ enabled: false, items: [] }));
+    return;
+  }
+
+  const newPool = collectLatestMoviesPool(20);
+  const resumePool = collectResumeWatchingPool(lastSmartOfflineSnapshot);
+
+  const pickedNewMovies = pickRandomMoviesAvoidingRecent(newPool, 2, lastPickedNewMovieIds);
+  lastPickedNewMovieIds = pickedNewMovies.map((m) => m.videosId);
+  const pickedNewMins = shuffleCopy(SMART_NEW_DELAY_MINUTES)
+    .slice(0, pickedNewMovies.length)
+    .sort((a, b) => a - b);
+
+  const pickedResumeMovies = pickRandomMoviesAvoidingRecent(
+    resumePool,
+    2,
+    lastPickedResumeMovieIds
+  );
+  lastPickedResumeMovieIds = pickedResumeMovies.map((m) => m.videosId);
+
+  const nonConflictingResumePool = SMART_RESUME_DELAY_MINUTES.filter((m) =>
+    pickedNewMins.every((nm) => Math.abs(m - nm) >= MIN_SMART_SEPARATION_MINUTES)
+  );
+  const resumeMinCandidates = shuffleCopy(
+    nonConflictingResumePool.length >= pickedResumeMovies.length
+      ? nonConflictingResumePool
+      : SMART_RESUME_DELAY_MINUTES
+  );
+  const pickedResumeMins: number[] = [];
+  for (let i = 0; i < pickedResumeMovies.length; i++) {
+    let candidateMin = resumeMinCandidates[i] ?? 180 + i * 60;
+    while (
+      pickedNewMins.some((nm) => Math.abs(candidateMin - nm) < MIN_SMART_SEPARATION_MINUTES) ||
+      pickedResumeMins.some((rm) => Math.abs(candidateMin - rm) < MIN_SMART_SEPARATION_MINUTES)
+    ) {
+      candidateMin += 35;
+    }
+    pickedResumeMins.push(candidateMin);
+  }
+  pickedResumeMins.sort((a, b) => a - b);
+
+  const scheduledItems: Array<{
+    id: string;
+    kind: 'smart_new' | 'smart_resume';
+    title: string;
+    body: string;
+    imageUrl: string;
+    videosId: number;
+    streamCode: string;
+    resumeSec: number;
+    delaySec: number;
+    url: string;
+  }> = [];
+
+  pickedNewMovies.forEach((m, idx) => {
+    const delayMin = pickedNewMins[idx] ?? 20;
+    scheduledItems.push({
+      id: `dva-smart-new-${idx + 1}`,
+      kind: 'smart_new',
+      title: m.title,
+      body: buildNewMovieNotificationText(m, idx + Math.floor(Math.random() * 3)),
+      imageUrl: m.imageUrl,
+      videosId: m.videosId,
+      streamCode: '',
+      resumeSec: 0,
+      delaySec: delayMin * 60,
+      url: '',
+    });
+  });
+
+  pickedResumeMovies.forEach((m, idx) => {
+    const delayMin = pickedResumeMins[idx] ?? 120;
+    const copy = buildResumeNotificationCopy(m, idx + Math.floor(Math.random() * 2));
+    scheduledItems.push({
+      id: `dva-smart-resume-${idx + 1}`,
+      kind: 'smart_resume',
+      title: copy.title,
+      body: copy.body,
+      imageUrl: m.imageUrl,
+      videosId: m.videosId,
+      streamCode: m.streamCode,
+      resumeSec: m.resumeSec,
+      delaySec: delayMin * 60,
+      url: '',
+    });
+  });
+
+  if (scheduledItems.length === 0) {
+    syncNativeSmartReminders(JSON.stringify({ enabled: false, items: [] }));
+    return;
+  }
+
+  syncNativeSmartReminders(
+    JSON.stringify({
+      enabled: true,
+      items: scheduledItems,
+    })
+  );
+
+  // While user remains in-app, auto-reset & re-randomize before the earliest trigger fires
+  // so fresh timers always remain pre-armed even if the app is later force-quit.
+  if (opts.reason !== 'background' && AppState.currentState === 'active') {
+    const earliestSec = Math.min(...scheduledItems.map((it) => it.delaySec));
+    const rerollMs = Math.max(60_000, earliestSec * 1000 - 90_000);
+    smartRerollTimer = setTimeout(() => {
+      smartRerollTimer = null;
+      if (AppState.currentState === 'active') {
+        syncSmartPushReminders({
+          enabled: true,
+          reason: 'reroll',
+          offlineItems: lastSmartOfflineSnapshot,
+        });
+      }
+    }, rerollMs);
+  }
 }

@@ -131,7 +131,7 @@ let cachedItems: OfflineDownloadItem[] = [];
 let initialized = false;
 let isProcessingQueue = false;
 let currentDownloadingId: string | null = null;
-let workerConcurrencyPref = 3;
+let workerConcurrencyPref = 6;
 let enforcingPolicyPromise: Promise<{ deletedCount: number; freedBytes: number }> | null = null;
 
 export function setOfflineRuntimePolicy(policy: Partial<OfflineRetentionPolicy>): void {
@@ -1452,7 +1452,7 @@ async function downloadHlsItem(
     signal.addEventListener('abort', onParentAbort, { once: true });
   }
 
-  const workerCount = Math.max(1, Math.min(6, concurrency || 3, totalSegments));
+  const workerCount = Math.max(1, Math.min(6, concurrency || 6, totalSegments));
   let activeThrottledWorkers = 0;
   const throttleWaiters: (() => void)[] = [];
 

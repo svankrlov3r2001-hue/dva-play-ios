@@ -2,7 +2,7 @@ import * as FileSystem from 'expo-file-system/legacy';
 
 const IMAGE_CACHE_DIR = `${FileSystem.documentDirectory ?? ''}dva_image_cache/`;
 const IMAGE_CACHE_INDEX_FILE = `${FileSystem.documentDirectory ?? ''}dva_image_cache_index.json`;
-const DEFAULT_RETENTION_DAYS = 3;
+const DEFAULT_RETENTION_DAYS = 14;
 const REVALIDATE_INTERVAL_MS = 3 * 60 * 1000;
 const USAGE_PERSIST_DEBOUNCE_MS = 1800;
 const MAX_CONCURRENT_DOWNLOADS = 4;

@@ -3,7 +3,7 @@ import { MovieItem, StreamResolvedData } from '../types/models';
 
 const PAGE_CACHE_DIR = `${FileSystem.documentDirectory ?? ''}dva_api_cache/`;
 const PAGE_CACHE_INDEX_FILE = `${FileSystem.documentDirectory ?? ''}dva_api_cache_index.json`;
-const DEFAULT_RETENTION_DAYS = 3;
+const DEFAULT_RETENTION_DAYS = 14;
 const INDEX_PERSIST_DEBOUNCE_MS = 1200;
 
 export interface PageCacheStats {

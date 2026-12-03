@@ -3731,6 +3731,7 @@ internal final class DvaNotificationCenter: NSObject, UNUserNotificationCenterDe
   static let shared = DvaNotificationCenter()
   static let bgRefreshId = "com.dangvietanh.dvaplay.notif-refresh"
   private static let updateReminderId = "dva-app-update-reminder"
+  private static let smartReminderIds = ["dva-smart-new-1", "dva-smart-new-2", "dva-smart-resume-1", "dva-smart-resume-2"]
   private static let prefEnabledKey = "dva_movie_notif_enabled"
   private static let prefLastIdKey = "dva_movie_notif_last_id"
   private static let prefApiUrlKey = "dva_movie_notif_api_url"
@@ -3740,6 +3741,7 @@ internal final class DvaNotificationCenter: NSObject, UNUserNotificationCenterDe
   private var initialized = false
   private var bgRegistered = false
   private var pendingTapJson: String = ""
+  private var smartScheduleGen: UInt64 = 0
 
   func registerLaunchHandlers() {
     ensureInitialized()
@@ -3959,6 +3961,81 @@ internal final class DvaNotificationCenter: NSObject, UNUserNotificationCenterDe
     return true
   }
 
+  func syncSmartReminders(_ payloadJson: String) -> Bool {
+    ensureInitialized()
+    lock.lock()
+    smartScheduleGen &+= 1
+    let myGen = smartScheduleGen
+    lock.unlock()
+
+    let center = UNUserNotificationCenter.current()
+    center.removePendingNotificationRequests(withIdentifiers: Self.smartReminderIds)
+    center.removeDeliveredNotifications(withIdentifiers: Self.smartReminderIds)
+
+    guard let data = payloadJson.data(using: .utf8),
+          let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+      return false
+    }
+    let enabled = (dict["enabled"] as? Bool) ?? false
+    let rawItems = (dict["items"] as? [[String: Any]]) ?? []
+    if !enabled || rawItems.isEmpty {
+      return true
+    }
+
+    center.getNotificationSettings { settings in
+      switch settings.authorizationStatus {
+      case .authorized, .provisional, .ephemeral:
+        DispatchQueue.global(qos: .utility).async {
+          let capped = rawItems.prefix(4)
+          for (idx, item) in capped.enumerated() {
+            self.lock.lock()
+            let stillValid = (self.smartScheduleGen == myGen)
+            self.lock.unlock()
+            if !stillValid { return }
+            let id = (item["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let reqId = (id != nil && !id!.isEmpty) ? id! : "dva-smart-\\(idx + 1)"
+            let title = ((item["title"] as? String) ?? "Đặng Việt Anh").trimmingCharacters(in: .whitespacesAndNewlines)
+            let body = ((item["body"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let imageUrl = ((item["imageUrl"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let kind = ((item["kind"] as? String) ?? "smart_new").trimmingCharacters(in: .whitespacesAndNewlines)
+            let videosId = (item["videosId"] as? Int) ?? Int((item["videosId"] as? Double) ?? 0)
+            let streamCode = ((item["streamCode"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let resumeSec = (item["resumeSec"] as? Double) ?? Double((item["resumeSec"] as? Int) ?? 0)
+            let delaySecRaw = (item["delaySec"] as? Double) ?? Double((item["delaySec"] as? Int) ?? 600)
+            let delaySec = max(60.0, delaySecRaw)
+            let url = ((item["url"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+            let content = UNMutableNotificationContent()
+            content.title = title.isEmpty ? "Đặng Việt Anh" : title
+            content.body = body
+            content.sound = .default
+            content.userInfo = [
+              "kind": kind,
+              "videosId": videosId,
+              "streamCode": streamCode,
+              "resumeSec": resumeSec,
+              "title": title,
+              "url": url
+            ]
+            if let attachment = self.prepareAttachment(from: imageUrl) {
+              content.attachments = [attachment]
+            }
+            self.lock.lock()
+            let stillLatest = (self.smartScheduleGen == myGen)
+            self.lock.unlock()
+            if !stillLatest { return }
+            let trigger = UNTimeIntervalNotificationTrigger(timeInterval: delaySec, repeats: false)
+            let req = UNNotificationRequest(identifier: reqId, content: content, trigger: trigger)
+            center.add(req, withCompletionHandler: nil)
+          }
+        }
+      default:
+        break
+      }
+    }
+    return true
+  }
+
   private func prepareAttachment(from imageUrl: String) -> UNNotificationAttachment? {
     let trimmed = imageUrl.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return nil }
@@ -4119,7 +4196,7 @@ internal final class DvaNotificationCenter: NSObject, UNUserNotificationCenterDe
     withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
   ) {
     let kind = (notification.request.content.userInfo["kind"] as? String) ?? ""
-    if kind == "download" || kind == "update" {
+    if kind == "download" || kind == "update" || kind == "smart_new" || kind == "smart_resume" {
       completionHandler([])
     } else {
       completionHandler([.banner, .list, .sound])
@@ -4132,9 +4209,12 @@ internal final class DvaNotificationCenter: NSObject, UNUserNotificationCenterDe
     withCompletionHandler completionHandler: @escaping () -> Void
   ) {
     let info = response.notification.request.content.userInfo
+    let resumeSec = (info["resumeSec"] as? Double) ?? Double((info["resumeSec"] as? Int) ?? 0)
     let payload: [String: Any] = [
       "kind": (info["kind"] as? String) ?? "",
       "videosId": (info["videosId"] as? Int) ?? 0,
+      "streamCode": (info["streamCode"] as? String) ?? "",
+      "resumeSec": resumeSec,
       "title": (info["title"] as? String) ?? "",
       "url": (info["url"] as? String) ?? ""
     ]
@@ -4381,6 +4461,14 @@ public final class ExpoFetchModule: Module {
     Function("dvaScheduleUpdateReminder") { (enabled: Bool, versionName: String, body: String, url: String) -> Bool in
 #if os(iOS) && canImport(UserNotifications) && canImport(UIKit)
       return DvaNotificationCenter.shared.scheduleUpdateReminder(enabled: enabled, versionName: versionName, body: body, url: url)
+#else
+      return false
+#endif
+    }
+
+    Function("dvaSyncSmartReminders") { (payloadJson: String) -> Bool in
+#if os(iOS) && canImport(UserNotifications) && canImport(UIKit)
+      return DvaNotificationCenter.shared.syncSmartReminders(payloadJson)
 #else
       return false
 #endif
@@ -9090,19 +9178,28 @@ ${DVA_AUDIO_DSP_SWIFT}`
 
   const preservesReplacement = `  internal var dvaUserVolume: Float = 1.0
   private var dvaHlsAudioOverride: Bool = false
+  private var dvaHlsAudioOverrideMix: Float = 0.0
   #if !os(tvOS)
   private var _dvaAudioController: DvaPlayerAudioController? = nil
 
+  internal func dvaSetHlsAudioOverrideMix(_ mix: Float) {
+    let clamped = max(0.0, min(1.0, mix))
+    if abs(dvaHlsAudioOverrideMix - clamped) < 0.001 && dvaHlsAudioOverride == (clamped > 0.001) {
+      return
+    }
+    dvaHlsAudioOverrideMix = clamped
+    dvaHlsAudioOverride = (clamped > 0.001)
+    ref.volume = dvaUserVolume * (1.0 - clamped)
+  }
+
   internal func dvaSetHlsAudioOverride(_ active: Bool) {
-    if dvaHlsAudioOverride == active { return }
-    dvaHlsAudioOverride = active
-    ref.volume = active ? 0.0 : dvaUserVolume
+    dvaSetHlsAudioOverrideMix(active ? 1.0 : 0.0)
   }
 
   func setDvaAudioConfig(_ configJson: String) {
     if _dvaAudioController == nil {
       let parsed = DvaAudioDspParams.parse(json: configJson)
-      if !parsed.enabled { return }
+      if !parsed.enabled && !parsed.preattach { return }
       _dvaAudioController = DvaPlayerAudioController(owner: self)
     }
     _dvaAudioController?.updateConfigJson(configJson)
@@ -9152,14 +9249,14 @@ ${DVA_AUDIO_DSP_SWIFT}`
       #if !os(tvOS)
       _dvaAudioController?.syncUserVolume(volume)
       #endif
-      ref.volume = dvaHlsAudioOverride ? 0.0 : volume
+      ref.volume = dvaUserVolume * (1.0 - dvaHlsAudioOverrideMix)
     }
   }`
   );
   content = content.replace(
     onVolumeAnchor,
     () => `  func onVolumeChanged(player: AVPlayer, oldVolume: Float?, newVolume: Float) {
-    if dvaHlsAudioOverride && newVolume <= 0.0001 {
+    if dvaHlsAudioOverride && newVolume < (dvaUserVolume * (1.0 - dvaHlsAudioOverrideMix) + 0.01) {
       return
     }
     volume = newVolume

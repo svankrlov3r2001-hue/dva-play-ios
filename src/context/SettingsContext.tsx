@@ -67,7 +67,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoResumeOnCrash: true,
   pipEnabled: true,
   faceIdEnabled: false,
-  faceIdLockTimeoutSec: 600,
+  faceIdLockTimeoutSec: -1,
   wifiOnlyDownload: true,
   subtitleFontSize: 17,
   subtitleBottomOffset: 34,
@@ -79,15 +79,17 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoDownloadNextCustomized: false,
   preferOfflineWhenOnline: true,
   offlineDownloadFormat: 'auto',
-  offlineDownloadConcurrency: 3,
+  offlineDownloadConcurrency: 6,
   offlineStorageLimitGb: 20,
   offlineAutoDeleteEnabled: false,
   offlineAutoDeleteDays: 7,
-  imageCacheAutoDeleteDays: 3,
+  imageCacheAutoDeleteDays: 14,
   offlineAntiStallEnabled: true,
   offlineThrottleWhileWatching: true,
   offlineDownloadNotifyEnabled: true,
   movieNotificationsEnabled: false,
+  smartPushRemindersEnabled: true,
+  v1082DefaultsMigrated: true,
   autoOptimalServer: true,
   autoDubNext: false,
   contrastLevel: 'Mặc định',
@@ -218,6 +220,28 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
                 normalizedParsed.autoOptimalServer = true;
                 normalizedParsed.playerDefaultsV2Migrated = true;
               }
+              const needsV1082Defaults = parsed.v1082DefaultsMigrated !== true;
+              if (needsV1082Defaults) {
+                if (
+                  parsed.offlineDownloadConcurrency === undefined ||
+                  Number(parsed.offlineDownloadConcurrency) === 3
+                ) {
+                  normalizedParsed.offlineDownloadConcurrency = 6;
+                }
+                if (
+                  parsed.imageCacheAutoDeleteDays === undefined ||
+                  Number(parsed.imageCacheAutoDeleteDays) === 3
+                ) {
+                  normalizedParsed.imageCacheAutoDeleteDays = 14;
+                }
+                if (
+                  parsed.faceIdLockTimeoutSec === undefined ||
+                  Number(parsed.faceIdLockTimeoutSec) === 600
+                ) {
+                  normalizedParsed.faceIdLockTimeoutSec = -1;
+                }
+                normalizedParsed.v1082DefaultsMigrated = true;
+              }
               const merged = syncDerivedContrastFields(DEFAULT_SETTINGS, normalizedParsed);
               const rawColorMap =
                 parsed.videoColorProfiles && typeof parsed.videoColorProfiles === 'object'
@@ -271,18 +295,28 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
                 3,
                 Math.min(90, Math.round(Number(merged.offlineAutoDeleteDays) || 7))
               );
+              merged.offlineDownloadConcurrency = Math.max(
+                1,
+                Math.min(6, Math.round(Number(merged.offlineDownloadConcurrency) || 6))
+              );
               merged.imageCacheAutoDeleteDays = Math.max(
                 1,
-                Math.min(90, Math.round(Number(merged.imageCacheAutoDeleteDays) || 3))
+                Math.min(90, Math.round(Number(merged.imageCacheAutoDeleteDays) || 14))
               );
-              const validFaceIdTimeouts: FaceIdLockTimeoutSec[] = [0, 300, 600, 1800, 3600, -1];
-              const parsedTimeout = Number(parsed.faceIdLockTimeoutSec) as FaceIdLockTimeoutSec;
-              merged.faceIdLockTimeoutSec = validFaceIdTimeouts.includes(parsedTimeout)
-                ? parsedTimeout
-                : 600;
+              const validFaceIdTimeouts: FaceIdLockTimeoutSec[] = [-1, 0, 300, 600, 1800, 3600];
+              const rawTimeout =
+                needsV1082Defaults && normalizedParsed.faceIdLockTimeoutSec !== undefined
+                  ? normalizedParsed.faceIdLockTimeoutSec
+                  : parsed.faceIdLockTimeoutSec;
+              const parsedTimeout = Number(rawTimeout) as FaceIdLockTimeoutSec;
+              merged.faceIdLockTimeoutSec =
+                rawTimeout !== undefined && validFaceIdTimeouts.includes(parsedTimeout)
+                  ? parsedTimeout
+                  : -1;
+              merged.smartPushRemindersEnabled = parsed.smartPushRemindersEnabled !== false;
               settingsRef.current = merged;
               setSettings(merged);
-              if (needsPlayerDefaultsV2 && FileSystem.documentDirectory) {
+              if ((needsPlayerDefaultsV2 || needsV1082Defaults) && FileSystem.documentDirectory) {
                 FileSystem.writeAsStringAsync(SETTINGS_FILE, JSON.stringify(merged)).catch(() => {});
               }
             }

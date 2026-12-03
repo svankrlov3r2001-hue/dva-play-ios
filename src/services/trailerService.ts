@@ -51,6 +51,47 @@ async function fetchWithTimeoutAndSignal(
   }
 }
 
+/**
+ * Normalizes legacy workers.dev trailer/Shorts MP4 URLs or index?code= URLs
+ * into clean single-encoded `https://dangvietanh.io.vn/index?code=<key_dot>` (without `.mp4`).
+ */
+export function normalizeIndexFallbackStreamUrl(rawUrl: string): string {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return '';
+
+  const decodeAndCleanCode = (rawCode: string): string => {
+    let cur = rawCode;
+    for (let pass = 0; pass < 2; pass++) {
+      try {
+        const decoded = decodeURIComponent(cur);
+        if (decoded === cur) break;
+        cur = decoded;
+        if (!cur.includes('%')) break;
+      } catch {
+        break;
+      }
+    }
+    const nfc = typeof cur.normalize === 'function' ? cur.normalize('NFC') : cur;
+    return nfc.trim().replace(/\.mp4$/i, '');
+  };
+
+  const workerMatch = trimmed.match(
+    /^https:\/\/dangvietanh2?\.svankrlov3r2001\.workers\.dev\/0:\/movie\/[BL]\/(.+)$/i
+  );
+  if (workerMatch) {
+    const cleanCode = decodeAndCleanCode(workerMatch[1]);
+    return cleanCode ? `https://dangvietanh.io.vn/index?code=${encodeURIComponent(cleanCode)}` : trimmed;
+  }
+
+  const indexMatch = trimmed.match(/^https:\/\/dangvietanh\.io\.vn\/index\?code=(.+)$/i);
+  if (indexMatch) {
+    const cleanCode = decodeAndCleanCode(indexMatch[1]);
+    return cleanCode ? `https://dangvietanh.io.vn/index?code=${encodeURIComponent(cleanCode)}` : trimmed;
+  }
+
+  return trimmed;
+}
+
 export async function resolvePlayableTrailer(
   opts: ResolveTrailerOptions
 ): Promise<PlayableTrailer | null> {
@@ -103,26 +144,8 @@ export async function resolvePlayableTrailer(
     return null;
   }
 
-  let candidateFallback = String(fallbackUrl || '').trim();
+  let candidateFallback = normalizeIndexFallbackStreamUrl(String(fallbackUrl || ''));
   if (!candidateFallback) return null;
-
-  // Guard against double-encoded or partially unencoded worker filenames
-  const workerMatch = candidateFallback.match(/^(https:\/\/dangvietanh2?\.svankrlov3r2001\.workers\.dev\/0:\/movie\/[BL]\/)(.+)$/i);
-  if (workerMatch) {
-    let rawFile = workerMatch[2];
-    for (let pass = 0; pass < 2; pass++) {
-      try {
-        const decoded = decodeURIComponent(rawFile);
-        if (decoded === rawFile) break;
-        rawFile = decoded;
-        if (!rawFile.includes('%')) break;
-      } catch {
-        break;
-      }
-    }
-    const cleanFile = typeof rawFile.normalize === 'function' ? rawFile.normalize('NFC') : rawFile;
-    candidateFallback = `${workerMatch[1]}${encodeURIComponent(cleanFile)}`;
-  }
 
   try {
     const headRes = await fetchWithTimeoutAndSignal(

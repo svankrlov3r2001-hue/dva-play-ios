@@ -839,7 +839,11 @@ function PlayerModalSession({
   const pipForegroundMinimizeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pipSubHoldTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const handleCloseRef = useRef<() => void>(() => {});
-  const lastSentAudioDspRef = useRef<{ layer: 'A' | 'B'; json: string } | null>(null);
+  const isClosingRef = useRef(false);
+  const closeFadeAnim = useRef(new Animated.Value(1)).current;
+  const lastSentAudioDspARef = useRef<string | null>(null);
+  const lastSentAudioDspBRef = useRef<string | null>(null);
+  const audioDspConfigJsonRef = useRef<string>('{"enabled":false,"preattach":true}');
   const lastActiveContrastPresetRef = useRef<'high' | 'very_high' | 'low'>('high');
 
   // Subtitles & Preload states
@@ -3179,6 +3183,17 @@ function PlayerModalSession({
           promotedPlayer.volume = 1;
           promotedPlayer.muted = false;
           if (!isLockedRef.current) {
+            if (settingsRef.current.audioEnhanceEnabled && pkg.resolved?.stream_type !== 'hls') {
+              try {
+                const preRollAudioJson = audioDspConfigJsonRef.current;
+                (promotedPlayer as any)?.setDvaAudioConfig?.(preRollAudioJson);
+                if (newLayer === 'A') {
+                  lastSentAudioDspARef.current = preRollAudioJson;
+                } else {
+                  lastSentAudioDspBRef.current = preRollAudioJson;
+                }
+              } catch {}
+            }
             promotedPlayer.play();
           }
         } catch {}
@@ -3211,6 +3226,17 @@ function PlayerModalSession({
           promotedPlayer.volume = 0;
           promotedPlayer.muted = false;
           if (!isLockedRef.current) {
+            if (settingsRef.current.audioEnhanceEnabled && pkg.resolved?.stream_type !== 'hls') {
+              try {
+                const preRollAudioJson = audioDspConfigJsonRef.current;
+                (promotedPlayer as any)?.setDvaAudioConfig?.(preRollAudioJson);
+                if (newLayer === 'A') {
+                  lastSentAudioDspARef.current = preRollAudioJson;
+                } else {
+                  lastSentAudioDspBRef.current = preRollAudioJson;
+                }
+              } catch {}
+            }
             promotedPlayer.play();
           }
         } catch {}
@@ -4525,7 +4551,11 @@ function PlayerModalSession({
       pipRestoreRequestedRef.current = false;
       pipStartedConfirmedRef.current = false;
       lastPipRestoreAtRef.current = 0;
-      lastSentAudioDspRef.current = null;
+      lastSentAudioDspARef.current = null;
+      lastSentAudioDspBRef.current = null;
+      isClosingRef.current = false;
+      closeFadeAnim.stopAnimation();
+      closeFadeAnim.setValue(1);
       clearPipTimers();
       lastTimeAdvanceRef.current = null;
       pendingSeekRef.current = null;
@@ -4570,9 +4600,15 @@ function PlayerModalSession({
 
     if (skipNextReloadCodeRef.current === params.streamCode) {
       skipNextReloadCodeRef.current = null;
+      isClosingRef.current = false;
+      closeFadeAnim.stopAnimation();
+      closeFadeAnim.setValue(1);
       loadedEpisodeKeyRef.current = `${params.videosId}|${params.streamCode}|${params.offlineItem?.id || ''}|${isOfflineOnlyMode ? 'off' : 'on'}`;
       return;
     }
+    isClosingRef.current = false;
+    closeFadeAnim.stopAnimation();
+    closeFadeAnim.setValue(1);
 
     const loadKey = `${params.videosId}|${params.streamCode}|${params.offlineItem?.id || ''}|${isOfflineOnlyMode ? 'off' : 'on'}`;
     if (loadedEpisodeKeyRef.current === loadKey) {
@@ -4914,6 +4950,9 @@ function PlayerModalSession({
   }, [inWishlist, params?.videosId, showToast, showHudWithTimer]);
 
   const handleClose = useCallback(() => {
+    if (isClosingRef.current) return;
+    isClosingRef.current = true;
+    const wasMinimized = pipMinimizedRef.current;
     void (async () => {
       clearPipTimers();
       setFaceIdPipBypass(false, 0);
@@ -4956,10 +4995,34 @@ function PlayerModalSession({
       setScreenLocked(false);
       setLockHintVisible(false);
       clearLockHintTimer();
+      const fadeOutPromise = wasMinimized
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => {
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              resolve();
+            };
+            const guard = setTimeout(finish, 260);
+            closeFadeAnim.stopAnimation();
+            Animated.timing(closeFadeAnim, {
+              toValue: 0,
+              duration: 220,
+              easing: Easing.out(Easing.cubic),
+              useNativeDriver: true,
+            }).start(() => {
+              clearTimeout(guard);
+              finish();
+            });
+          });
       try {
-        await Promise.race([
-          persistCurrentProgress(true),
-          new Promise<void>((r) => setTimeout(r, 900)),
+        await Promise.all([
+          fadeOutPromise,
+          Promise.race([
+            persistCurrentProgress(true),
+            new Promise<void>((r) => setTimeout(r, 900)),
+          ]),
         ]);
       } catch {}
       if (!sessionUnmountedRef.current) {
@@ -4967,9 +5030,11 @@ function PlayerModalSession({
           onWatchProgressSavedRef.current?.();
         }
         onClose();
+      } else {
+        isClosingRef.current = false;
       }
     })();
-  }, [clearPipTimers, cancelEpisodeCrossfade, persistCurrentProgress, clearHudTimer, clearLockHintTimer, playerA, playerB, onClose]);
+  }, [clearPipTimers, cancelEpisodeCrossfade, persistCurrentProgress, clearHudTimer, clearLockHintTimer, playerA, playerB, closeFadeAnim, onClose]);
   handleCloseRef.current = handleClose;
 
   useEffect(() => {
@@ -5748,6 +5813,7 @@ function PlayerModalSession({
     () =>
       JSON.stringify({
         enabled: Boolean(settings.audioEnhanceEnabled),
+        preattach: true,
         aiEnabled: Boolean(settings.audioAiEnabled),
         aiAuto: resolvedAiAuto,
         aiModes: resolvedAiModes,
@@ -5770,33 +5836,40 @@ function PlayerModalSession({
       baseAudioProfile,
     ]
   );
+  audioDspConfigJsonRef.current = audioDspConfigJson;
 
-  // Sync native Audio DSP & AI Auto-Balance exclusively to the currently active player layer
+  // Sync native Audio DSP & AI Auto-Balance identically to Metal contrast:
+  // pre-attach on both layers and keep outgoing transitionTopLayer active across crossfade.
   useEffect(() => {
-    const activeP = (activeLayer === 'A' ? playerA : playerB) as any;
-    const inactiveP = (activeLayer === 'A' ? playerB : playerA) as any;
-    const offJson = '{"enabled":false}';
+    const pA = playerA as any;
+    const pB = playerB as any;
+    if (!visible) {
+      lastSentAudioDspARef.current = null;
+      lastSentAudioDspBRef.current = null;
+      try {
+        pA?.stopDvaAudioEngine?.();
+        pB?.stopDvaAudioEngine?.();
+      } catch {}
+      return;
+    }
+
+    const offPreattachJson = '{"enabled":false,"preattach":true}';
+    const enableA = Boolean(settings.audioEnhanceEnabled) && (activeLayer === 'A' || transitionTopLayer === 'A');
+    const enableB = Boolean(settings.audioEnhanceEnabled) && (activeLayer === 'B' || transitionTopLayer === 'B');
+    const targetA = enableA ? audioDspConfigJson : offPreattachJson;
+    const targetB = enableB ? audioDspConfigJson : offPreattachJson;
+
     try {
-      if (typeof inactiveP?.setDvaAudioConfig === 'function') {
-        inactiveP.setDvaAudioConfig(offJson);
+      if (lastSentAudioDspARef.current !== targetA && typeof pA?.setDvaAudioConfig === 'function') {
+        pA.setDvaAudioConfig(targetA);
+        lastSentAudioDspARef.current = targetA;
       }
-      if (!visible) {
-        lastSentAudioDspRef.current = null;
-        if (typeof activeP?.stopDvaAudioEngine === 'function') {
-          activeP.stopDvaAudioEngine();
-        }
-        return;
-      }
-      const prevSent = lastSentAudioDspRef.current;
-      if (prevSent && prevSent.layer === activeLayer && prevSent.json === audioDspConfigJson) {
-        return;
-      }
-      if (typeof activeP?.setDvaAudioConfig === 'function') {
-        activeP.setDvaAudioConfig(audioDspConfigJson);
-        lastSentAudioDspRef.current = { layer: activeLayer, json: audioDspConfigJson };
+      if (lastSentAudioDspBRef.current !== targetB && typeof pB?.setDvaAudioConfig === 'function') {
+        pB.setDvaAudioConfig(targetB);
+        lastSentAudioDspBRef.current = targetB;
       }
     } catch {}
-  }, [visible, activeLayer, audioDspConfigJson, playerA, playerB]);
+  }, [visible, activeLayer, transitionTopLayer, settings.audioEnhanceEnabled, audioDspConfigJson, playerA, playerB]);
 
   useEffect(() => {
     sessionUnmountedRef.current = false;
@@ -6000,6 +6073,7 @@ function PlayerModalSession({
       pointerEvents={pipMinimized ? 'none' : 'auto'}
       style={[styles.playerRoot, pipMinimized && styles.playerRootMinimized]}
     >
+      <Animated.View style={[styles.playerCloseFadeWrap, { opacity: closeFadeAnim }]}>
       <View style={styles.stage}>
         <Animated.View
           pointerEvents={showPlayerSkeleton ? 'none' : 'box-none'}
@@ -7567,6 +7641,7 @@ function PlayerModalSession({
           </Animated.View>
         ) : null}
       </View>
+      </Animated.View>
     </View>
   );
 }
@@ -7579,6 +7654,10 @@ const styles = StyleSheet.create({
     bottom: 0,
     left: 0,
     zIndex: 9000,
+    backgroundColor: '#000000',
+  },
+  playerCloseFadeWrap: {
+    flex: 1,
     backgroundColor: '#000000',
   },
   playerRootMinimized: {

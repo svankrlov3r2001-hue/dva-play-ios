@@ -75,6 +75,7 @@ import {
 import {
   ensurePageCacheInitialized,
   setPageCacheAutoDeleteDays,
+  subscribePageCacheStats,
 } from './src/services/pageCacheService';
 import {
   getLastKnownOnline,
@@ -91,8 +92,10 @@ import {
 import {
   consumePendingNotificationTap,
   pollMovieNotificationsNow,
+  stopSmartPushReminders,
   syncDeferredUpdateNotificationReminder,
   syncMovieNotificationsConfig,
+  syncSmartPushReminders,
 } from './src/services/notificationService';
 import {
   EpisodeItem,
@@ -154,6 +157,8 @@ function RootAppContent() {
   const [networkRecoveryRev, setNetworkRecoveryRev] = useState(0);
   const [libraryForceOfflineSeq, setLibraryForceOfflineSeq] = useState(0);
   const [offlineItems, setOfflineItems] = useState<OfflineDownloadItem[]>([]);
+  const offlineItemsRef = useRef<OfflineDownloadItem[]>([]);
+  offlineItemsRef.current = offlineItems;
   const offlineModeActiveRef = useRef(false);
   offlineModeActiveRef.current = offlineModeActive;
   const [watchProgressRevision, setWatchProgressRevision] = useState(0);
@@ -184,6 +189,8 @@ function RootAppContent() {
   const splashVisibleRef = useRef(splashVisible);
   splashVisibleRef.current = splashVisible;
   const portraitOpacity = useRef(new Animated.Value(1)).current;
+  const [portraitRevealingFromBlack, setPortraitRevealingFromBlack] = useState(false);
+  const portraitRevealTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const queuedPlayerParamsRef = useRef<PlayerLaunchParams | null>(null);
   const pendingAfterRestoreRef = useRef<(() => void) | undefined>(undefined);
   const hidingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -346,7 +353,7 @@ function RootAppContent() {
 
   useEffect(() => {
     if (!settingsLoaded) return;
-    const days = settings.imageCacheAutoDeleteDays || 3;
+    const days = settings.imageCacheAutoDeleteDays || 14;
     void setImageCacheAutoDeleteDays(days);
     void setPageCacheAutoDeleteDays(days);
   }, [settingsLoaded, settings.imageCacheAutoDeleteDays]);
@@ -371,6 +378,10 @@ function RootAppContent() {
     } catch {}
   }, []);
 
+  const launchMovieOrRequireNetworkRef = useRef<
+    ((nextParams: PlayerLaunchParams, allowAnyEpisodeFallback: boolean) => void) | null
+  >(null);
+
   useEffect(() => {
     if (!user || isLocked) return;
     let wasBackground = false;
@@ -379,6 +390,25 @@ function RootAppContent() {
       if (tap) {
         if (tap.kind === 'update') {
           void checkAppUpdateOnEntry(true);
+        } else if (tap.kind === 'smart_resume' && tap.videosId > 0) {
+          setAccountOpen(false);
+          setPreviewId(null);
+          setOfflineDetailId(null);
+          if (tap.streamCode && launchMovieOrRequireNetworkRef.current) {
+            setDetailId(null);
+            launchMovieOrRequireNetworkRef.current(
+              {
+                videosId: tap.videosId,
+                streamCode: tap.streamCode,
+                title: tap.title.replace(/^Tiếp tục xem\s*•\s*/i, ''),
+                initialResumeSec: tap.resumeSec && tap.resumeSec > 0 ? tap.resumeSec : undefined,
+              },
+              true
+            );
+          } else {
+            setDetailInstant(false);
+            setDetailId(tap.videosId);
+          }
         } else if (tap.videosId > 0) {
           setAccountOpen(false);
           setPreviewId(null);
@@ -413,6 +443,62 @@ function RootAppContent() {
       sub.remove();
     };
   }, [user, isLocked, serverReady, settings.movieNotificationsEnabled, checkAppUpdateOnEntry]);
+
+  useEffect(() => {
+    const enabled = Boolean(settingsLoaded && user && settings.smartPushRemindersEnabled !== false);
+    if (!enabled) {
+      stopSmartPushReminders();
+      return;
+    }
+
+    syncSmartPushReminders({
+      enabled: true,
+      reason: 'data',
+      offlineItems: offlineItemsRef.current,
+    });
+
+    let lastCacheResyncAt = Date.now();
+    const unsubCache = subscribePageCacheStats(() => {
+      const now = Date.now();
+      if (now - lastCacheResyncAt < 4000) return;
+      lastCacheResyncAt = now;
+      if (AppState.currentState === 'active') {
+        syncSmartPushReminders({
+          enabled: true,
+          reason: 'data',
+          offlineItems: offlineItemsRef.current,
+        });
+      }
+    });
+
+    const appSub = AppState.addEventListener('change', (state) => {
+      if (state === 'background') {
+        syncSmartPushReminders({
+          enabled: true,
+          reason: 'background',
+          offlineItems: offlineItemsRef.current,
+        });
+      } else if (state === 'active') {
+        syncSmartPushReminders({
+          enabled: true,
+          reason: 'active',
+          offlineItems: offlineItemsRef.current,
+        });
+      }
+    });
+
+    return () => {
+      unsubCache();
+      appSub.remove();
+    };
+  }, [
+    settingsLoaded,
+    user,
+    settings.smartPushRemindersEnabled,
+    serverReady,
+    watchProgressRevision,
+    networkRecoveryRev,
+  ]);
 
   useEffect(() => {
     if (!serverReady || !user || offlineModeActive) return;
@@ -555,6 +641,10 @@ function RootAppContent() {
       clearTimeout(closingStableRef.current);
       closingStableRef.current = null;
     }
+    if (portraitRevealTimerRef.current) {
+      clearTimeout(portraitRevealTimerRef.current);
+      portraitRevealTimerRef.current = null;
+    }
   }, []);
 
   useEffect(() => {
@@ -574,6 +664,7 @@ function RootAppContent() {
         setPipMinimized(false);
         setPlayerParams(null);
         setPlayerPhase('idle');
+        setPortraitRevealingFromBlack(false);
         portraitOpacity.setValue(1);
         setAccountOpen(false);
         setPreviewId(null);
@@ -685,19 +776,35 @@ function RootAppContent() {
     portraitOpacity.stopAnimation();
     portraitOpacity.setValue(0);
     setPlayerPhase('idle');
+    if (portraitRevealTimerRef.current) {
+      clearTimeout(portraitRevealTimerRef.current);
+    }
+    portraitRevealTimerRef.current = setTimeout(() => {
+      portraitRevealTimerRef.current = null;
+      setPortraitRevealingFromBlack(false);
+    }, 420);
     requestAnimationFrame(() => {
       Animated.timing(portraitOpacity, {
         toValue: 1,
-        duration: 180,
+        duration: 300,
         easing: Easing.out(Easing.cubic),
         useNativeDriver: true,
-      }).start();
+      }).start(({ finished }) => {
+        if (finished) {
+          if (portraitRevealTimerRef.current) {
+            clearTimeout(portraitRevealTimerRef.current);
+            portraitRevealTimerRef.current = null;
+          }
+          setPortraitRevealingFromBlack(false);
+        }
+      });
     });
   }, [portraitOpacity]);
 
   const launchPlayerWithCurtain = useCallback(
     (nextParams: PlayerLaunchParams) => {
       clearTransitionTimers();
+      setPortraitRevealingFromBlack(false);
       pendingAfterRestoreRef.current = undefined;
       queuedPlayerParamsRef.current = nextParams;
       if (pipMinimizedRef.current || playerPhaseRef.current !== 'idle') {
@@ -724,6 +831,7 @@ function RootAppContent() {
       if (pipMinimizedRef.current) {
         pipMinimizedRef.current = false;
         setPipMinimized(false);
+        setPortraitRevealingFromBlack(false);
         pendingAfterRestoreRef.current = undefined;
         setPlayerParams(null);
         portraitOpacity.stopAnimation();
@@ -733,6 +841,7 @@ function RootAppContent() {
         if (afterRestore) afterRestore();
         return;
       }
+      setPortraitRevealingFromBlack(true);
       pendingAfterRestoreRef.current = afterRestore;
       setPlayerParams(null);
       portraitOpacity.stopAnimation();
@@ -965,6 +1074,7 @@ function RootAppContent() {
     },
     [findOfflineMatchForLaunch, launchPlayerWithCurtain, openOfflineLibraryTab]
   );
+  launchMovieOrRequireNetworkRef.current = launchMovieOrRequireNetwork;
 
   const handlePlayDirect = (item: MovieItem) => {
     if (showUnavailableMovieAlert(item.title_primary || item.title, item.server_episode_status)) {
@@ -1202,13 +1312,14 @@ function RootAppContent() {
   };
 
   const isFullscreenPlayer = playerPhase !== 'idle' && !pipMinimized;
+  const usePureBlackRoot = isFullscreenPlayer || portraitRevealingFromBlack;
 
   const renderMainContent = () => {
     const hidePortraitStage = isFullscreenPlayer;
 
     if (offlineModeActive) {
       return (
-        <View style={[styles.root, hidePortraitStage && { backgroundColor: '#000000' }]}>
+        <View style={[styles.root, usePureBlackRoot && { backgroundColor: '#000000' }]}>
           <SafeAreaInsetsContext.Provider value={activePortraitInsets}>
             <Animated.View
               style={[
@@ -1288,7 +1399,7 @@ function RootAppContent() {
     }
 
     return (
-      <View style={[styles.root, hidePortraitStage && { backgroundColor: '#000000' }]}>
+      <View style={[styles.root, usePureBlackRoot && { backgroundColor: '#000000' }]}>
         <SafeAreaInsetsContext.Provider value={activePortraitInsets}>
           <Animated.View
             style={[
@@ -1508,7 +1619,7 @@ function RootAppContent() {
   const completedOfflineCount = offlineItems.filter((i) => i.status === 'completed').length;
 
   return (
-    <View style={[styles.root, isFullscreenPlayer && { backgroundColor: '#000000' }]}>
+    <View style={[styles.root, usePureBlackRoot && { backgroundColor: '#000000' }]}>
       <StatusBar hidden={isFullscreenPlayer} style="light" />
       {renderMainContent()}
       <AppUpdateModal

@@ -39,32 +39,60 @@ export function SplashOverlay({
 }: SplashOverlayProps) {
   const { width: winWidth, height: winHeight } = useWindowDimensions();
   const portraitWidth = Math.min(winWidth, winHeight);
-  const contentScale = useRef(new Animated.Value(0.92)).current;
-  const overlayOpacity = useRef(new Animated.Value(0)).current;
+  const contentScale = useRef(new Animated.Value(0.94)).current;
+  const contentOpacity = useRef(new Animated.Value(0)).current;
+  const overlayOpacity = useRef(new Animated.Value(visible ? 1 : 0)).current;
+  const prevVisibleRef = useRef(visible);
   const shimmerX = useRef(new Animated.Value(-240)).current;
   const dotPulse = useRef(new Animated.Value(0.65)).current;
 
   useEffect(() => {
-    if (!visible || dismissing) return;
+    if (!visible || dismissing) {
+      prevVisibleRef.current = visible;
+      return;
+    }
+    const wasAlreadyVisible = prevVisibleRef.current === true;
+    prevVisibleRef.current = true;
+
     overlayOpacity.stopAnimation();
+    contentOpacity.stopAnimation();
     contentScale.stopAnimation();
-    overlayOpacity.setValue(0);
-    contentScale.setValue(0.92);
-    Animated.parallel([
-      Animated.timing(overlayOpacity, {
+
+    if (wasAlreadyVisible) {
+      // Cold-start mount: keep Splash background 100% opaque from frame 0 so HomeScreen never flashes through.
+      overlayOpacity.setValue(1);
+    } else {
+      overlayOpacity.setValue(0);
+    }
+    contentOpacity.setValue(0);
+    contentScale.setValue(0.94);
+
+    const anims: Animated.CompositeAnimation[] = [
+      Animated.timing(contentOpacity, {
         toValue: 1,
-        duration: 420,
+        duration: wasAlreadyVisible ? 360 : 320,
         easing: Easing.bezier(0.22, 1, 0.36, 1),
         useNativeDriver: true,
       }),
       Animated.timing(contentScale, {
         toValue: 1,
-        duration: 460,
+        duration: wasAlreadyVisible ? 400 : 360,
         easing: Easing.bezier(0.22, 1, 0.36, 1),
         useNativeDriver: true,
       }),
-    ]).start();
-  }, [visible, dismissing, overlayOpacity, contentScale]);
+    ];
+    if (!wasAlreadyVisible) {
+      anims.unshift(
+        Animated.timing(overlayOpacity, {
+          toValue: 1,
+          duration: 200,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        })
+      );
+    }
+    Animated.parallel(anims).start();
+  }, [visible, dismissing, overlayOpacity, contentOpacity, contentScale]);
 
   useEffect(() => {
     if (!dismissing) return;
@@ -75,6 +103,12 @@ export function SplashOverlay({
         easing: Easing.bezier(0.22, 1, 0.36, 1),
         useNativeDriver: true,
       }),
+      Animated.timing(contentOpacity, {
+        toValue: 0,
+        duration: 320,
+        easing: Easing.bezier(0.22, 1, 0.36, 1),
+        useNativeDriver: true,
+      }),
       Animated.timing(contentScale, {
         toValue: 1.04,
         duration: 420,
@@ -82,7 +116,7 @@ export function SplashOverlay({
         useNativeDriver: true,
       }),
     ]).start();
-  }, [dismissing, overlayOpacity, contentScale]);
+  }, [dismissing, overlayOpacity, contentOpacity, contentScale]);
 
   useEffect(() => {
     if (!visible) return;
@@ -140,7 +174,11 @@ export function SplashOverlay({
       <Animated.View
         style={[
           styles.contentWrap,
-          { width: Math.min(portraitWidth - 48, 360), transform: [{ scale: contentScale }] },
+          {
+            width: Math.min(portraitWidth - 48, 360),
+            opacity: contentOpacity,
+            transform: [{ scale: contentScale }],
+          },
         ]}
       >
         <Image

@@ -95,8 +95,10 @@ import {
   openNativeAppNotificationSettings,
   requestNativeNotificationPermission,
   sendTestMovieNotification,
+  stopSmartPushReminders,
   syncDeferredUpdateNotificationReminder,
   syncMovieNotificationsConfig,
+  syncSmartPushReminders,
 } from '../services/notificationService';
 import {
   OfflineDownloadItem,
@@ -120,16 +122,16 @@ const FACE_ID_TIMEOUT_OPTIONS: {
   label: string;
   shortDesc: string;
 }[] = [
-  { sec: 0, label: 'Tức thì', shortDesc: 'Hỏi lại ngay mỗi khi rời ứng dụng' },
-  { sec: 300, label: '5 phút', shortDesc: 'Hỏi lại sau 5 phút rời ứng dụng' },
-  { sec: 600, label: '10 phút', shortDesc: 'Hỏi lại sau 10 phút rời ứng dụng' },
-  { sec: 1800, label: '30 phút', shortDesc: 'Hỏi lại sau 30 phút rời ứng dụng' },
-  { sec: 3600, label: '1 giờ', shortDesc: 'Hỏi lại sau 1 giờ rời ứng dụng' },
   {
     sec: -1,
     label: 'Chỉ khi mở lại app',
     shortDesc: 'Chỉ hỏi khi mở lại ứng dụng sau khi đóng hoàn toàn',
   },
+  { sec: 0, label: 'Tức thì', shortDesc: 'Hỏi lại ngay mỗi khi rời ứng dụng' },
+  { sec: 300, label: '5 phút', shortDesc: 'Hỏi lại sau 5 phút rời ứng dụng' },
+  { sec: 600, label: '10 phút', shortDesc: 'Hỏi lại sau 10 phút rời ứng dụng' },
+  { sec: 1800, label: '30 phút', shortDesc: 'Hỏi lại sau 30 phút rời ứng dụng' },
+  { sec: 3600, label: '1 giờ', shortDesc: 'Hỏi lại sau 1 giờ rời ứng dụng' },
 ];
 
 const QUALITY_OPTIONS: ('auto' | '1080p' | '720p' | '360p')[] = [
@@ -351,6 +353,24 @@ export function AccountSettingsScreen({
     await updateSetting('movieNotificationsEnabled', nextVal);
     await syncMovieNotificationsConfig(nextVal);
     if (nextVal) {
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    }
+  };
+
+  const handleToggleSmartPushReminders = async (nextVal: boolean) => {
+    if (nextVal) {
+      const ok = await ensureNotificationPermission();
+      if (!ok) return;
+    }
+    await updateSetting('smartPushRemindersEnabled', nextVal);
+    if (!nextVal) {
+      stopSmartPushReminders();
+    } else {
+      syncSmartPushReminders({
+        enabled: true,
+        reason: 'data',
+        offlineItems,
+      });
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     }
   };
@@ -977,15 +997,15 @@ export function AccountSettingsScreen({
   });
 
   const activeFaceIdTimeoutOpt =
-    FACE_ID_TIMEOUT_OPTIONS.find((o) => o.sec === settings.faceIdLockTimeoutSec) ||
-    FACE_ID_TIMEOUT_OPTIONS[2];
+    FACE_ID_TIMEOUT_OPTIONS.find((o) => o.sec === (settings.faceIdLockTimeoutSec ?? -1)) ||
+    FACE_ID_TIMEOUT_OPTIONS[0];
 
   const autoDeleteDayLabel =
     AUTO_DELETE_DAY_OPTIONS.find((d) => d.days === settings.offlineAutoDeleteDays)?.label ||
     `${settings.offlineAutoDeleteDays} ngày`;
   const cacheAutoDeleteDayLabel =
-    IMAGE_CACHE_DAY_OPTIONS.find((d) => d.days === (settings.imageCacheAutoDeleteDays || 3))
-      ?.label || `${settings.imageCacheAutoDeleteDays || 3} ngày`;
+    IMAGE_CACHE_DAY_OPTIONS.find((d) => d.days === (settings.imageCacheAutoDeleteDays || 14))
+      ?.label || `${settings.imageCacheAutoDeleteDays || 14} ngày`;
 
   const expAdvancedSummary = `Tương phản: ${
     settings.highContrastMode ? 'Bật' : 'Tắt'
@@ -995,7 +1015,7 @@ export function AccountSettingsScreen({
     settings.offlineAutoDeleteEnabled ? autoDeleteDayLabel : 'Tắt'
   } • Dọn đệm: ${cacheAutoDeleteDayLabel}`;
 
-  const storageAdvancedSummary = `${settings.offlineDownloadConcurrency || 3} luồng • ${
+  const storageAdvancedSummary = `${settings.offlineDownloadConcurrency || 6} luồng • ${
     settings.preferOfflineWhenOnline ? 'Ưu tiên phát từ máy' : 'Phát trực tuyến'
   } • ${settings.wifiOnlyDownload ? 'Chỉ Wi-Fi' : 'Cả di động'}`;
 
@@ -1045,7 +1065,7 @@ export function AccountSettingsScreen({
             minimumFontScale={0.78}
             ellipsizeMode="tail"
           >
-            {displayedHeaderLabel ? `Cài đặt - ${displayedHeaderLabel}` : 'Cài đặt'}
+            {displayedHeaderLabel || 'Cài đặt'}
           </Animated.Text>
         </View>
         <View style={styles.navRightSpacer} />
@@ -1476,7 +1496,7 @@ export function AccountSettingsScreen({
                 contentContainerStyle={styles.horizontalChipsScroll}
               >
                 {IMAGE_CACHE_DAY_OPTIONS.map((opt) => {
-                  const active = (settings.imageCacheAutoDeleteDays || 3) === opt.days;
+                  const active = (settings.imageCacheAutoDeleteDays || 14) === opt.days;
                   return (
                     <BouncyButton
                       key={opt.days}
@@ -1527,11 +1547,11 @@ export function AccountSettingsScreen({
                   <Text style={styles.settingLabel}>Số luồng tải song song</Text>
                   <Text style={styles.settingDesc}>Tăng tốc độ lưu phim ngoại tuyến</Text>
                 </View>
-                <Text style={styles.rightValuePill}>{settings.offlineDownloadConcurrency || 3} luồng</Text>
+                <Text style={styles.rightValuePill}>{settings.offlineDownloadConcurrency || 6} luồng</Text>
               </View>
               <View style={styles.segmentedControlRow}>
                 {THREAD_COUNT_OPTIONS.map((n) => {
-                  const active = (settings.offlineDownloadConcurrency || 3) === n;
+                  const active = (settings.offlineDownloadConcurrency || 6) === n;
                   return (
                     <BouncyButton
                       key={n}
@@ -1608,6 +1628,16 @@ export function AccountSettingsScreen({
             desc="Báo ngay trên màn hình khóa khi tải xong tập phim lúc bạn đang ở ngoài ứng dụng"
             value={settings.offlineDownloadNotifyEnabled}
             onChange={(v) => void handleToggleDownloadNotify(v)}
+          />
+
+          <View style={styles.insetDivider} />
+          <IosSwitchRow
+            icon="sparkles"
+            badgeColor="#AF52DE"
+            label="Gợi ý phim mới & Nhắc xem tiếp"
+            desc="Tự động nhắc bạn khám phá phim mới nổi bật và tiếp tục các bộ phim đang xem dở sau khi rời ứng dụng"
+            value={settings.smartPushRemindersEnabled !== false}
+            onChange={(v) => void handleToggleSmartPushReminders(v)}
           />
 
           <View style={styles.insetDivider} />
@@ -1715,7 +1745,7 @@ export function AccountSettingsScreen({
                   contentContainerStyle={styles.horizontalChipsScroll}
                 >
                   {FACE_ID_TIMEOUT_OPTIONS.map((opt) => {
-                    const active = (settings.faceIdLockTimeoutSec ?? 600) === opt.sec;
+                    const active = (settings.faceIdLockTimeoutSec ?? -1) === opt.sec;
                     return (
                       <BouncyButton
                         key={String(opt.sec)}

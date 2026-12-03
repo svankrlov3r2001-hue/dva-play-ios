@@ -31,6 +31,7 @@ internal enum DvaAudioAiModeBit {
 
 internal struct DvaAudioDspParams: Equatable, Sendable {
   var enabled: Bool = false
+  var preattach: Bool = false
   var aiEnabled: Bool = false
   var aiAuto: Bool = true
   var aiModesMask: UInt8 = DvaAudioAiModeBit.all
@@ -81,6 +82,7 @@ internal struct DvaAudioDspParams: Equatable, Sendable {
       return max(lo, min(hi, Float(raw)))
     }
     out.enabled = readBool("enabled", false)
+    out.preattach = readBool("preattach", false)
     out.aiEnabled = readBool("aiEnabled", false)
     out.aiAuto = readBool("aiAuto", true)
     out.subtitleSpeaking = readBool("subtitleSpeaking", false)
@@ -429,6 +431,8 @@ internal final class DvaAudioDspCore: @unchecked Sendable {
   private var appliedConfigVersion: UInt64 = 0
   private var activeParams = DvaAudioDspParams()
   private var activeRoute: DvaAudioOutputRoute = .speaker
+  private var wetMix: Double = 0.0
+  private var wetMixStep: Double = 1.0 / (48000.0 * 0.12)
 
   // Filters
   private var safetyHp = DvaBiquad()
@@ -579,6 +583,7 @@ internal final class DvaAudioDspCore: @unchecked Sendable {
       sampleRate = clamped
       ambience = DvaStereoAmbience(sampleRate: clamped)
     }
+    wetMixStep = 1.0 / max(256.0, clamped * 0.12)
     resetStates()
     appliedConfigVersion = 0
   }
@@ -946,19 +951,29 @@ internal final class DvaAudioDspCore: @unchecked Sendable {
     if configLock.try() {
       let ver = sharedConfigVersion
       if ver != appliedConfigVersion {
+        let wasEnabled = activeParams.enabled
         activeParams = sharedParams
         activeRoute = sharedRoute
         appliedConfigVersion = ver
         configLock.unlock()
-        enforceModeConstraintsOnWeights()
-        rebuildFilters()
-        aiTelemetryTick = 5
+        if activeParams.enabled {
+          if !wasEnabled && wetMix <= 0.0001 {
+            resetStates()
+          }
+          enforceModeConstraintsOnWeights()
+          rebuildFilters()
+          aiTelemetryTick = 5
+        }
       } else {
         configLock.unlock()
       }
     }
 
-    guard activeParams.enabled else { return }
+    let targetWet: Double = activeParams.enabled ? 1.0 : 0.0
+    if !activeParams.enabled && wetMix <= 0.0001 {
+      wetMix = 0.0
+      return
+    }
 
     let isSpeaker = (activeRoute == .speaker)
     let sr = sampleRate
@@ -1001,6 +1016,8 @@ internal final class DvaAudioDspCore: @unchecked Sendable {
         sL = Double(left[i])
         sR = right != nil ? Double(right![i]) : sL
       }
+      let dryL = sL
+      let dryR = sR
 
       // 0. On-device AI spectral, syllable & stereo observation on raw input
       let mono = 0.5 * (sL + sR)
@@ -1130,6 +1147,16 @@ internal final class DvaAudioDspCore: @unchecked Sendable {
       if !sL.isFinite { sL = 0 }
       if !sR.isFinite { sR = 0 }
 
+      if wetMix < targetWet {
+        wetMix = min(1.0, wetMix + wetMixStep)
+      } else if wetMix > targetWet {
+        wetMix = max(0.0, wetMix - wetMixStep)
+      }
+      if wetMix < 0.9999 {
+        sL = dryL + (sL - dryL) * wetMix
+        sR = dryR + (sR - dryR) * wetMix
+      }
+
       if interleavedStereo {
         left[i * 2] = Float(sL)
         left[i * 2 + 1] = Float(sR)
@@ -1141,7 +1168,11 @@ internal final class DvaAudioDspCore: @unchecked Sendable {
       }
     }
 
-    if applyDynamics {
+    if !activeParams.enabled && wetMix <= 0.0001 {
+      wetMix = 0.0
+      resetStates()
+      lastEffectiveGainDb = 0.0
+    } else if applyDynamics {
       lastEffectiveGainDb = avgMakeupDbAcc / Double(frameCount)
     } else {
       lastEffectiveGainDb = 0.0
@@ -1767,6 +1798,9 @@ private final class DvaHlsAudioEngine: @unchecked Sendable {
   private var initMapCache: [String: Data] = [:]
   private var aesKeyCache: [String: Data] = [:]
   private var engineVolume: Float = 1.0
+  private var engineFadeScale: Float = 0.0
+  private var fadeGen: UInt64 = 0
+  private var fadeTimer: DispatchSourceTimer?
   private var isPausedForRateZero: Bool = false
   private var fetchTask: URLSessionDataTask?
   private var configChangeObserver: NSObjectProtocol?
@@ -1808,14 +1842,95 @@ private final class DvaHlsAudioEngine: @unchecked Sendable {
     let clamped = max(0.0, min(1.0, vol))
     stateLock.lock()
     engineVolume = clamped
+    let scale = engineFadeScale
     let eng = audioEngine
     stateLock.unlock()
-    eng?.mainMixerNode.outputVolume = clamped
+    eng?.mainMixerNode.outputVolume = clamped * scale
+  }
+
+  private func cancelFadeTimerLocked() {
+    fadeGen &+= 1
+    fadeTimer?.cancel()
+    fadeTimer = nil
+  }
+
+  private func runFade(toEngineActive: Bool, onComplete: (@Sendable () -> Void)? = nil) {
+    stateLock.lock()
+    fadeGen &+= 1
+    let myFadeGen = fadeGen
+    fadeTimer?.cancel()
+    let t = DispatchSource.makeTimerSource(queue: .main)
+    fadeTimer = t
+    if toEngineActive {
+      engineFadeScale = 0.0
+    }
+    stateLock.unlock()
+
+    let totalSteps = 8
+    var step = 0
+    t.schedule(deadline: .now(), repeating: .milliseconds(15))
+    t.setEventHandler { [weak self] in
+      guard let self else {
+        t.cancel()
+        return
+      }
+      self.stateLock.lock()
+      let valid = (self.fadeGen == myFadeGen)
+      let vol = self.engineVolume
+      let eng = self.audioEngine
+      if !valid {
+        self.stateLock.unlock()
+        t.cancel()
+        return
+      }
+      step += 1
+      let frac = min(1.0, Float(step) / Float(totalSteps))
+      let mix: Float = toEngineActive ? frac : (1.0 - frac)
+      self.engineFadeScale = mix
+      self.stateLock.unlock()
+
+      eng?.mainMixerNode.outputVolume = vol * mix
+      self.ownerPlayer?.dvaSetHlsAudioOverrideMix(mix)
+
+      if step >= totalSteps {
+        self.stateLock.lock()
+        if self.fadeGen == myFadeGen {
+          self.fadeTimer?.cancel()
+          self.fadeTimer = nil
+        }
+        self.stateLock.unlock()
+        t.cancel()
+        onComplete?()
+      }
+    }
+    t.resume()
+  }
+
+  func fadeOutAndStop() {
+    stateLock.lock()
+    let audible = isEngineAudible
+    let running = isRunning
+    if !running {
+      stateLock.unlock()
+      return
+    }
+    isEngineAudible = false
+    stateLock.unlock()
+
+    if !audible {
+      stop()
+      return
+    }
+    runFade(toEngineActive: false) { [weak self] in
+      self?.stop()
+    }
   }
 
   func pauseForInterruption() {
     stateLock.lock()
+    cancelFadeTimerLocked()
     isEngineAudible = false
+    engineFadeScale = 0.0
     let eng = audioEngine
     stateLock.unlock()
     eng?.pause()
@@ -1824,7 +1939,9 @@ private final class DvaHlsAudioEngine: @unchecked Sendable {
 
   private func invalidateAudioEngine() {
     stateLock.lock()
+    cancelFadeTimerLocked()
     isEngineAudible = false
+    engineFadeScale = 0.0
     let eng = audioEngine
     let src = sourceNode
     let pitch = timePitchNode
@@ -1849,11 +1966,13 @@ private final class DvaHlsAudioEngine: @unchecked Sendable {
       stateLock.unlock()
       return
     }
+    cancelFadeTimerLocked()
     currentGeneration &+= 1
     let gen = currentGeneration
     currentUrlStr = urlStr
     isRunning = true
     isEngineAudible = false
+    engineFadeScale = 0.0
     segments = []
     nextFetchSegIdx = 0
     isFetchingSeg = false
@@ -1876,9 +1995,11 @@ private final class DvaHlsAudioEngine: @unchecked Sendable {
 
   func stop() {
     stateLock.lock()
+    cancelFadeTimerLocked()
     currentGeneration &+= 1
     isRunning = false
     isEngineAudible = false
+    engineFadeScale = 0.0
     currentUrlStr = ""
     segments = []
     isFetchingSeg = false
@@ -2381,7 +2502,7 @@ private final class DvaHlsAudioEngine: @unchecked Sendable {
         }
         guard let eng = audioEngine else { return }
         timePitchNode?.rate = max(0.5, min(2.0, rate))
-        eng.mainMixerNode.outputVolume = engineVolume
+        eng.mainMixerNode.outputVolume = 0.0
         if !eng.isRunning {
           do {
             try eng.start()
@@ -2393,7 +2514,7 @@ private final class DvaHlsAudioEngine: @unchecked Sendable {
         }
         isEngineAudible = true
         isPausedForRateZero = false
-        engageAvPlayerAudioOverride()
+        runFade(toEngineActive: true)
         dsp.setTelemetryMode("hls_engine", active: true)
       }
       return
@@ -2475,6 +2596,7 @@ internal final class DvaPlayerAudioController: @unchecked Sendable {
   private let dsp = DvaAudioDspCore()
   private var hlsEngine: DvaHlsAudioEngine?
   private var params = DvaAudioDspParams()
+  private var shouldPreattachTap: Bool = false
   private var routeObserver: NSObjectProtocol?
   private var interruptionObserver: NSObjectProtocol?
   private var mediaResetObserver: NSObjectProtocol?
@@ -2537,8 +2659,16 @@ internal final class DvaPlayerAudioController: @unchecked Sendable {
       object: nil,
       queue: .main
     ) { [weak self] _ in
-      guard let self, self.params.enabled else { return }
+      guard let self else { return }
       self.dsp.updateRoute(DvaAudioOutputRoute.detectCurrent())
+      guard self.params.enabled else { return }
+      if let item = self.ownerPlayer?.ref.currentItem,
+         !self.isItemHls(item).isHls,
+         self.attachedTapItem === item,
+         item.audioMix != nil {
+        self.dsp.setTelemetryMode("mp4_tap", active: true)
+        return
+      }
       self.reapplyForCurrentItem(forceRebuild: true)
     }
     #endif
@@ -2552,15 +2682,33 @@ internal final class DvaPlayerAudioController: @unchecked Sendable {
   func updateConfigJson(_ json: String) {
     let next = DvaAudioDspParams.parse(json: json)
     let wasEnabled = params.enabled
+    shouldPreattachTap = next.preattach || next.enabled
     params = next
     let route = DvaAudioOutputRoute.detectCurrent()
     dsp.updateConfig(next, route: route)
 
     if !next.enabled {
-      stopAllAudioHooks()
+      if let hls = hlsEngine {
+        hls.fadeOutAndStop()
+      } else {
+        ownerPlayer?.dvaSetHlsAudioOverride(false)
+      }
+      if shouldPreattachTap {
+        // Keep MTAudioProcessingTap attached on MP4/Offline items (0ms toggle, 0% CPU passthrough)
+        if attachedTapItem == nil, let cur = ownerPlayer?.ref.currentItem, !isItemHls(cur).isHls {
+          ensureMp4TapAttachedIfNeeded()
+        }
+      } else {
+        stopAllAudioHooks()
+      }
       dsp.setTelemetryMode("bypass", active: false)
     } else if !wasEnabled || (attachedTapItem == nil && hlsEngine == nil) {
       reapplyForCurrentItem()
+    } else if let cur = ownerPlayer?.ref.currentItem,
+              !isItemHls(cur).isHls,
+              attachedTapItem === cur,
+              cur.audioMix != nil {
+      dsp.setTelemetryMode("mp4_tap", active: true)
     }
   }
 
@@ -2575,9 +2723,52 @@ internal final class DvaPlayerAudioController: @unchecked Sendable {
     hlsEngine?.stop()
     if params.enabled, newItem != nil {
       reapplyForCurrentItem()
+    } else if shouldPreattachTap, newItem != nil {
+      ownerPlayer?.dvaSetHlsAudioOverride(false)
+      dsp.setTelemetryMode("bypass", active: false)
+      ensureMp4TapAttachedIfNeeded()
     } else {
       ownerPlayer?.dvaSetHlsAudioOverride(false)
       dsp.setTelemetryMode("bypass", active: false)
+    }
+  }
+
+  private func ensureMp4TapAttachedIfNeeded() {
+    guard shouldPreattachTap,
+          let owner = ownerPlayer,
+          let item = owner.ref.currentItem,
+          !owner.ref.isExternalPlaybackActive else {
+      return
+    }
+    let info = isItemHls(item)
+    guard !info.isHls else { return }
+    if attachedTapItem === item && item.audioMix != nil {
+      return
+    }
+    attachTask?.cancel()
+    let dspRef = self.dsp
+    attachTask = Task { @MainActor [weak self] in
+      guard let self,
+            (self.params.enabled || self.shouldPreattachTap),
+            let liveItem = self.ownerPlayer?.ref.currentItem,
+            liveItem === item else {
+        return
+      }
+      let tracks = (try? await liveItem.asset.loadTracks(withMediaType: .audio)) ?? []
+      guard !Task.isCancelled,
+            (self.params.enabled || self.shouldPreattachTap),
+            self.ownerPlayer?.ref.currentItem === liveItem else {
+        return
+      }
+      if liveItem.audioMix == nil, let audioTrack = tracks.first, let mix = dvaCreateAudioMix(for: audioTrack, dsp: dspRef) {
+        liveItem.audioMix = mix
+        self.attachedTapItem = liveItem
+      } else if liveItem.audioMix != nil {
+        self.attachedTapItem = liveItem
+      }
+      if self.params.enabled && self.attachedTapItem === liveItem {
+        dspRef.setTelemetryMode("mp4_tap", active: true)
+      }
     }
   }
 
