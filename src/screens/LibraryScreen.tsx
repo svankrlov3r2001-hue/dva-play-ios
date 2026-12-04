@@ -39,7 +39,6 @@ import {
   resumeOfflineDownload,
   subscribeOfflineDownloads,
 } from '../services/downloadService';
-import { LanSyncOfflineCard } from '../components/LanSyncSheetModal';
 import {
   getLastKnownOnline,
   isNetworkError,
@@ -552,7 +551,6 @@ export function LibraryScreen({
 
   const renderOfflineHeader = () => (
     <View style={{ gap: 10, marginBottom: 12 }}>
-      <LanSyncOfflineCard offlineItems={offlineItems} />
       {!offlineOnlyMode && activeDownloads.length > 0 ? (
         <View style={{ gap: 8 }}>
           <Text style={styles.queueHeading}>
