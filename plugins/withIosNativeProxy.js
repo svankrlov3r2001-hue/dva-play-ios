@@ -4383,7 +4383,7 @@ private final class DvaLanHttpServer: @unchecked Sendable {
   private var deviceName: String = "iPhone"
   private var accountFp: String = ""
   private var lanSyncKey: String = ""
-  private var catalogJson: String = "{\"ok\":true,\"items\":[]}"
+  private var catalogJson: String = "{\\"ok\\":true,\\"items\\":[]}"
   private var itemCount: Int = 0
   private var totalBytes: Double = 0
   private var pendingTriggers: [[String: Any]] = []
@@ -4406,7 +4406,7 @@ private final class DvaLanHttpServer: @unchecked Sendable {
 
   func updateCatalog(_ json: String) {
     lock.lock()
-    self.catalogJson = json.isEmpty ? "{\"ok\":true,\"items\":[]}" : json
+    self.catalogJson = json.isEmpty ? "{\\"ok\\":true,\\"items\\":[]}" : json
     if let data = json.data(using: .utf8),
        let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
        let items = obj["items"] as? [[String: Any]] {
@@ -5041,7 +5041,7 @@ private final class DvaLanDiscoveryManager: NSObject, @unchecked Sendable {
         "name": Data(String(dname.prefix(40)).utf8),
         "plat": Data("ios".utf8)
       ]
-      svc.setTXTRecord(NetService.data(fromTXTRecord: txtDict))
+      _ = svc.setTXTRecord(NetService.data(fromTXTRecord: txtDict))
       svc.publish()
 
 #if canImport(Network)
