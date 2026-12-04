@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator,
   Animated,
   Easing,
   FlatList,
@@ -21,7 +20,7 @@ import { GlassSurface, WaterDropPopupView } from '../components/GlassSurface';
 import { MovieCard } from '../components/MovieCard';
 import { BouncyDiffItem, useListDiffTransition } from '../components/BouncyDiffMotion';
 import { SkeletonCrossfade } from '../components/SkeletonCrossfade';
-import { ExploreGridSkeleton } from '../components/SkeletonLoaders';
+import { ExploreGridFooterSkeleton, ExploreGridSkeleton } from '../components/SkeletonLoaders';
 import { COLORS } from '../constants/config';
 import { fetchMoviesCatalogApi } from '../services/api';
 import { isNetworkError, reportNetworkFailure } from '../services/networkService';
@@ -101,6 +100,7 @@ export function ExploreScreen({
   const [loading, setLoading] = useState(!initialExploreCache);
   const [loadingMore, setLoadingMore] = useState(false);
   const requestSeqRef = useRef(0);
+  const appendSeqRef = useRef(0);
   const lastRecoveryRevRef = useRef(networkRecoveryRev);
 
   const activeExploreKey = exploreCacheKey(type, genre, country, sort);
@@ -112,6 +112,7 @@ export function ExploreScreen({
   const loadCatalog = useCallback(
     async (targetPage: number, append: boolean) => {
       const reqId = append ? requestSeqRef.current : ++requestSeqRef.current;
+      const appendId = ++appendSeqRef.current;
       const startedAt = Date.now();
       const cacheKey = exploreCacheKey(type, genre, country, sort);
       const cached = !append && targetPage === 1 ? getCachedPageSync<ExploreCachePayload>(cacheKey) : null;
@@ -119,15 +120,18 @@ export function ExploreScreen({
 
       if (append) {
         setLoadingMore(true);
-      } else if (hasCachedImmediate && cached) {
-        if (cached.data.filters?.genres?.length) setGenres(cached.data.filters.genres);
-        if (cached.data.filters?.countries?.length) setCountries(cached.data.filters.countries);
-        setTotalPages(cached.data.total_pages || 1);
-        setPage(1);
-        setItems(cached.data.data || []);
-        setLoading(false);
       } else {
-        setLoading(true);
+        setLoadingMore(false);
+        if (hasCachedImmediate && cached) {
+          if (cached.data.filters?.genres?.length) setGenres(cached.data.filters.genres);
+          if (cached.data.filters?.countries?.length) setCountries(cached.data.filters.countries);
+          setTotalPages(cached.data.total_pages || 1);
+          setPage(1);
+          setItems(cached.data.data || []);
+          setLoading(false);
+        } else {
+          setLoading(true);
+        }
       }
 
       try {
@@ -162,6 +166,9 @@ export function ExploreScreen({
           void reportNetworkFailure();
         }
       } finally {
+        if (append && appendId === appendSeqRef.current) {
+          setLoadingMore(false);
+        }
         if (reqId !== requestSeqRef.current) return;
         if (append) {
           setLoadingMore(false);
@@ -384,7 +391,9 @@ export function ExploreScreen({
             <Text style={styles.emptyText}>Không tìm thấy phim phù hợp bộ lọc.</Text>
           }
           ListFooterComponent={
-            loadingMore ? <ActivityIndicator color={COLORS.accent} style={{ marginVertical: 14 }} /> : undefined
+            loadingMore ? (
+              <ExploreGridFooterSkeleton cardWidth={gridCardWidth} active={loadingMore} />
+            ) : undefined
           }
         />
       </SkeletonCrossfade>

@@ -127,6 +127,7 @@ let currentDownloadingProgress = 0;
 let readyRevision = 0;
 let batchFetchPromise: Promise<void> | null = null;
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
+const transientRetryCounts = new Map<string, number>();
 let priorityUnsubscribe: (() => void) | null = null;
 let appStateSub: { remove: () => void } | null = null;
 let lastGuardChannelActive = false;
@@ -272,6 +273,10 @@ function isWifiBlockedNow(): boolean {
 }
 
 function abortActiveWork(): void {
+  if (retryTimer) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+  }
   if (currentAbortController) {
     try {
       currentAbortController.abort();
@@ -720,6 +725,7 @@ async function runPreloadWorkerLoop(): Promise<void> {
       currentAbortController = ctrl;
       try {
         await processOneShortRecord(nextTarget, ctrl.signal);
+        transientRetryCounts.delete(nextTarget.id);
       } catch (err: any) {
         const msg = String(err?.message || '');
         if (msg === 'ABORTED' || ctrl.signal.aborted) {
@@ -739,18 +745,46 @@ async function runPreloadWorkerLoop(): Promise<void> {
           syncShortsBgGuard(false);
           break;
         } else {
-          // Permanent/out_of_range failure -> remove from deck & replace immediately so full N/N batch completes
-          recordWatchedKey(nextTarget.id);
-          await deleteRecordFiles(nextTarget);
-          const rmIdx = deck.indexOf(nextTarget);
-          if (rmIdx >= 0) {
-            deck.splice(rmIdx, 1);
-            if (rmIdx < cursorIndex) {
-              cursorIndex = Math.max(0, cursorIndex - 1);
+          const isPermanent =
+            msg.startsWith('PERMANENT_') ||
+            msg === 'SERVER_NOT_FOUND' ||
+            msg === 'HTTP_404' ||
+            msg === 'HTTP_410' ||
+            msg === 'NO_PRELOAD_DIR';
+          const attempts = (transientRetryCounts.get(nextTarget.id) || 0) + 1;
+          if (isPermanent || attempts >= 3) {
+            // Permanent/out_of_range failure (or max transient retries reached) -> remove from deck & replace
+            transientRetryCounts.delete(nextTarget.id);
+            recordWatchedKey(nextTarget.id);
+            await deleteRecordFiles(nextTarget);
+            const rmIdx = deck.indexOf(nextTarget);
+            if (rmIdx >= 0) {
+              deck.splice(rmIdx, 1);
+              if (rmIdx < cursorIndex) {
+                cursorIndex = Math.max(0, cursorIndex - 1);
+              }
             }
+            persistManifest();
+            notifyListeners();
+          } else {
+            // Transient error (e.g. SERVER_CUT_TIMEOUT, 5xx, network drop): keep queued and retry after backoff
+            transientRetryCounts.set(nextTarget.id, attempts);
+            nextTarget.status = 'queued';
+            nextTarget.progress = 0;
+            nextTarget.error = msg || 'TRANSIENT_ERROR';
+            syncShortsBgGuard(false);
+            persistManifest();
+            notifyListeners();
+            const delayMs = Math.min(12000, 2500 * attempts);
+            if (retryTimer) {
+              clearTimeout(retryTimer);
+            }
+            retryTimer = setTimeout(() => {
+              retryTimer = null;
+              triggerShortsPreloadEvaluation();
+            }, delayMs);
+            break;
           }
-          persistManifest();
-          notifyListeners();
         }
       } finally {
         if (currentAbortController === ctrl) {
@@ -1141,6 +1175,7 @@ export async function clearAllShortsPreloadWithStats(): Promise<{
   deck = [];
   cursorIndex = 0;
   watchedHistoryKeys = [];
+  transientRetryCounts.clear();
   readyRevision++;
   lastPauseReason = policy.enabled ? 'none' : 'disabled';
 

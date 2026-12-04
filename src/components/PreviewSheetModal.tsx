@@ -35,6 +35,7 @@ import { BouncyButton } from './BouncyButton';
 import { AnimatedProgressBar } from './BouncyDiffMotion';
 import { GlassSurface } from './GlassSurface';
 import { CachedImage } from './LazyImage';
+import { normalizeServerEpisodeBadge } from './MovieCard';
 import { SkeletonCrossfade } from './SkeletonCrossfade';
 import { PreviewSheetSkeleton } from './SkeletonLoaders';
 
@@ -774,13 +775,14 @@ export function PreviewSheetModal({
     trailerOpacity.setValue(0);
 
     (async () => {
+      const normEp = normalizeServerEpisodeBadge(info);
       const resolvedTrailer = await resolvePlayableTrailer({
         titleDot: info.title_dot,
         isTvSeries: info.is_tvseries,
         hlsUrl: info.url_trailer_hls,
         streamUrl: info.url_trailer_stream,
         fallbackUrl: info.url_trailer_fallback,
-        serverEpisodeStatus: info.server_episode_status,
+        serverEpisodeStatus: normEp.status,
         signal: controller.signal,
         timeoutMs: 3500,
       });
@@ -1031,16 +1033,18 @@ export function PreviewSheetModal({
                         <View style={styles.qualityPill}>
                           <Text style={styles.qualityText}>{info.video_quality || 'HD'}</Text>
                         </View>
-                        {info.server_episode_label ? (() => {
-                          const epBadge = getServerEpisodeBadgeStyle(info.server_episode_status);
+                        {(() => {
+                          const normEp = normalizeServerEpisodeBadge(info);
+                          if (!normEp.label) return null;
+                          const epBadge = getServerEpisodeBadgeStyle(normEp.status);
                           return (
                             <View style={[styles.epStatusPill, epBadge.box]}>
                               <Text style={[styles.epStatusText, epBadge.text]}>
-                                {info.server_episode_label}
+                                {normEp.label}
                               </Text>
                             </View>
                           );
-                        })() : null}
+                        })()}
                       </View>
 
                       {progressPct > 0 || info.time_remaining ? (
@@ -1070,7 +1074,8 @@ export function PreviewSheetModal({
                           style={styles.playBtn}
                           onPress={() => {
                             if (!info || info.videos_id !== videosId) return;
-                            if (showUnavailableMovieAlert(info.title, info.server_episode_status)) {
+                            const normEp = normalizeServerEpisodeBadge(info);
+                            if (showUnavailableMovieAlert(info.title, normEp.status)) {
                               return;
                             }
                             Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);

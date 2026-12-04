@@ -54,6 +54,20 @@ function homeCacheKey(mode: string, genreId: string): string {
   return `home:${mode || 'home'}:${genreId || 'all'}`;
 }
 
+function sanitizeGenres(list?: FilterOption[] | null): FilterOption[] {
+  if (!Array.isArray(list)) return [];
+  return list.filter((g) => Boolean(g && typeof g.name === 'string' && g.name.trim().length > 0));
+}
+
+function buildHeroContentSig(list: MovieItem[]): string {
+  return list
+    .map(
+      (m) =>
+        `${m.videos_id}:${m.title_primary || m.title || ''}:${(m.description || '').slice(0, 48)}:${m.video_quality || ''}`
+    )
+    .join('|');
+}
+
 const STEP_X_BY_LAYOUT: Record<string, number> = {
   watched: 282,
   theatrical: 326,
@@ -209,15 +223,20 @@ export function HomeScreen({
   const [mode, setMode] = useState('home');
   const [selectedGenreId, setSelectedGenreId] = useState('');
   const [selectedGenreName, setSelectedGenreName] = useState('');
-  const [genresList, setGenresList] = useState<FilterOption[]>(
-    () => getCachedPageSync<HomeHubCachePayload>(homeCacheKey('home', ''))?.data.genres || []
+  const [genresList, setGenresList] = useState<FilterOption[]>(() =>
+    sanitizeGenres(getCachedPageSync<HomeHubCachePayload>(homeCacheKey('home', ''))?.data.genres)
   );
+  const genresListRef = useRef<FilterOption[]>(genresList);
+  genresListRef.current = genresList;
   const [genreSheetOpen, setGenreSheetOpen] = useState(false);
 
   const initialCache = getCachedPageSync<HomeHubCachePayload>(homeCacheKey('home', ''));
   const [loading, setLoading] = useState(!initialCache);
   const [refreshing, setRefreshing] = useState(false);
   const [heroList, setHeroList] = useState<MovieItem[]>(() => initialCache?.data.hero || []);
+  const heroListRef = useRef<MovieItem[]>(heroList);
+  heroListRef.current = heroList;
+  const [heroApiUpdateSeq, setHeroApiUpdateSeq] = useState(0);
   const [sections, setSections] = useState<HomeSection[]>(() => initialCache?.data.sections || []);
   const [revealedSectionIds, setRevealedSectionIds] = useState<Record<string, boolean>>(() => {
     const firstId = initialCache?.data.sections?.[0]?.id;
@@ -290,6 +309,14 @@ export function HomeScreen({
       const cacheKey = homeCacheKey(targetMode, genreId);
       const cached = !isRefresh && !silent ? getCachedPageSync<HomeHubCachePayload>(cacheKey) : null;
       const hasCachedImmediate = Boolean(cached && (cached.data.sections?.length || cached.data.hero?.length));
+      const isFilteredTarget = targetMode !== 'home' || genreId !== '';
+      const homeFallback =
+        !isRefresh && !silent && !hasCachedImmediate && isFilteredTarget
+          ? getCachedPageSync<HomeHubCachePayload>(homeCacheKey('home', ''))
+          : null;
+      const hasHomeFallback = Boolean(
+        homeFallback && (homeFallback.data.sections?.length || homeFallback.data.hero?.length)
+      );
 
       if (hasCachedImmediate && cached) {
         sectionOffsetsRef.current = {};
@@ -299,11 +326,35 @@ export function HomeScreen({
         if (cachedSections[0]?.id) {
           initialRevealed[cachedSections[0].id] = true;
         }
+        if (cachedSections[1]?.id) {
+          initialRevealed[cachedSections[1].id] = true;
+        }
         setRevealedSectionIds(initialRevealed);
         setHeroList(cached.data.hero || []);
         setSections(cachedSections);
-        if (cached.data.genres && cached.data.genres.length > 0) {
-          setGenresList(cached.data.genres);
+        const cleanCachedGenres = sanitizeGenres(cached.data.genres);
+        if (cleanCachedGenres.length > 0) {
+          setGenresList(cleanCachedGenres);
+        }
+        setLoading(false);
+        setRefreshing(false);
+      } else if (hasHomeFallback && homeFallback) {
+        sectionOffsetsRef.current = {};
+        scrollYRef.current = 0;
+        const fbSections = homeFallback.data.sections || [];
+        const initialRevealed: Record<string, boolean> = {};
+        if (fbSections[0]?.id) {
+          initialRevealed[fbSections[0].id] = true;
+        }
+        if (fbSections[1]?.id) {
+          initialRevealed[fbSections[1].id] = true;
+        }
+        setRevealedSectionIds(initialRevealed);
+        setHeroList(homeFallback.data.hero || []);
+        setSections(fbSections);
+        const cleanFbGenres = sanitizeGenres(homeFallback.data.genres);
+        if (cleanFbGenres.length > 0) {
+          setGenresList(cleanFbGenres);
         }
         setLoading(false);
         setRefreshing(false);
@@ -312,33 +363,55 @@ export function HomeScreen({
         else setLoading(true);
       }
 
-      const effectiveSilent = silent || hasCachedImmediate;
+      const effectiveSilent = silent || hasCachedImmediate || hasHomeFallback;
 
       try {
         const res = await fetchHomeHubApi(targetMode, genreId);
         if (reqId !== requestSeqRef.current) return;
         const nextSections = res.sections || [];
-        if (!effectiveSilent) {
+        const prevSecSig = sectionsRef.current.map((s) => s.id).join('|');
+        const nextSecSig = nextSections.map((s) => s.id).join('|');
+        if (!effectiveSilent || prevSecSig !== nextSecSig) {
           sectionOffsetsRef.current = {};
-          scrollYRef.current = 0;
+          if (!effectiveSilent) {
+            scrollYRef.current = 0;
+          }
           const initialRevealed: Record<string, boolean> = {};
           if (nextSections[0]?.id) {
             initialRevealed[nextSections[0].id] = true;
           }
+          if (nextSections[1]?.id) {
+            initialRevealed[nextSections[1].id] = true;
+          }
           setRevealedSectionIds(initialRevealed);
+          requestAnimationFrame(() => {
+            if (reqId === requestSeqRef.current) {
+              scheduleRevealCheck();
+            }
+          });
         }
         const nextHero = res.hero || [];
+        const hadVisibleHero = heroListRef.current.length > 0;
+        const heroChangedByApi =
+          hadVisibleHero &&
+          nextHero.length > 0 &&
+          buildHeroContentSig(heroListRef.current) !== buildHeroContentSig(nextHero);
         setHeroList(nextHero);
+        if (heroChangedByApi) {
+          setHeroApiUpdateSeq((seq) => seq + 1);
+        }
         setSections(nextSections);
-        if (res.genres && res.genres.length > 0) {
-          setGenresList(res.genres);
+        const cleanResGenres = sanitizeGenres(res.genres);
+        const nextGenres = cleanResGenres.length > 0 ? cleanResGenres : genresListRef.current;
+        if (cleanResGenres.length > 0) {
+          setGenresList(cleanResGenres);
         }
         void setCachedPage<HomeHubCachePayload>(
           cacheKey,
           {
             hero: nextHero,
             sections: nextSections,
-            genres: res.genres && res.genres.length > 0 ? res.genres : genresList,
+            genres: nextGenres,
           },
           { userScoped: true }
         );
@@ -391,7 +464,14 @@ export function HomeScreen({
           showNetworkRequiredAlert('info', catLabel);
           return;
         }
-        if (!nextCached) {
+        const homeFallback =
+          !nextCached && (nextMode !== 'home' || nextGenreId !== '')
+            ? getCachedPageSync<HomeHubCachePayload>(homeCacheKey('home', ''))
+            : null;
+        const hasHomeFallback = Boolean(
+          homeFallback && (homeFallback.data.sections?.length || homeFallback.data.hero?.length)
+        );
+        if (!nextCached && !hasHomeFallback) {
           setLoading(true);
         }
       }
@@ -748,6 +828,7 @@ export function HomeScreen({
                 items={heroList}
                 topInset={insets.top}
                 isActive={Boolean(isFocused)}
+                apiUpdateSeq={heroApiUpdateSeq}
                 onPlay={onPlayDirect}
                 onToggleWishlist={handleToggleWishlist}
                 onOpenDetail={onOpenDetail}
@@ -874,7 +955,7 @@ export function HomeScreen({
                       Tất cả thể loại
                     </Text>
                   </BouncyButton>
-                  {genresList.map((g) => {
+                  {sanitizeGenres(genresList).map((g) => {
                     const isSel = selectedGenreId === String(g.id);
                     return (
                       <BouncyButton

@@ -11,6 +11,7 @@ import {
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import MaskedViewRaw from '@react-native-masked-view/masked-view';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useVideoPlayer, VideoView } from 'expo-video';
 import * as Haptics from 'expo-haptics';
@@ -19,13 +20,22 @@ import { MovieItem } from '../types/models';
 import { BouncyButton } from './BouncyButton';
 import { GlassSurface } from './GlassSurface';
 import { CachedImage, LazyImage } from './LazyImage';
-import { useShimmerProgress } from './SkeletonLoaders';
+import { HeroInfoSkeletonLayer, useShimmerProgress } from './SkeletonLoaders';
 import { resolvePlayableTrailer } from '../services/trailerService';
+
+const MaskedView = MaskedViewRaw as unknown as React.ComponentType<
+  React.ComponentProps<typeof View> & {
+    maskElement: React.ReactElement;
+    androidRenderingMode?: 'software' | 'hardware';
+    children?: React.ReactNode;
+  }
+>;
 
 interface Hero3DCarouselProps {
   items: MovieItem[];
   topInset: number;
   isActive?: boolean;
+  apiUpdateSeq?: number;
   onPlay: (item: MovieItem) => void;
   onToggleWishlist: (item: MovieItem) => void;
   onOpenDetail: (videosId: number) => void;
@@ -53,6 +63,7 @@ export function Hero3DCarousel({
   items,
   topInset,
   isActive = true,
+  apiUpdateSeq = 0,
   onPlay,
   onToggleWishlist,
   onOpenDetail,
@@ -64,6 +75,7 @@ export function Hero3DCarousel({
   const [trailerReady, setTrailerReady] = useState(false);
   const [trailerBuffering, setTrailerBuffering] = useState(false);
   const [trailerMuted, setTrailerMuted] = useState(true);
+  const [heroMetaTransitioning, setHeroMetaTransitioning] = useState(false);
 
   const deckScale = useRef(new Animated.Value(1)).current;
   const infoFade = useRef(new Animated.Value(1)).current;
@@ -71,7 +83,14 @@ export function Hero3DCarousel({
   const dockProgress = useRef(new Animated.Value(0)).current; // 0 = centered top deck, 1 = docked left beside info
   const layoutProgress = useRef(new Animated.Value(0)).current; // non-native driver for left padding & minHeight
   const trailerOpacity = useRef(new Animated.Value(0)).current;
+  const metaSkeletonOpacity = useRef(new Animated.Value(0)).current;
+  const metaRevealProgress = useRef(new Animated.Value(1)).current;
   const playSkeletonProgress = useShimmerProgress(trailerBuffering && !isDocked && isActive);
+
+  const prevApiUpdateSeqRef = useRef(apiUpdateSeq);
+  const isBouncingDeckRef = useRef(false);
+  const metaTransitionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const metaRevealAnimRef = useRef<Animated.CompositeAnimation | null>(null);
 
   const activeIndexRef = useRef(0);
   activeIndexRef.current = activeIndex;
@@ -247,9 +266,10 @@ export function Hero3DCarousel({
     };
   }, [clearBufferingState, trailerPlayer, trailerOpacity]);
 
+  const heroIdsSig = items.map((m) => m.videos_id).join(',');
   useEffect(() => {
     setActiveIndex(0);
-  }, [items.length]);
+  }, [heroIdsSig]);
 
   const goToIndex = useCallback(
     (targetIdx: number) => {
@@ -340,7 +360,9 @@ export function Hero3DCarousel({
       collapseAnimRef.current = expandAnim;
       expandAnim.start();
     } else {
-      spreadProgress.setValue(1);
+      if (!isBouncingDeckRef.current) {
+        spreadProgress.setValue(1);
+      }
       dockProgress.setValue(0);
       layoutProgress.setValue(0);
     }
@@ -427,6 +449,94 @@ export function Hero3DCarousel({
     stopTrailerImmediately,
     goToIndex,
   ]);
+
+  // API content update effect:
+  // - Region 1 (3D deck): GPU spring bounce on deckScale & spreadProgress
+  // - Region 2 (metadata): Skeleton shimmer + MaskedView reveal into updated title/meta/desc
+  useEffect(() => {
+    if (apiUpdateSeq <= 0 || apiUpdateSeq === prevApiUpdateSeqRef.current) {
+      return;
+    }
+    prevApiUpdateSeqRef.current = apiUpdateSeq;
+
+    deckScale.stopAnimation();
+    deckScale.setValue(0.84);
+    Animated.spring(deckScale, {
+      toValue: 1,
+      stiffness: 255,
+      damping: 9.5,
+      mass: 0.9,
+      useNativeDriver: true,
+    }).start();
+
+    if (!hasCollapsedRef.current) {
+      isBouncingDeckRef.current = true;
+      spreadProgress.stopAnimation();
+      spreadProgress.setValue(0.55);
+      Animated.spring(spreadProgress, {
+        toValue: 1,
+        stiffness: 215,
+        damping: 10.5,
+        mass: 0.92,
+        useNativeDriver: true,
+      }).start(() => {
+        isBouncingDeckRef.current = false;
+      });
+    }
+
+    if (metaTransitionTimerRef.current) {
+      clearTimeout(metaTransitionTimerRef.current);
+      metaTransitionTimerRef.current = null;
+    }
+    if (metaRevealAnimRef.current) {
+      metaRevealAnimRef.current.stop();
+      metaRevealAnimRef.current = null;
+    }
+
+    setHeroMetaTransitioning(true);
+    metaSkeletonOpacity.stopAnimation();
+    metaRevealProgress.stopAnimation();
+    metaSkeletonOpacity.setValue(1);
+    metaRevealProgress.setValue(0);
+
+    metaTransitionTimerRef.current = setTimeout(() => {
+      metaTransitionTimerRef.current = null;
+      const anim = Animated.parallel([
+        Animated.timing(metaSkeletonOpacity, {
+          toValue: 0,
+          duration: 230,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        }),
+        Animated.spring(metaRevealProgress, {
+          toValue: 1,
+          stiffness: 215,
+          damping: 16,
+          mass: 0.9,
+          useNativeDriver: true,
+        }),
+      ]);
+      metaRevealAnimRef.current = anim;
+      anim.start(({ finished }) => {
+        if (finished) {
+          setHeroMetaTransitioning(false);
+        }
+      });
+    }, 210);
+  }, [apiUpdateSeq, deckScale, spreadProgress, metaSkeletonOpacity, metaRevealProgress]);
+
+  useEffect(() => {
+    return () => {
+      if (metaTransitionTimerRef.current) {
+        clearTimeout(metaTransitionTimerRef.current);
+        metaTransitionTimerRef.current = null;
+      }
+      if (metaRevealAnimRef.current) {
+        metaRevealAnimRef.current.stop();
+        metaRevealAnimRef.current = null;
+      }
+    };
+  }, []);
 
   const panResponder = useMemo(
     () =>
@@ -587,6 +697,43 @@ export function Hero3DCarousel({
     activeItem.total_view && activeItem.total_view > 0
       ? `(${activeItem.total_view.toLocaleString('en-US')} lượt xem)`
       : '';
+  const metaTranslateY = metaRevealProgress.interpolate({
+    inputRange: [0, 1],
+    outputRange: [10, 0],
+  });
+  const metaMaskSweepY = metaRevealProgress.interpolate({
+    inputRange: [0, 1],
+    outputRange: [-18, 0],
+  });
+  const heroMetaElements = (
+    <>
+      <View style={styles.typePill}>
+        <Text style={styles.typePillText}>
+          {activeItem.is_tvseries === 1 ? 'Phim bộ' : 'Phim lẻ'}
+        </Text>
+      </View>
+
+      <Text style={styles.title} numberOfLines={2}>
+        {activeItem.title_primary || activeItem.title}
+      </Text>
+
+      <Text style={styles.metaText} numberOfLines={1}>
+        {metaPieces.join('  •  ')}
+      </Text>
+
+      <View style={styles.ratingRow}>
+        <Ionicons name="star" size={14} color={COLORS.accentGold} />
+        <Text style={styles.ratingBold}>{ratingText}</Text>
+        {viewText ? <Text style={styles.ratingMuted}>{viewText}</Text> : null}
+      </View>
+
+      {activeItem.description ? (
+        <Text style={styles.desc} numberOfLines={3}>
+          {activeItem.description}
+        </Text>
+      ) : null}
+    </>
+  );
 
   return (
     <View style={[styles.shell, { paddingTop: topInset + 104 }]}>
@@ -769,31 +916,51 @@ export function Hero3DCarousel({
             { paddingLeft: infoLeftPadding, minHeight: infoMinHeight },
           ]}
         >
-          <View style={styles.typePill}>
-            <Text style={styles.typePillText}>
-              {activeItem.is_tvseries === 1 ? 'Phim bộ' : 'Phim lẻ'}
-            </Text>
+          <View style={styles.heroMetaWrap}>
+            {heroMetaTransitioning ? (
+              <MaskedView
+                style={styles.heroMetaMaskWrap}
+                maskElement={
+                  <Animated.View
+                    pointerEvents="none"
+                    style={[
+                      StyleSheet.absoluteFill,
+                      { transform: [{ translateY: metaMaskSweepY }] },
+                    ]}
+                  >
+                    <LinearGradient
+                      colors={['#000000', '#000000', 'transparent']}
+                      locations={[0, 0.78, 1]}
+                      style={StyleSheet.absoluteFill}
+                    />
+                  </Animated.View>
+                }
+              >
+                <Animated.View
+                  style={[
+                    styles.heroMetaInnerCol,
+                    {
+                      opacity: metaRevealProgress,
+                      transform: [{ translateY: metaTranslateY }],
+                    },
+                  ]}
+                >
+                  {heroMetaElements}
+                </Animated.View>
+              </MaskedView>
+            ) : (
+              <View style={styles.heroMetaInnerCol}>{heroMetaElements}</View>
+            )}
+
+            {heroMetaTransitioning ? (
+              <Animated.View
+                pointerEvents="none"
+                style={[StyleSheet.absoluteFill, { opacity: metaSkeletonOpacity }]}
+              >
+                <HeroInfoSkeletonLayer active={heroMetaTransitioning} />
+              </Animated.View>
+            ) : null}
           </View>
-
-          <Text style={styles.title} numberOfLines={2}>
-            {activeItem.title_primary || activeItem.title}
-          </Text>
-
-          <Text style={styles.metaText} numberOfLines={1}>
-            {metaPieces.join('  •  ')}
-          </Text>
-
-          <View style={styles.ratingRow}>
-            <Ionicons name="star" size={14} color={COLORS.accentGold} />
-            <Text style={styles.ratingBold}>{ratingText}</Text>
-            {viewText ? <Text style={styles.ratingMuted}>{viewText}</Text> : null}
-          </View>
-
-          {activeItem.description ? (
-            <Text style={styles.desc} numberOfLines={3}>
-              {activeItem.description}
-            </Text>
-          ) : null}
 
           {isDocked ? (
             <BouncyButton
@@ -1072,6 +1239,18 @@ const styles = StyleSheet.create({
     alignItems: 'flex-start',
     gap: 6,
     position: 'relative',
+  },
+  heroMetaWrap: {
+    width: '100%',
+    position: 'relative',
+  },
+  heroMetaMaskWrap: {
+    width: '100%',
+  },
+  heroMetaInnerCol: {
+    width: '100%',
+    alignItems: 'flex-start',
+    gap: 6,
   },
   dockedPosterHitbox: {
     position: 'absolute',

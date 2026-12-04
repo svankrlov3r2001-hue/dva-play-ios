@@ -28,7 +28,7 @@ import {
 } from '../components/BouncyDiffMotion';
 import { GlassSurface } from '../components/GlassSurface';
 import { CachedImage } from '../components/LazyImage';
-import { MovieCard } from '../components/MovieCard';
+import { MovieCard, normalizeServerEpisodeBadge } from '../components/MovieCard';
 import { OfflineDownloadSheet } from '../components/OfflineDownloadSheet';
 import { SkeletonCrossfade } from '../components/SkeletonCrossfade';
 import { MovieDetailSkeleton } from '../components/SkeletonLoaders';
@@ -440,7 +440,8 @@ export function MovieDetailScreen({
 
   const handlePlayPrimary = () => {
     if (!movie || movie.videos_id !== videosId) return;
-    if (showUnavailableMovieAlert(movie.title, movie.server_episode_status)) return;
+    const normEp = normalizeServerEpisodeBadge(movie);
+    if (showUnavailableMovieAlert(movie.title, normEp.status)) return;
     const hist = movie.watch_history;
     const defaultSeasonEps = movie.seasons?.[0]?.episodes?.length ? movie.seasons[0].episodes : movie.episodes;
     const firstEp = pickFirstEpisodeInList(defaultSeasonEps);
@@ -553,16 +554,18 @@ export function MovieDetailScreen({
                     <View style={styles.qualPill}>
                       <Text style={styles.qualText}>{movie.video_quality || 'HD'}</Text>
                     </View>
-                    {movie.server_episode_label ? (() => {
-                      const epBadge = getServerEpisodeBadgeStyle(movie.server_episode_status);
+                    {(() => {
+                      const normEp = normalizeServerEpisodeBadge(movie);
+                      if (!normEp.label) return null;
+                      const epBadge = getServerEpisodeBadgeStyle(normEp.status);
                       return (
                         <View style={[styles.epStatusPill, epBadge.box]}>
                           <Text style={[styles.epStatusText, epBadge.text]}>
-                            {movie.server_episode_label}
+                            {normEp.label}
                           </Text>
                         </View>
                       );
-                    })() : null}
+                    })()}
                   </View>
                   {movie.genres.length > 0 ? (
                     <Text style={styles.genreLine} numberOfLines={2}>
@@ -746,16 +749,18 @@ export function MovieDetailScreen({
                       <Text style={[styles.subHeading, { marginBottom: 0 }]}>
                         Danh sách tập ({seasonEpisodes.length})
                       </Text>
-                      {movie.server_episode_label ? (() => {
-                        const epBadge = getServerEpisodeBadgeStyle(movie.server_episode_status);
+                      {(() => {
+                        const normEp = normalizeServerEpisodeBadge(movie);
+                        if (!normEp.label) return null;
+                        const epBadge = getServerEpisodeBadgeStyle(normEp.status);
                         return (
                           <View style={[styles.epStatusPill, epBadge.box]}>
                             <Text style={[styles.epStatusText, epBadge.text]}>
-                              {movie.server_episode_label}
+                              {normEp.label}
                             </Text>
                           </View>
                         );
-                      })() : null}
+                      })()}
                     </View>
                     <View style={styles.epGrid}>
                       {seasonEpisodes.map((ep, idx) => {
@@ -790,7 +795,8 @@ export function MovieDetailScreen({
                               <BouncyButton
                                 style={[styles.epBtn, isActive && styles.epBtnActive]}
                                 onPress={() => {
-                                  if (showUnavailableMovieAlert(movie.title, movie.server_episode_status)) {
+                                  const normEp = normalizeServerEpisodeBadge(movie);
+                                  if (showUnavailableMovieAlert(movie.title, normEp.status)) {
                                     return;
                                   }
                                   Haptics.selectionAsync();
@@ -837,7 +843,8 @@ export function MovieDetailScreen({
                           key={src.video_file_id}
                           style={styles.epBtn}
                           onPress={() => {
-                            if (showUnavailableMovieAlert(movie.title, movie.server_episode_status)) {
+                            const normEp = normalizeServerEpisodeBadge(movie);
+                            if (showUnavailableMovieAlert(movie.title, normEp.status)) {
                               return;
                             }
                             Haptics.selectionAsync();

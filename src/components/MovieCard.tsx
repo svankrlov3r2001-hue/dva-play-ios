@@ -7,6 +7,23 @@ import { MovieItem, ServerEpisodeStatus } from '../types/models';
 import { BouncyButton } from './BouncyButton';
 import { LazyImage } from './LazyImage';
 
+export function normalizeServerEpisodeBadge(item: {
+  is_tvseries?: number;
+  total_episodes_count?: number;
+  server_episode_status?: ServerEpisodeStatus;
+  server_episode_label?: string;
+}): { status: ServerEpisodeStatus; label: string } {
+  const rawLabel = String(item.server_episode_label || '').trim();
+  const rawStatus = (item.server_episode_status || '') as ServerEpisodeStatus;
+  const isZeroDbTv =
+    (item.is_tvseries === 1 && item.total_episodes_count === 0 && rawLabel.length > 0) ||
+    /\/\s*0+\s*t[ậa]p/i.test(rawLabel);
+  if (isZeroDbTv) {
+    return { status: 'upcoming', label: 'Sắp công chiếu' };
+  }
+  return { status: rawStatus, label: rawLabel };
+}
+
 function getServerEpisodeBadgeStyle(status?: ServerEpisodeStatus) {
   if (status === 'incomplete') {
     return {
@@ -333,8 +350,10 @@ export function MovieCard({
           >
             <Ionicons name="close" size={14} color="#FFF" />
           </BouncyButton>
-        ) : item.server_episode_label ? (() => {
-          const epBadge = getServerEpisodeBadgeStyle(item.server_episode_status);
+        ) : (() => {
+          const normEp = normalizeServerEpisodeBadge(item);
+          if (!normEp.label) return null;
+          const epBadge = getServerEpisodeBadgeStyle(normEp.status);
           return (
             <View style={[styles.epStatusBadge, epBadge.box]}>
               <Text
@@ -343,11 +362,11 @@ export function MovieCard({
                 adjustsFontSizeToFit
                 minimumFontScale={0.82}
               >
-                {item.server_episode_label}
+                {normEp.label}
               </Text>
             </View>
           );
-        })() : null}
+        })()}
         <View style={[styles.floatingSplitBadgesCenter, watchedPct > 0 && { bottom: 12 }]}>
           <View style={styles.splitSubHalf}>
             <Text style={styles.splitPillText}>P.Đề</Text>

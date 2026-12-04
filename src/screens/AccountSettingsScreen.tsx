@@ -4,6 +4,7 @@ import {
   Animated,
   Easing,
   Image,
+  LayoutAnimation,
   Linking,
   ScrollView,
   StyleSheet,
@@ -119,6 +120,7 @@ import {
 const SETTINGS_SECTION_TITLES = [
   { key: 'experience', label: 'Trải nghiệm xem phim' },
   { key: 'storage', label: 'Lưu trữ & Ngoại tuyến' },
+  { key: 'shorts', label: 'Video ngắn (Shorts)' },
   { key: 'notifications', label: 'Thông báo' },
   { key: 'security', label: 'Bảo mật & Kết nối' },
   { key: 'app', label: 'Ứng dụng & Cập nhật' },
@@ -1356,36 +1358,6 @@ export function AccountSettingsScreen({
           </View>
 
           <View style={styles.insetDivider} />
-          <View style={styles.groupedColumnRow}>
-            <View style={styles.storageTopRow}>
-              <View style={[styles.iosBadge, { backgroundColor: '#FF2D55' }]}>
-                <Ionicons name="film" size={16} color="#FFFFFF" />
-              </View>
-              <View style={{ flex: 1 }}>
-                <Text style={styles.settingLabel}>Video ngắn tải trước (Shorts)</Text>
-                <Text style={styles.settingDesc}>
-                  {`${shortsPreloadStats.readyCount}/${shortsPreloadCount} video • Đã dùng ${formatBytes(shortsPreloadStats.totalBytes)} / ${shortsStorageLimitGb} GB • ${shortsPreloadStatusText}`}
-                </Text>
-              </View>
-              <BouncyButton
-                style={[styles.cleanPillBtn, !hasAnyShortsPreload && { opacity: 0.45 }]}
-                onPress={handleClearShortsPreload}
-                disabled={!hasAnyShortsPreload}
-              >
-                <Text style={styles.cleanPillTxt}>Dọn sạch</Text>
-              </BouncyButton>
-            </View>
-            <View style={styles.storageTrack}>
-              <LinearGradient
-                colors={['#FF2D55', '#FF6482']}
-                start={{ x: 0, y: 0 }}
-                end={{ x: 1, y: 0 }}
-                style={[styles.storageFill, { width: `${shortsPreloadPct}%` }]}
-              />
-            </View>
-          </View>
-
-          <View style={styles.insetDivider} />
           <IosSwitchRow
             icon="download"
             badgeColor="#0EA5E9"
@@ -1622,6 +1594,137 @@ export function AccountSettingsScreen({
 
           <View style={styles.insetDivider} />
           <CollapsibleSettingsGroup
+            icon="construct"
+            badgeColor="#6366F1"
+            title="Tùy chọn tải & phát nâng cao"
+            summary={storageAdvancedSummary}
+            expanded={storageAdvancedOpen}
+            onToggle={() => setStorageAdvancedOpen((v) => !v)}
+          >
+            <IosSwitchRow
+              icon="phone-portrait"
+              badgeColor="#14B8A6"
+              label="Ưu tiên phát từ máy khi có mạng"
+              desc="Dùng ngay bản ngoại tuyến đã tải để mở tức thì"
+              value={settings.preferOfflineWhenOnline}
+              onChange={(v) => void updateSetting('preferOfflineWhenOnline', v)}
+            />
+
+            <View style={styles.insetDivider} />
+            <View style={styles.groupedColumnRow}>
+              <View style={styles.rowHeaderTop}>
+                <View style={[styles.iosBadge, { backgroundColor: '#6366F1' }]}>
+                  <Ionicons name="git-branch" size={16} color="#FFFFFF" />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.settingLabel}>Số luồng tải song song</Text>
+                  <Text style={styles.settingDesc}>Tăng tốc độ lưu phim ngoại tuyến</Text>
+                </View>
+                <Text style={styles.rightValuePill}>{settings.offlineDownloadConcurrency || 6} luồng</Text>
+              </View>
+              <View style={styles.segmentedControlRow}>
+                {THREAD_COUNT_OPTIONS.map((n) => {
+                  const active = (settings.offlineDownloadConcurrency || 6) === n;
+                  return (
+                    <BouncyButton
+                      key={n}
+                      activeOpacity={0.78}
+                      style={[styles.segmentOption, active && styles.segmentOptionActive]}
+                      onPress={() => {
+                        Haptics.selectionAsync();
+                        void updateSetting('offlineDownloadConcurrency', n);
+                      }}
+                    >
+                      <Text style={[styles.segmentOptionTxt, active && styles.segmentOptionTxtActive]}>
+                        {n}
+                      </Text>
+                    </BouncyButton>
+                  );
+                })}
+              </View>
+            </View>
+
+            <View style={styles.insetDivider} />
+            <IosSwitchRow
+              icon="shield-checkmark"
+              badgeColor="#10B981"
+              label="Chống treo & tự đổi liên kết tải chậm"
+              desc="Tự khởi động lại tiến trình khi tải bị đứng hoặc tốc độ thấp"
+              value={settings.offlineAntiStallEnabled}
+              onChange={(v) => updateOfflinePolicyAndEnforce({ offlineAntiStallEnabled: v })}
+            />
+
+            <View style={styles.insetDivider} />
+            <IosSwitchRow
+              icon="cellular"
+              badgeColor="#F59E0B"
+              label="Tải bằng dữ liệu di động"
+              desc="Tắt để chỉ tải qua Wi-Fi và tiết kiệm dung lượng 4G/5G"
+              value={!settings.wifiOnlyDownload}
+              onChange={(allowCellular) => {
+                const nextWifiOnly = !allowCellular;
+                setOfflineRuntimePolicy({ wifiOnlyDownload: nextWifiOnly });
+                void updateSetting('wifiOnlyDownload', nextWifiOnly);
+                if (allowCellular) {
+                  void resumeBackgroundQueueIfNeeded(true).catch(() => {});
+                }
+              }}
+            />
+
+            <View style={styles.insetDivider} />
+            <IosSwitchRow
+              icon="speedometer"
+              badgeColor="#8B5CF6"
+              label="Ưu tiên băng thông khi đang xem"
+              desc="Giảm ~50% tốc độ tải khi đang phát trực tuyến để tránh giật hình; tự tăng tối đa khi phát từ máy"
+              value={settings.offlineThrottleWhileWatching}
+              onChange={(v) => {
+                setOfflineRuntimePolicy({ throttleWhileWatching: v });
+                void updateSetting('offlineThrottleWhileWatching', v);
+              }}
+            />
+          </CollapsibleSettingsGroup>
+        </GlassSurface>
+
+        {/* Section 2.2: Video ngắn (Shorts) */}
+        <Text
+          style={styles.sectionHeader}
+          onLayout={(e) => handleSectionHeaderLayout('shorts', e.nativeEvent.layout.y)}
+        >
+          VIDEO NGẮN (SHORTS)
+        </Text>
+        <GlassSurface variant="liquid" radius={40} intensity={28} style={styles.insetGroup}>
+          <View style={styles.groupedColumnRow}>
+            <View style={styles.storageTopRow}>
+              <View style={[styles.iosBadge, { backgroundColor: '#FF2D55' }]}>
+                <Ionicons name="film" size={16} color="#FFFFFF" />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.settingLabel}>Video ngắn tải trước (Shorts)</Text>
+                <Text style={styles.settingDesc}>
+                  {`${shortsPreloadStats.readyCount}/${shortsPreloadCount} video • Đã dùng ${formatBytes(shortsPreloadStats.totalBytes)} / ${shortsStorageLimitGb} GB • ${shortsPreloadStatusText}`}
+                </Text>
+              </View>
+              <BouncyButton
+                style={[styles.cleanPillBtn, !hasAnyShortsPreload && { opacity: 0.45 }]}
+                onPress={handleClearShortsPreload}
+                disabled={!hasAnyShortsPreload}
+              >
+                <Text style={styles.cleanPillTxt}>Dọn sạch</Text>
+              </BouncyButton>
+            </View>
+            <View style={styles.storageTrack}>
+              <LinearGradient
+                colors={['#FF2D55', '#FF6482']}
+                start={{ x: 0, y: 0 }}
+                end={{ x: 1, y: 0 }}
+                style={[styles.storageFill, { width: `${shortsPreloadPct}%` }]}
+              />
+            </View>
+          </View>
+
+          <View style={styles.insetDivider} />
+          <CollapsibleSettingsGroup
             icon="flash"
             badgeColor="#FF2D55"
             title="Tải ngầm Video ngắn (Shorts)"
@@ -1725,99 +1828,6 @@ export function AccountSettingsScreen({
               onChange={(v) => {
                 updateShortsPreloadPolicy({ allowCellular: v });
                 void updateSetting('shortsAllowCellular', v);
-              }}
-            />
-          </CollapsibleSettingsGroup>
-
-          <View style={styles.insetDivider} />
-          <CollapsibleSettingsGroup
-            icon="construct"
-            badgeColor="#6366F1"
-            title="Tùy chọn tải & phát nâng cao"
-            summary={storageAdvancedSummary}
-            expanded={storageAdvancedOpen}
-            onToggle={() => setStorageAdvancedOpen((v) => !v)}
-          >
-            <IosSwitchRow
-              icon="phone-portrait"
-              badgeColor="#14B8A6"
-              label="Ưu tiên phát từ máy khi có mạng"
-              desc="Dùng ngay bản ngoại tuyến đã tải để mở tức thì"
-              value={settings.preferOfflineWhenOnline}
-              onChange={(v) => void updateSetting('preferOfflineWhenOnline', v)}
-            />
-
-            <View style={styles.insetDivider} />
-            <View style={styles.groupedColumnRow}>
-              <View style={styles.rowHeaderTop}>
-                <View style={[styles.iosBadge, { backgroundColor: '#6366F1' }]}>
-                  <Ionicons name="git-branch" size={16} color="#FFFFFF" />
-                </View>
-                <View style={{ flex: 1 }}>
-                  <Text style={styles.settingLabel}>Số luồng tải song song</Text>
-                  <Text style={styles.settingDesc}>Tăng tốc độ lưu phim ngoại tuyến</Text>
-                </View>
-                <Text style={styles.rightValuePill}>{settings.offlineDownloadConcurrency || 6} luồng</Text>
-              </View>
-              <View style={styles.segmentedControlRow}>
-                {THREAD_COUNT_OPTIONS.map((n) => {
-                  const active = (settings.offlineDownloadConcurrency || 6) === n;
-                  return (
-                    <BouncyButton
-                      key={n}
-                      activeOpacity={0.78}
-                      style={[styles.segmentOption, active && styles.segmentOptionActive]}
-                      onPress={() => {
-                        Haptics.selectionAsync();
-                        void updateSetting('offlineDownloadConcurrency', n);
-                      }}
-                    >
-                      <Text style={[styles.segmentOptionTxt, active && styles.segmentOptionTxtActive]}>
-                        {n}
-                      </Text>
-                    </BouncyButton>
-                  );
-                })}
-              </View>
-            </View>
-
-            <View style={styles.insetDivider} />
-            <IosSwitchRow
-              icon="shield-checkmark"
-              badgeColor="#10B981"
-              label="Chống treo & tự đổi liên kết tải chậm"
-              desc="Tự khởi động lại tiến trình khi tải bị đứng hoặc tốc độ thấp"
-              value={settings.offlineAntiStallEnabled}
-              onChange={(v) => updateOfflinePolicyAndEnforce({ offlineAntiStallEnabled: v })}
-            />
-
-            <View style={styles.insetDivider} />
-            <IosSwitchRow
-              icon="cellular"
-              badgeColor="#F59E0B"
-              label="Tải bằng dữ liệu di động"
-              desc="Tắt để chỉ tải qua Wi-Fi và tiết kiệm dung lượng 4G/5G"
-              value={!settings.wifiOnlyDownload}
-              onChange={(allowCellular) => {
-                const nextWifiOnly = !allowCellular;
-                setOfflineRuntimePolicy({ wifiOnlyDownload: nextWifiOnly });
-                void updateSetting('wifiOnlyDownload', nextWifiOnly);
-                if (allowCellular) {
-                  void resumeBackgroundQueueIfNeeded(true).catch(() => {});
-                }
-              }}
-            />
-
-            <View style={styles.insetDivider} />
-            <IosSwitchRow
-              icon="speedometer"
-              badgeColor="#8B5CF6"
-              label="Ưu tiên băng thông khi đang xem"
-              desc="Giảm ~50% tốc độ tải khi đang phát trực tuyến để tránh giật hình; tự tăng tối đa khi phát từ máy"
-              value={settings.offlineThrottleWhileWatching}
-              onChange={(v) => {
-                setOfflineRuntimePolicy({ throttleWhileWatching: v });
-                void updateSetting('offlineThrottleWhileWatching', v);
               }}
             />
           </CollapsibleSettingsGroup>
@@ -2569,6 +2579,34 @@ export function AccountSettingsScreen({
   );
 }
 
+function configureCollapsibleLayout(expanding: boolean) {
+  LayoutAnimation.configureNext(
+    expanding
+      ? {
+          duration: 380,
+          create: {
+            type: LayoutAnimation.Types.spring,
+            property: LayoutAnimation.Properties.opacity,
+            springDamping: 0.76,
+          },
+          update: {
+            type: LayoutAnimation.Types.spring,
+            springDamping: 0.76,
+          },
+        }
+      : {
+          duration: 240,
+          update: {
+            type: LayoutAnimation.Types.easeInEaseOut,
+          },
+          delete: {
+            type: LayoutAnimation.Types.easeOut,
+            property: LayoutAnimation.Properties.opacity,
+          },
+        }
+  );
+}
+
 function CollapsibleSettingsGroup({
   icon,
   badgeColor,
@@ -2586,6 +2624,66 @@ function CollapsibleSettingsGroup({
   onToggle: () => void;
   children: React.ReactNode;
 }) {
+  const prevExpandedRef = useRef<boolean>(expanded);
+  const springAnim = useRef(new Animated.Value(expanded ? 1 : 0)).current;
+  const chevronAnim = useRef(new Animated.Value(expanded ? 1 : 0)).current;
+
+  if (expanded && !prevExpandedRef.current) {
+    springAnim.stopAnimation();
+    springAnim.setValue(0);
+  }
+  prevExpandedRef.current = expanded;
+
+  useEffect(() => {
+    chevronAnim.stopAnimation();
+    if (expanded) {
+      Animated.parallel([
+        Animated.spring(chevronAnim, {
+          toValue: 1,
+          stiffness: 240,
+          damping: 14,
+          mass: 0.85,
+          useNativeDriver: true,
+        }),
+        Animated.spring(springAnim, {
+          toValue: 1,
+          stiffness: 225,
+          damping: 13.5,
+          mass: 0.88,
+          useNativeDriver: true,
+        }),
+      ]).start();
+    } else {
+      Animated.timing(chevronAnim, {
+        toValue: 0,
+        duration: 210,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }).start();
+    }
+  }, [expanded, chevronAnim, springAnim]);
+
+  const chevronRotate = chevronAnim.interpolate({
+    inputRange: [0, 1],
+    outputRange: ['0deg', '180deg'],
+  });
+
+  const innerOpacity = springAnim.interpolate({
+    inputRange: [0, 0.35, 1],
+    outputRange: [0, 0.85, 1],
+    extrapolate: 'clamp',
+  });
+
+  const innerTranslateY = springAnim.interpolate({
+    inputRange: [0, 1],
+    outputRange: [-10, 0],
+  });
+
+  const innerScaleY = springAnim.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0.94, 1],
+  });
+
   return (
     <View>
       <BouncyButton
@@ -2594,6 +2692,7 @@ function CollapsibleSettingsGroup({
         style={styles.navRow}
         onPress={() => {
           Haptics.selectionAsync();
+          configureCollapsibleLayout(!expanded);
           onToggle();
         }}
       >
@@ -2606,17 +2705,27 @@ function CollapsibleSettingsGroup({
             {summary}
           </Text>
         </View>
-        <Ionicons
-          name={expanded ? 'chevron-up' : 'chevron-down'}
-          size={17}
-          color="rgba(255,255,255,0.48)"
-        />
+        <Animated.View style={{ transform: [{ rotate: chevronRotate }] }}>
+          <Ionicons
+            name="chevron-down"
+            size={17}
+            color="rgba(255,255,255,0.48)"
+          />
+        </Animated.View>
       </BouncyButton>
+
       {expanded ? (
-        <View style={styles.collapsibleInnerWrap}>
-          <View style={styles.insetDivider} />
+        <Animated.View
+          style={[
+            styles.collapsibleInnerWrap,
+            {
+              opacity: innerOpacity,
+              transform: [{ translateY: innerTranslateY }, { scaleY: innerScaleY }],
+            },
+          ]}
+        >
           {children}
-        </View>
+        </Animated.View>
       ) : null}
     </View>
   );
@@ -2700,10 +2809,14 @@ const styles = StyleSheet.create({
     textAlign: 'center',
   },
   collapsibleInnerWrap: {
-    backgroundColor: 'rgba(255, 255, 255, 0.025)',
-    borderRadius: 20,
-    marginHorizontal: 4,
-    marginBottom: 4,
+    backgroundColor: 'rgba(255, 255, 255, 0.045)',
+    borderRadius: 22,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+    marginHorizontal: 10,
+    marginTop: 4,
+    marginBottom: 8,
+    overflow: 'hidden',
   },
   faceIdSubHeader: {
     flexDirection: 'row',

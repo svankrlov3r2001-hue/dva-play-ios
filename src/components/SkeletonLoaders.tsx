@@ -421,6 +421,71 @@ export function ExploreGridSkeleton({
 }
 
 /**
+ * 1-row 3-column MaskedView skeleton footer for Explore pagination
+ */
+export function ExploreGridFooterSkeleton({
+  cardWidth,
+  active = true,
+}: {
+  cardWidth: number;
+  active?: boolean;
+}) {
+  const { width: winWidth, height: winHeight } = useWindowDimensions();
+  const portraitWidth = Math.min(winWidth, winHeight);
+  const rowWidth = Math.max(240, portraitWidth - 32);
+  const safeCardW = Math.min(cardWidth, Math.floor((rowWidth - 20) / 3));
+  const cardH = Math.round(safeCardW * 1.48);
+
+  return (
+    <SkeletonShimmerContainer
+      active={active}
+      initialWidth={rowWidth}
+      initialHeight={cardH + 34}
+      style={{ width: rowWidth, marginTop: 2, marginBottom: 14 }}
+    >
+      <View style={[styles.footerGridRow, { width: rowWidth }]}>
+        {[0, 1, 2].map((idx) => (
+          <View key={idx} style={{ width: safeCardW, gap: 6 }}>
+            <SkeletonBox width={safeCardW} height={cardH} radius={16} />
+            <SkeletonBox width="82%" height={12} radius={6} />
+          </View>
+        ))}
+      </View>
+    </SkeletonShimmerContainer>
+  );
+}
+
+/**
+ * Hero V2 metadata (type pill, title, meta, rating, description) MaskedView shimmer overlay
+ */
+export function HeroInfoSkeletonLayer({ active = true }: { active?: boolean }) {
+  const { width: winWidth, height: winHeight } = useWindowDimensions();
+  const portraitWidth = Math.min(winWidth, winHeight);
+  const rowW = Math.max(200, portraitWidth - 36);
+
+  return (
+    <SkeletonShimmerContainer
+      active={active}
+      initialWidth={rowW}
+      initialHeight={164}
+      style={styles.heroInfoSkHost}
+    >
+      <View style={styles.heroInfoSkCol}>
+        <SkeletonBox width={68} height={22} radius={24} />
+        <SkeletonBox width="78%" height={26} radius={8} />
+        <SkeletonBox width="42%" height={14} radius={6} />
+        <SkeletonBox width="38%" height={14} radius={6} />
+        <View style={{ width: '100%', gap: 6, marginTop: 1 }}>
+          <SkeletonBox width="95%" height={12} radius={6} />
+          <SkeletonBox width="88%" height={12} radius={6} />
+          <SkeletonBox width="70%" height={12} radius={6} />
+        </View>
+      </View>
+    </SkeletonShimmerContainer>
+  );
+}
+
+/**
  * Sheet skeleton matching PreviewSheetModal
  */
 export function PreviewSheetSkeleton({ active = true }: { active?: boolean }) {
@@ -1069,5 +1134,18 @@ const styles = StyleSheet.create({
     paddingHorizontal: 11,
     paddingVertical: 9,
     gap: 6,
+  },
+  footerGridRow: {
+    flexDirection: 'row',
+    justifyContent: 'flex-start',
+    gap: 10,
+  },
+  heroInfoSkHost: {
+    width: '100%',
+  },
+  heroInfoSkCol: {
+    width: '100%',
+    alignItems: 'flex-start',
+    gap: 7,
   },
 });

@@ -5749,17 +5749,18 @@ internal final class DvaFaceGimbalTracker: NSObject, @unchecked Sendable {
         let dwellElapsed = now - self.lockSwitchTime
         let isPriorityUpgrade = self.lockedMode == "subject" && (trackingMode == "face" || trackingMode == "speaker") && finalFramesSeen >= 2
         let isHardCutOrGone = !finalLockedPresent && self.missingLockFrames >= 3 && self.challengerCount >= 2 && finalFramesSeen >= 2
+        let isFarSceneCut = !finalLockedPresent && distFromAnchor > 0.34 && (trackingMode != "subject" || self.challengerCount >= 2) && finalFramesSeen >= 1
         let isConfirmedSwitch = finalLockedPresent
           && dwellElapsed >= 2.35
           && self.challengerCount >= 3
           && finalFramesSeen >= 3
           && ((finalIsSpeaking && self.lockedMode != "speaker") || finalBestScore >= max(finalLockedScore, 0.0001) * 1.48)
 
-        guard isPriorityUpgrade || isHardCutOrGone || isConfirmedSwitch else {
+        guard isPriorityUpgrade || isHardCutOrGone || isFarSceneCut || isConfirmedSwitch else {
           return
         }
 
-        let transitionKind = (isHardCutOrGone || isPriorityUpgrade) ? "cut" : "switch"
+        let transitionKind = (isHardCutOrGone || isFarSceneCut || isPriorityUpgrade) ? "cut" : "switch"
         self.lockedAnchorX = clampedX
         self.lockedMode = trackingMode
         self.lockSwitchTime = now

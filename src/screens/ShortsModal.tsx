@@ -7,6 +7,8 @@ import {
   Image,
   LayoutChangeEvent,
   Modal,
+  NativeScrollEvent,
+  NativeSyntheticEvent,
   PanResponder,
   Platform,
   Pressable,
@@ -18,8 +20,17 @@ import {
   ViewStyle,
 } from 'react-native';
 import { Feather, Ionicons } from '@expo/vector-icons';
+import MaskedViewRaw from '@react-native-masked-view/masked-view';
 import { BlurView } from 'expo-blur';
 import { LinearGradient } from 'expo-linear-gradient';
+
+const MaskedView = MaskedViewRaw as unknown as React.ComponentType<
+  React.ComponentProps<typeof View> & {
+    maskElement: React.ReactElement;
+    androidRenderingMode?: 'software' | 'hardware';
+    children?: React.ReactNode;
+  }
+>;
 import { StatusBar } from 'expo-status-bar';
 import { useVideoPlayer, VideoView } from 'expo-video';
 import * as Haptics from 'expo-haptics';
@@ -601,6 +612,24 @@ function ShortsLoadingSkeleton({ onClose }: { onClose: () => void }) {
   );
 }
 
+interface ActiveShortTelemetry {
+  itemId: string;
+  displayedSec: number;
+  windowStart: number;
+  windowEnd: number;
+  activeSubtitle: string;
+  isManualPanned: boolean;
+  lockPulseTick: number;
+  isAiControlling: boolean;
+  isAiActivelyPanning: boolean;
+}
+
+interface ActiveShortCardControl {
+  itemId: string;
+  seekTo: (sec: number) => void;
+  recenterPan: (withFeedback?: boolean) => void;
+}
+
 interface ShortItemCardProps {
   item: ShortClipItem;
   index: number;
@@ -617,9 +646,10 @@ interface ShortItemCardProps {
   isMuted: boolean;
   subLang: SubtitleLangMode;
   aiGimbalEnabled: boolean;
-  showPanHint: boolean;
   usedWindowsRef: React.MutableRefObject<Map<string, Array<{ start: number; end: number }>>>;
   seenKeysRef: React.MutableRefObject<Set<string>>;
+  activeCardControlRef: React.MutableRefObject<ActiveShortCardControl | null>;
+  onActiveTelemetry: (telemetry: ActiveShortTelemetry) => void;
   onToggleMute: () => void;
   onSelectSubLang: (lang: SubtitleLangMode) => void;
   onToggleAiGimbal: () => void;
@@ -652,9 +682,10 @@ const ShortItemCard = React.memo(function ShortItemCard({
   isMuted,
   subLang,
   aiGimbalEnabled,
-  showPanHint,
   usedWindowsRef,
   seenKeysRef,
+  activeCardControlRef,
+  onActiveTelemetry,
   onToggleMute,
   onSelectSubLang,
   onToggleAiGimbal,
@@ -762,55 +793,6 @@ const ShortItemCard = React.memo(function ShortItemCard({
   const showAiInPill = aiGimbalEnabled && !isManualPanned;
   const isAiControlling = isActive && showAiInPill && (aiFaceLocked || aiMoveDir !== 'idle');
   const isAiActivelyPanning = isActive && showAiInPill && aiMoveDir !== 'idle';
-  const aiExpandAnim = useRef(new Animated.Value(showAiInPill ? 1 : 0)).current;
-  const aiBorderPulseAnim = useRef(new Animated.Value(0)).current;
-
-  useEffect(() => {
-    Animated.timing(aiExpandAnim, {
-      toValue: showAiInPill ? 1 : 0,
-      duration: 320,
-      easing: Easing.out(Easing.cubic),
-      useNativeDriver: false,
-    }).start();
-  }, [showAiInPill, aiExpandAnim]);
-
-  useEffect(() => {
-    if (!isActive || !showAiInPill) {
-      aiBorderPulseAnim.stopAnimation();
-      aiBorderPulseAnim.setValue(0);
-      return;
-    }
-    if (!isAiControlling) {
-      aiBorderPulseAnim.stopAnimation();
-      Animated.timing(aiBorderPulseAnim, {
-        toValue: 0.35,
-        duration: 220,
-        useNativeDriver: true,
-      }).start();
-      return;
-    }
-    const halfPeriodMs = isAiActivelyPanning ? 260 : 560;
-    aiBorderPulseAnim.stopAnimation();
-    aiBorderPulseAnim.setValue(0.22);
-    const pulseLoop = Animated.loop(
-      Animated.sequence([
-        Animated.timing(aiBorderPulseAnim, {
-          toValue: 1,
-          duration: halfPeriodMs,
-          easing: Easing.inOut(Easing.ease),
-          useNativeDriver: true,
-        }),
-        Animated.timing(aiBorderPulseAnim, {
-          toValue: 0.18,
-          duration: halfPeriodMs,
-          easing: Easing.inOut(Easing.ease),
-          useNativeDriver: true,
-        }),
-      ])
-    );
-    pulseLoop.start();
-    return () => pulseLoop.stop();
-  }, [isActive, showAiInPill, isAiControlling, isAiActivelyPanning, aiBorderPulseAnim]);
 
   const itemWidthRef = useRef<number>(itemWidth);
   itemWidthRef.current = itemWidth;
@@ -825,8 +807,8 @@ const ShortItemCard = React.memo(function ShortItemCard({
   const isActiveRef = useRef<boolean>(isActive);
   isActiveRef.current = isActive;
 
-  // Pulse/highlight animation for the "Căn giữa" lock banner when user tries to swipe vertically while panned
-  const lockBannerScale = useRef(new Animated.Value(1)).current;
+  // Pulse notification counter for the fixed portrait lock banner when trying to swipe vertically while panned
+  const [lockPulseTick, setLockPulseTick] = useState<number>(0);
   const lastLockAlertMsRef = useRef<number>(0);
 
   // Center play/pause & recenter feedback icon animation
@@ -967,18 +949,24 @@ const ShortItemCard = React.memo(function ShortItemCard({
     };
   }, [panX]);
 
-  // Pre-probe subtitle availability quietly when card becomes active
+  // Pre-probe subtitle availability quietly after card settles (deferred to keep swipe transitions light)
   useEffect(() => {
     if (!isActive) return;
     let cancelled = false;
     const cached = getCachedSubtitleAvailability(item.fileKey);
     setSubAvail(cached);
     if (!cached.checkedVn || !cached.checkedEn) {
-      probeShortSubtitlesAvailability(item)
-        .then((res) => {
-          if (!cancelled) setSubAvail(res);
-        })
-        .catch(() => {});
+      const timer = setTimeout(() => {
+        probeShortSubtitlesAvailability(item)
+          .then((res) => {
+            if (!cancelled) setSubAvail(res);
+          })
+          .catch(() => {});
+      }, 220);
+      return () => {
+        cancelled = true;
+        clearTimeout(timer);
+      };
     }
     return () => {
       cancelled = true;
@@ -990,23 +978,8 @@ const ShortItemCard = React.memo(function ShortItemCard({
     if (now - lastLockAlertMsRef.current < 450) return;
     lastLockAlertMsRef.current = now;
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning).catch(() => {});
-    lockBannerScale.stopAnimation();
-    lockBannerScale.setValue(1);
-    Animated.sequence([
-      Animated.timing(lockBannerScale, {
-        toValue: 1.07,
-        duration: 110,
-        easing: Easing.out(Easing.quad),
-        useNativeDriver: true,
-      }),
-      Animated.spring(lockBannerScale, {
-        toValue: 1,
-        stiffness: 260,
-        damping: 12,
-        useNativeDriver: true,
-      }),
-    ]).start();
-  }, [lockBannerScale]);
+    setLockPulseTick((c) => c + 1);
+  }, []);
 
   const triggerCenterFeedback = useCallback(
     (icon: 'play' | 'pause' | 'scan-outline') => {
@@ -1086,6 +1059,19 @@ const ShortItemCard = React.memo(function ShortItemCard({
         return;
       }
 
+      // Far scene-cut jump (> 50% of portrait screen width): cut instantaneously to target without dizzy panning
+      if (absDelta > screenW * 0.5) {
+        setAiMoveDir('idle');
+        if (aiMoveTimerRef.current) {
+          clearTimeout(aiMoveTimerRef.current);
+          aiMoveTimerRef.current = null;
+        }
+        panX.stopAnimation();
+        panX.setValue(clamped);
+        panValRef.current = clamped;
+        return;
+      }
+
       if (absDelta > 18 || isSwitch || isCut) {
         // deltaPx > 0 shifts video right -> camera view pans LEFT toward left-side character
         // deltaPx < 0 shifts video left  -> camera view pans RIGHT toward right-side character
@@ -1101,15 +1087,11 @@ const ShortItemCard = React.memo(function ShortItemCard({
         }
       }
 
-      // 3-tier anti-dizziness gimbal curve:
-      // - Speaker switch within same shot: 900ms slow cinematic pan (no jarring snap)
-      // - Scene cut / person appeared cleanly: 320ms crisp acquisition
+      // Smooth in-frame gimbal curve when target stays within or near the vertical viewport:
+      // - Speaker switch within same shot: 900ms slow cinematic pan
+      // - Moderate cut / re-acquisition: 320ms crisp acquisition
       // - Following same character walking/moving: 540ms smooth glide
-      const duration = isSwitch
-        ? 900
-        : isCut || absDelta > screenW * 0.48
-        ? 320
-        : 540;
+      const duration = isSwitch ? 900 : isCut ? 320 : 540;
       const easing = isSwitch
         ? Easing.inOut(Easing.cubic)
         : isCut
@@ -1562,6 +1544,56 @@ const ShortItemCard = React.memo(function ShortItemCard({
   const relativeElapsedSec = Math.max(0, Math.min(clipSpan, displayedSec - windowStart));
   const showAvatarImage = Boolean(item.posterUrl && !posterFailed);
 
+  // Register imperative control methods for fixed portrait overlay while active
+  useEffect(() => {
+    if (!isActive) return;
+    activeCardControlRef.current = {
+      itemId: item.id,
+      seekTo: (targetSec: number) => {
+        const start = windowStartRef.current;
+        const end = Math.max(start + 1, windowEndRef.current);
+        const target = Math.max(start, Math.min(end - 0.5, targetSec));
+        currentTimeRef.current = target;
+        setCurrentTime(target);
+        playerControlRef.current?.seekTo(target);
+      },
+      recenterPan,
+    };
+    return () => {
+      if (activeCardControlRef.current?.itemId === item.id) {
+        activeCardControlRef.current = null;
+      }
+    };
+  }, [isActive, item.id, recenterPan, activeCardControlRef]);
+
+  // Push live telemetry for fixed portrait overlay without re-rendering FlatList
+  useEffect(() => {
+    if (!isActive) return;
+    onActiveTelemetry({
+      itemId: item.id,
+      displayedSec,
+      windowStart,
+      windowEnd,
+      activeSubtitle,
+      isManualPanned,
+      lockPulseTick,
+      isAiControlling,
+      isAiActivelyPanning,
+    });
+  }, [
+    isActive,
+    item.id,
+    displayedSec,
+    windowStart,
+    windowEnd,
+    activeSubtitle,
+    isManualPanned,
+    lockPulseTick,
+    isAiControlling,
+    isAiActivelyPanning,
+    onActiveTelemetry,
+  ]);
+
   useEffect(() => {
     if (
       !isActive ||
@@ -1738,356 +1770,8 @@ const ShortItemCard = React.memo(function ShortItemCard({
         </View>
       ) : null}
 
-      {/* ===================== PORTRAIT OVERLAY ===================== */}
-      {!isLandscape ? (
-        <>
-          {/* Top & Bottom Scrim Gradients */}
-          <LinearGradient
-            pointerEvents="none"
-            colors={['rgba(7, 9, 15, 0.72)', 'rgba(7, 9, 15, 0)']}
-            style={[styles.topGradient, { height: insets.top + 96 }]}
-          />
-          <LinearGradient
-            pointerEvents="none"
-            colors={['rgba(7, 9, 15, 0)', 'rgba(7, 9, 15, 0.72)', 'rgba(7, 9, 15, 0.94)']}
-            locations={[0, 0.52, 1]}
-            style={[styles.bottomGradient, { height: Math.max(264, insets.bottom + 240) }]}
-          />
-
-          {/* Top Bar */}
-          <View style={[styles.topBar, { top: Math.max(insets.top + 8, 16) }]}>
-            <BouncyButton
-              onPress={onClose}
-              accessibilityLabel="Đóng Shorts"
-              style={styles.topCircleBtnWrap}
-            >
-              <ShortsGlass radius={40} style={styles.topCircleBtn} contentStyle={styles.centeredFill}>
-                <Ionicons name="close" size={22} color="#FFFFFF" />
-              </ShortsGlass>
-            </BouncyButton>
-
-            <ShortsGlass
-              radius={40}
-              style={styles.shortsPill}
-              contentStyle={styles.shortsPillContent}
-              borderOverlay={
-                <Animated.View
-                  pointerEvents="none"
-                  style={[
-                    StyleSheet.absoluteFill,
-                    styles.shortsPillAiBorder,
-                    { opacity: aiBorderPulseAnim },
-                  ]}
-                />
-              }
-            >
-              <View style={styles.shortsLiveDot} />
-              <Text style={styles.shortsPillText}>Shorts</Text>
-              <Animated.View
-                style={{
-                  overflow: 'hidden',
-                  maxWidth: aiExpandAnim.interpolate({ inputRange: [0, 1], outputRange: [0, 60] }),
-                  opacity: aiExpandAnim.interpolate({ inputRange: [0, 0.28, 1], outputRange: [0, 0, 1] }),
-                  marginLeft: aiExpandAnim.interpolate({ inputRange: [0, 1], outputRange: [0, 7] }),
-                }}
-              >
-                <View style={styles.aiLiveTag}>
-                  <AiGimbalIcon size={12} color="#34D399" active={isAiControlling} />
-                  <Text style={styles.aiLiveTagText} numberOfLines={1}>
-                    AI
-                  </Text>
-                </View>
-              </Animated.View>
-            </ShortsGlass>
-
-            <ShortsGlass radius={40} style={styles.timeBadge} contentStyle={styles.timeBadgeContent}>
-              <Text style={styles.timeBadgeText}>
-                {formatClock(displayedSec)} / {formatClock(windowEnd)}
-              </Text>
-            </ShortsGlass>
-          </View>
-
-          {/* Manual Off-Center Pan Lock Notice */}
-          {isActive && isManualPanned ? (
-            <View style={[styles.panHintWrap, { top: Math.max(insets.top + 62, 70) }]}>
-              <Animated.View style={{ transform: [{ scale: lockBannerScale }] }}>
-                <BouncyButton onPress={() => recenterPan(true)}>
-                  <ShortsGlass
-                    radius={40}
-                    style={styles.lockNoticePill}
-                    contentStyle={styles.lockNoticeContent}
-                  >
-                    <Ionicons name="lock-closed-outline" size={14} color="#FBBF24" />
-                    <Text style={styles.lockNoticeText} numberOfLines={1}>
-                      Đang giữ góc nhìn — Chạm
-                    </Text>
-                    <View style={styles.lockRecenterChip}>
-                      <Ionicons name="scan-outline" size={12} color="#FFFFFF" />
-                      <Text style={styles.lockRecenterChipText}>Căn giữa</Text>
-                    </View>
-                  </ShortsGlass>
-                </BouncyButton>
-              </Animated.View>
-            </View>
-          ) : isActive && !aiGimbalEnabled && showPanHint ? (
-            <View pointerEvents="none" style={[styles.panHintWrap, { top: Math.max(insets.top + 62, 70) }]}>
-              <ShortsGlass radius={40} style={styles.panHintPill} contentStyle={styles.panHintContent}>
-                <Ionicons name="swap-horizontal-outline" size={14} color="#E2E8F0" />
-                <Text style={styles.panHintText}>Kéo ngang để lia góc nhìn</Text>
-              </ShortsGlass>
-            </View>
-          ) : null}
-
-          {/* Active Subtitle Cue (above bottom info) */}
-          {isActive && activeSubtitle ? (
-            <View
-              pointerEvents="none"
-              style={[
-                styles.portraitSubtitleWrap,
-                { bottom: Math.max(insets.bottom + 178, 192) },
-              ]}
-            >
-              <ShortsGlass radius={20} style={styles.subtitleGlass} contentStyle={styles.subtitleGlassContent}>
-                <Text style={styles.subtitleText}>{activeSubtitle}</Text>
-              </ShortsGlass>
-            </View>
-          ) : null}
-
-          {/* Bottom-Left Movie Metadata */}
-          <View
-            pointerEvents="box-none"
-            style={[
-              styles.bottomLeftInfo,
-              { bottom: Math.max(insets.bottom + 46, 52) },
-            ]}
-          >
-            <View style={styles.metaPillsRow}>
-              {item.isTvSeries && item.episodeLabel ? (
-                <View style={styles.episodePill}>
-                  <Text style={styles.episodePillText}>{item.episodeLabel}</Text>
-                </View>
-              ) : null}
-              <ShortsGlass radius={40} style={styles.windowPillGlass} contentStyle={styles.windowPillContent}>
-                <Ionicons name="time-outline" size={12} color="#E2E8F0" />
-                <Text style={styles.windowPillText}>
-                  Đoạn {formatClock(windowStart)} – {formatClock(windowEnd)}
-                </Text>
-              </ShortsGlass>
-            </View>
-
-            <Text style={styles.movieTitle} numberOfLines={2}>
-              {item.title}
-            </Text>
-
-            {item.description ? (
-              <Text style={styles.movieDesc} numberOfLines={2}>
-                {item.description}
-              </Text>
-            ) : null}
-          </View>
-
-          {/* Right Vertical Action Column */}
-          <View
-            style={[
-              styles.rightActionColumn,
-              { bottom: Math.max(insets.bottom + 46, 52) },
-            ]}
-          >
-            {/* 1. Xem Ngay (Movie Poster Avatar) */}
-            <BouncyButton
-              onPress={handleOpenFullPress}
-              accessibilityLabel="Xem Ngay"
-              style={styles.actionBtnItem}
-            >
-              <View
-                style={[
-                  showAvatarImage ? styles.actionAvatarWrap : styles.actionBareIconWrap,
-                  item.videosId <= 0 ? styles.actionIconDisabled : undefined,
-                ]}
-              >
-                {showAvatarImage ? (
-                  <CachedImage
-                    source={{ uri: item.posterUrl }}
-                    cacheKey={item.videosId > 0 ? `poster:${item.videosId}` : undefined}
-                    style={styles.actionAvatarImg}
-                    resizeMode="cover"
-                    onError={() => setPosterFailed(true)}
-                  />
-                ) : (
-                  <Ionicons
-                    name="film-outline"
-                    size={32}
-                    color="#FFFFFF"
-                    style={styles.actionBareIconShadow}
-                  />
-                )}
-              </View>
-              <View
-                pointerEvents="none"
-                style={[
-                  styles.avatarPlayDot,
-                  showAvatarImage ? styles.avatarPlayDotCentered : styles.avatarPlayDotIconFallback,
-                ]}
-              >
-                <Ionicons name="play" size={9} color="#FFFFFF" style={{ marginLeft: 1 }} />
-              </View>
-              <Text style={[styles.actionLabel, showAvatarImage && styles.actionAvatarLabel]}>
-                Xem Ngay
-              </Text>
-            </BouncyButton>
-
-            {/* 2. Tủ phim */}
-            <BouncyButton
-              onPress={handleWishlistPress}
-              disabled={wishlistBusy}
-              accessibilityLabel="Tủ phim"
-              style={styles.actionBtnItem}
-            >
-              <View
-                style={[
-                  styles.actionBareIconWrap,
-                  item.videosId <= 0 ? styles.actionIconDisabled : undefined,
-                ]}
-              >
-                <Ionicons
-                  name="bookmark"
-                  size={32}
-                  color={inWishlist ? COLORS.accentGold : '#FFFFFF'}
-                  style={styles.actionBareIconShadow}
-                />
-              </View>
-              <Text style={styles.actionLabel}>{inWishlist ? 'Đã lưu' : 'Tủ phim'}</Text>
-            </BouncyButton>
-
-            {/* 3. Phụ đề (opens small language picker popup) */}
-            <BouncyButton
-              onPress={handleOpenSubPopup}
-              accessibilityLabel="Chọn phụ đề"
-              style={styles.actionBtnItem}
-            >
-              <View style={styles.actionBareIconWrap}>
-                <Ionicons
-                  name="chatbox-ellipses"
-                  size={32}
-                  color={subLang === 'off' ? 'rgba(255, 255, 255, 0.55)' : '#FFFFFF'}
-                  style={styles.actionBareIconShadow}
-                />
-                <View style={[styles.subMiniBadge, subLang === 'off' && styles.subMiniBadgeOff]}>
-                  <Text style={styles.subMiniBadgeText}>{subLangLabel(subLang)}</Text>
-                </View>
-              </View>
-              <Text style={styles.actionLabel}>Phụ đề</Text>
-            </BouncyButton>
-
-            {/* 4. AI Gimbal */}
-            <BouncyButton
-              onPress={() => {
-                if (isManualPanned) {
-                  recenterPan(false);
-                }
-                onToggleAiGimbal();
-              }}
-              accessibilityLabel="Bật hoặc tắt AI Gimbal bám khuôn mặt"
-              style={styles.actionBtnItem}
-            >
-              <View style={styles.actionBareIconWrap}>
-                <AiGimbalIcon
-                  size={30}
-                  color={aiGimbalEnabled ? '#34D399' : '#FFFFFF'}
-                  active={aiGimbalEnabled}
-                  shadowed
-                />
-              </View>
-              <Text style={styles.actionLabel}>{aiGimbalEnabled ? 'AI Bật' : 'AI Tắt'}</Text>
-            </BouncyButton>
-
-            {/* 5. Xoay ngang */}
-            <BouncyButton
-              onPress={onToggleLandscape}
-              accessibilityLabel="Xoay ngang toàn màn hình"
-              style={styles.actionBtnItem}
-            >
-              <View style={styles.actionBareIconWrap}>
-                <Ionicons
-                  name="phone-landscape-outline"
-                  size={30}
-                  color="#FFFFFF"
-                  style={styles.actionBareIconShadow}
-                />
-              </View>
-              <Text style={styles.actionLabel}>Xoay ngang</Text>
-            </BouncyButton>
-
-            {/* 6. Âm thanh */}
-            <BouncyButton
-              onPress={onToggleMute}
-              accessibilityLabel={isMuted ? 'Bật âm thanh' : 'Tắt âm thanh'}
-              style={styles.actionBtnItem}
-            >
-              <View style={styles.actionBareIconWrap}>
-                <Ionicons
-                  name={isMuted ? 'volume-mute' : 'volume-high'}
-                  size={32}
-                  color={isMuted ? COLORS.danger : '#FFFFFF'}
-                  style={styles.actionBareIconShadow}
-                />
-              </View>
-              <Text style={styles.actionLabel}>{isMuted ? 'Tắt tiếng' : 'Âm thanh'}</Text>
-            </BouncyButton>
-          </View>
-
-          {/* Interactive Larger Portrait Seek Bar */}
-          <View
-            style={[
-              styles.portraitSeekWrap,
-              { bottom: Math.max(insets.bottom + 6, 8) },
-            ]}
-          >
-            {isScrubbing ? (
-              <View pointerEvents="none" style={styles.portraitScrubBubbleWrap}>
-                <ShortsGlass radius={40} style={styles.portraitScrubBubble} contentStyle={styles.centeredFill}>
-                  <Text style={styles.portraitScrubBubbleText}>
-                    {formatClock(scrubPreviewSec)} / {formatClock(windowEnd)}
-                  </Text>
-                </ShortsGlass>
-              </View>
-            ) : null}
-
-            <View
-              style={styles.portraitSeekTouchArea}
-              onLayout={handleScrubTrackLayout}
-              onStartShouldSetResponder={() => true}
-              onMoveShouldSetResponder={() => true}
-              onResponderTerminationRequest={() => false}
-              onResponderGrant={(e) => handleScrubGrant(e.nativeEvent.locationX)}
-              onResponderMove={(e) => handleScrubMove(e.nativeEvent.locationX)}
-              onResponderRelease={(e) => handleScrubRelease(e.nativeEvent.locationX)}
-            >
-              <View
-                style={[
-                  styles.portraitSeekTrackBg,
-                  isScrubbing && styles.portraitSeekTrackBgActive,
-                ]}
-              >
-                <View
-                  style={[
-                    styles.portraitSeekTrackFill,
-                    { width: `${progressRatio * 100}%` },
-                  ]}
-                />
-              </View>
-              <View
-                style={[
-                  styles.portraitSeekThumb,
-                  { left: `${progressRatio * 100}%` },
-                  isScrubbing && styles.portraitSeekThumbActive,
-                ]}
-              />
-            </View>
-          </View>
-        </>
-      ) : (
-        /* ===================== LANDSCAPE FULLSCREEN HUD (PlayerModal Liquid Glass) ===================== */
+      {/* ===================== LANDSCAPE FULLSCREEN HUD (Portrait HUD is fixed at feed root) ===================== */}
+      {isLandscape ? (
         <>
           {/* Landscape Subtitle (positioned cleanly above bottom controls without overlapping buttons) */}
           {isActive && activeSubtitle && !isScreenLocked ? (
@@ -2691,10 +2375,10 @@ const ShortItemCard = React.memo(function ShortItemCard({
             </View>
           ) : null}
         </>
-      )}
+      ) : null}
 
-      {/* ===================== SUBTITLE PICKER POPUP ===================== */}
-      {isActive && subPopupVisible ? (
+      {/* ===================== SUBTITLE PICKER POPUP (LANDSCAPE) ===================== */}
+      {isLandscape && isActive && subPopupVisible ? (
         <View style={styles.subPopupBackdrop} pointerEvents="box-none">
           <Pressable
             style={StyleSheet.absoluteFill}
@@ -2879,6 +2563,9 @@ function ShortItemPlayerSurface({
   const directFallbackTriedRef = useRef(false);
   const pendingSeekRef = useRef<{ targetSec: number; expiresAt: number } | null>(null);
   const firstFrameReportedRef = useRef(false);
+  const isPrimingRef = useRef(false);
+  const hasPrimedKeyRef = useRef<string>('');
+  const primeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const initialLocalSource = useMemo(() => getPreloadedShortSync(item), [item]);
   const [resolvedSource, setResolvedSource] = useState<ResolvedShortPlaybackSource>(() => {
     if (initialLocalSource) return initialLocalSource;
@@ -2900,6 +2587,12 @@ function ShortItemPlayerSurface({
       directFallbackTriedRef.current = false;
       pendingSeekRef.current = null;
       firstFrameReportedRef.current = false;
+      isPrimingRef.current = false;
+      hasPrimedKeyRef.current = '';
+      if (primeTimerRef.current) {
+        clearTimeout(primeTimerRef.current);
+        primeTimerRef.current = null;
+      }
       onFirstFrameReadyChangeRef.current(false);
       if (localSync) {
         setResolvedSource(localSync);
@@ -2922,9 +2615,9 @@ function ShortItemPlayerSurface({
     }
   }, [item]);
 
-  // Tier-2 instant check against balancing.dangvietanh.com/uploads_short/ when active clip has no Tier-1 local file
+  // Tier-2 instant check against balancing.dangvietanh.com/uploads_short/ for active AND next-up clips
   useEffect(() => {
-    if (!isActive || resolvedSource.mode !== 'remote_full') return;
+    if ((!isActive && !isNextUp) || resolvedSource.mode !== 'remote_full') return;
     let cancelled = false;
     checkServerTrimmedShortFast(item, 1200)
       .then((srvRes) => {
@@ -2936,7 +2629,7 @@ function ShortItemPlayerSurface({
     return () => {
       cancelled = true;
     };
-  }, [isActive, item, resolvedSource.mode]);
+  }, [isActive, isNextUp, item, resolvedSource.mode]);
 
   // Committed source refs only update AFTER AVPlayer actually finishes loading/replacing the source
   const isTrimmedRef = useRef<boolean>(resolvedSource.mode !== 'remote_full');
@@ -2990,6 +2683,10 @@ function ShortItemPlayerSurface({
     p.loop = false;
     p.muted = true;
     p.volume = 0;
+    p.bufferOptions = {
+      preferredForwardBufferDuration: 6,
+      waitsToMinimizeStalling: false,
+    };
   });
 
   const prevSourceKeyRef = useRef<string>(`${resolvedSource.mode}|${source.uri}`);
@@ -3005,6 +2702,12 @@ function ShortItemPlayerSurface({
     initialSeekDoneRef.current = false;
     windowValidatedRef.current = false;
     firstFrameReportedRef.current = false;
+    isPrimingRef.current = false;
+    hasPrimedKeyRef.current = '';
+    if (primeTimerRef.current) {
+      clearTimeout(primeTimerRef.current);
+      primeTimerRef.current = null;
+    }
     pendingSeekRef.current = null;
     onFirstFrameReadyChangeRef.current(false);
 
@@ -3034,6 +2737,11 @@ function ShortItemPlayerSurface({
   );
 
   const pausePlayerImmediately = useCallback(() => {
+    if (primeTimerRef.current) {
+      clearTimeout(primeTimerRef.current);
+      primeTimerRef.current = null;
+    }
+    isPrimingRef.current = false;
     try {
       player.staysActiveInBackground = false;
       player.showNowPlayingNotification = false;
@@ -3044,6 +2752,77 @@ function ShortItemPlayerSurface({
     onPlayingChangeRef.current(false);
     onBufferingChangeRef.current(false);
   }, [player]);
+
+  const markFirstFrameReady = useCallback(() => {
+    if (!firstFrameReportedRef.current) {
+      firstFrameReportedRef.current = true;
+      onFirstFrameReadyChangeRef.current(true);
+    }
+  }, []);
+
+  const finishMicroPrime = useCallback(
+    (pauseAfterPrime: boolean) => {
+      if (primeTimerRef.current) {
+        clearTimeout(primeTimerRef.current);
+        primeTimerRef.current = null;
+      }
+      if (!isPrimingRef.current) return;
+      isPrimingRef.current = false;
+      hasPrimedKeyRef.current = prevSourceKeyRef.current;
+      if (isTrimmedRef.current || !pendingSeekRef.current) {
+        markFirstFrameReady();
+      }
+      if (pauseAfterPrime && !isActiveRef.current) {
+        try {
+          player.pause();
+          player.muted = true;
+          player.volume = 0;
+        } catch {}
+      }
+    },
+    [player, markFirstFrameReady]
+  );
+
+  const startMicroPrimeIfEligible = useCallback(() => {
+    if (
+      isActiveRef.current ||
+      !isNextUpRef.current ||
+      !appForegroundActiveRef.current ||
+      AppState.currentState !== 'active' ||
+      replacingGenRef.current !== 0 ||
+      isPrimingRef.current ||
+      firstFrameReportedRef.current ||
+      hasPrimedKeyRef.current === prevSourceKeyRef.current
+    ) {
+      return;
+    }
+    isPrimingRef.current = true;
+    try {
+      player.staysActiveInBackground = false;
+      player.showNowPlayingNotification = false;
+      player.muted = true;
+      player.volume = 0;
+      player.play();
+      if (primeTimerRef.current) {
+        clearTimeout(primeTimerRef.current);
+      }
+      primeTimerRef.current = setTimeout(() => {
+        finishMicroPrime(true);
+      }, 180);
+    } catch {
+      isPrimingRef.current = false;
+    }
+  }, [player, finishMicroPrime]);
+
+  const handleNativeFirstFrameRender = useCallback(() => {
+    if (replacingGenRef.current !== 0) return;
+    if (isTrimmedRef.current || !pendingSeekRef.current) {
+      markFirstFrameReady();
+      if (isPrimingRef.current && !isActiveRef.current) {
+        finishMicroPrime(true);
+      }
+    }
+  }, [markFirstFrameReady, finishMicroPrime]);
 
   // Expose imperative play/pause & seek controls to parent card
   useEffect(() => {
@@ -3103,13 +2882,6 @@ function ShortItemPlayerSurface({
 
   // Listen to AVPlayer status, playing state, and time updates
   useEffect(() => {
-    const markFirstFrameReady = () => {
-      if (!firstFrameReportedRef.current) {
-        firstFrameReportedRef.current = true;
-        onFirstFrameReadyChangeRef.current(true);
-      }
-    };
-
     const statusSub = player.addListener('statusChange', (ev) => {
       if (replacingGenRef.current !== 0) return;
 
@@ -3137,7 +2909,6 @@ function ShortItemPlayerSurface({
               onTimeUpdateRef.current(trimmedBaseSecRef.current);
             } catch {}
           }
-          markFirstFrameReady();
         } else {
           // Validate 30s/60s window against actual video duration
           const dur = Number(player.duration || 0);
@@ -3177,12 +2948,7 @@ function ShortItemPlayerSurface({
             player.play();
           } else {
             pausePlayerImmediately();
-            if (!isTrimmedRef.current && initialSeekDoneRef.current) {
-              const cur = Number(player.currentTime || 0);
-              if (Math.abs(cur - windowStartRef.current) <= 3.5) {
-                markFirstFrameReady();
-              }
-            }
+            startMicroPrimeIfEligible();
           }
         } catch {}
       } else if (ev.status === 'error') {
@@ -3229,6 +2995,9 @@ function ShortItemPlayerSurface({
     const playingSub = player.addListener('playingChange', (ev) => {
       if (replacingGenRef.current !== 0) return;
       const playing = Boolean(ev.isPlaying);
+      if (isPrimingRef.current && !isActiveRef.current) {
+        return;
+      }
       if (playing && (!isActiveRef.current || !appForegroundActiveRef.current || AppState.currentState !== 'active')) {
         pausePlayerImmediately();
         return;
@@ -3236,10 +3005,6 @@ function ShortItemPlayerSurface({
       onPlayingChangeRef.current(playing);
       if (playing) {
         onBufferingChangeRef.current(false);
-        const rawCur = Number(player.currentTime || 0);
-        if (isTrimmedRef.current || Math.abs(rawCur - windowStartRef.current) <= 3.5) {
-          markFirstFrameReady();
-        }
       }
     });
 
@@ -3247,6 +3012,23 @@ function ShortItemPlayerSurface({
       if (replacingGenRef.current !== 0) return;
       const rawT = Number(ev.currentTime || 0);
       const t = isTrimmedRef.current ? trimmedBaseSecRef.current + rawT : rawT;
+
+      if (isPrimingRef.current && !isActiveRef.current) {
+        const pendingSeek = pendingSeekRef.current;
+        if (pendingSeek !== null) {
+          if (Math.abs(t - pendingSeek.targetSec) <= 2.2 || Date.now() > pendingSeek.expiresAt) {
+            pendingSeekRef.current = null;
+          } else {
+            return;
+          }
+        }
+        if (isTrimmedRef.current ? rawT > 0.04 : Math.abs(t - windowStartRef.current) <= 2.2) {
+          markFirstFrameReady();
+          finishMicroPrime(true);
+        }
+        return;
+      }
+
       const pendingSeek = pendingSeekRef.current;
       if (pendingSeek !== null) {
         if (Math.abs(t - pendingSeek.targetSec) <= 2.2 || Date.now() > pendingSeek.expiresAt) {
@@ -3256,10 +3038,9 @@ function ShortItemPlayerSurface({
           // Skip stale pre-seek ticks so the Shorts scrubber stays at the newly scrubbed position while buffering
           return;
         }
-      } else if (isActiveRef.current) {
-        if (isTrimmedRef.current || Math.abs(t - windowStartRef.current) <= 4.0) {
-          markFirstFrameReady();
-        }
+      } else if (isActiveRef.current && rawT > 0.15) {
+        // Fallback safety net if native onFirstFrameRender was missed during an in-place seek
+        markFirstFrameReady();
       }
       if (!isScrubbingRef.current) {
         onTimeUpdateRef.current(t);
@@ -3324,9 +3105,24 @@ function ShortItemPlayerSurface({
     seenKeysRef,
     canPlayNow,
     pausePlayerImmediately,
+    markFirstFrameReady,
+    finishMicroPrime,
+    startMicroPrimeIfEligible,
   ]);
 
-  // Sync active/inactive, foreground/lock, & mute transitions immediately
+  // Silent micro-prime when card is positioned immediately next in vertical deck
+  useEffect(() => {
+    if (!isActive && isNextUp && appForegroundActive && player.status === 'readyToPlay') {
+      startMicroPrimeIfEligible();
+    }
+    return () => {
+      if (!isActiveRef.current && !isNextUpRef.current) {
+        finishMicroPrime(true);
+      }
+    };
+  }, [isActive, isNextUp, appForegroundActive, player, startMicroPrimeIfEligible, finishMicroPrime]);
+
+  // Sync active/inactive & foreground transitions immediately without rewinding on mute toggles
   useEffect(() => {
     try {
       if (!isActive) {
@@ -3338,6 +3134,14 @@ function ShortItemPlayerSurface({
       if (!appForegroundActive || AppState.currentState !== 'active') {
         pausePlayerImmediately();
         return;
+      }
+      if (primeTimerRef.current) {
+        clearTimeout(primeTimerRef.current);
+        primeTimerRef.current = null;
+      }
+      if (isPrimingRef.current) {
+        isPrimingRef.current = false;
+        hasPrimedKeyRef.current = prevSourceKeyRef.current;
       }
       activatedAtRef.current = Date.now();
       autoAdvancedRef.current = false;
@@ -3363,8 +3167,8 @@ function ShortItemPlayerSurface({
       }
       player.staysActiveInBackground = false;
       player.showNowPlayingNotification = false;
-      player.muted = isMuted;
-      player.volume = isMuted ? 0 : 1;
+      player.muted = isMutedRef.current;
+      player.volume = isMutedRef.current ? 0 : 1;
       if (!userPausedRef.current) {
         player.play();
       }
@@ -3372,7 +3176,6 @@ function ShortItemPlayerSurface({
   }, [
     isActive,
     appForegroundActive,
-    isMuted,
     player,
     windowStartRef,
     windowEndRef,
@@ -3381,6 +3184,15 @@ function ShortItemPlayerSurface({
     autoAdvancedRef,
     pausePlayerImmediately,
   ]);
+
+  // Sync mute state cleanly in isolation so toggling audio never restarts/rewinds playback
+  useEffect(() => {
+    if (!isActive || isPrimingRef.current) return;
+    try {
+      player.muted = isMuted;
+      player.volume = isMuted ? 0 : 1;
+    } catch {}
+  }, [isActive, isMuted, player]);
 
   // Pause immediately when locking device, pulling switcher, or returning to Home Screen
   useEffect(() => {
@@ -3490,6 +3302,11 @@ function ShortItemPlayerSurface({
   // Pause on unmount to release audio cleanly
   useEffect(() => {
     return () => {
+      if (primeTimerRef.current) {
+        clearTimeout(primeTimerRef.current);
+        primeTimerRef.current = null;
+      }
+      isPrimingRef.current = false;
       try {
         (player as any)?.setDvaFaceTracking?.(false);
         player.pause();
@@ -3506,9 +3323,833 @@ function ShortItemPlayerSurface({
       contrastEnhance={contrastEnhance}
       nativeControls={false}
       allowsPictureInPicture={false}
+      onFirstFrameRender={handleNativeFirstFrameRender}
     />
   );
 }
+
+interface ShortsPortraitHudOverlayProps {
+  activeItem: ShortClipItem;
+  swipeDirection: 1 | -1;
+  subscribeActiveTelemetry: (cb: (telemetry: ActiveShortTelemetry) => void) => () => void;
+  initialTelemetry: ActiveShortTelemetry | null;
+  activeCardControlRef: React.MutableRefObject<ActiveShortCardControl | null>;
+  isMuted: boolean;
+  subLang: SubtitleLangMode;
+  aiGimbalEnabled: boolean;
+  showPanHint: boolean;
+  onClose: () => void;
+  onToggleMute: () => void;
+  onSelectSubLang: (lang: SubtitleLangMode) => void;
+  onToggleAiGimbal: () => void;
+  onToggleLandscape: () => void;
+  onOpenFullMovie: (item: ShortClipItem, currentTimeSec: number) => void;
+  onWishlistChanged: (videosId: number, inWishlist: boolean) => void;
+  onShowToast: (message: string) => void;
+}
+
+const ShortsPortraitHudOverlay = React.memo(function ShortsPortraitHudOverlay({
+  activeItem,
+  swipeDirection,
+  subscribeActiveTelemetry,
+  initialTelemetry,
+  activeCardControlRef,
+  isMuted,
+  subLang,
+  aiGimbalEnabled,
+  showPanHint,
+  onClose,
+  onToggleMute,
+  onSelectSubLang,
+  onToggleAiGimbal,
+  onToggleLandscape,
+  onOpenFullMovie,
+  onWishlistChanged,
+  onShowToast,
+}: ShortsPortraitHudOverlayProps) {
+  const insets = useSafeAreaInsets();
+  const [telemetry, setTelemetry] = useState<ActiveShortTelemetry | null>(() => initialTelemetry);
+  const [posterFailedId, setPosterFailedId] = useState<string | null>(null);
+  const [wishlistBusy, setWishlistBusy] = useState<boolean>(false);
+  const [optimisticWishlist, setOptimisticWishlist] = useState<{ itemId: string; val: boolean } | null>(null);
+  const [subPopupVisible, setSubPopupVisible] = useState<boolean>(false);
+  const [subChecking, setSubChecking] = useState<boolean>(false);
+  const [subAvail, setSubAvail] = useState<ShortSubtitleAvailability>(() =>
+    getCachedSubtitleAvailability(activeItem.fileKey)
+  );
+  const [isScrubbing, setIsScrubbing] = useState<boolean>(false);
+  const [scrubPreviewSec, setScrubPreviewSec] = useState<number>(activeItem.startSec);
+  const scrubTrackWidthRef = useRef<number>(1);
+  const lockBannerScale = useRef(new Animated.Value(1)).current;
+  const prevLockPulseTickRef = useRef<number>(0);
+
+  const infoSlideAnim = useRef(new Animated.Value(0)).current;
+  const infoFadeAnim = useRef(new Animated.Value(1)).current;
+  const avatarScaleAnim = useRef(new Animated.Value(1)).current;
+  const avatarFadeAnim = useRef(new Animated.Value(1)).current;
+  const prevClipIdRef = useRef<string>(activeItem.id);
+
+  useEffect(() => {
+    return subscribeActiveTelemetry((next) => {
+      setTelemetry(next);
+    });
+  }, [subscribeActiveTelemetry]);
+
+  const fallbackStart = activeItem.trimmedBaseSec ?? activeItem.startSec;
+  const fallbackEnd =
+    activeItem.trimmedBaseSec !== undefined && activeItem.trimmedDurationSec
+      ? activeItem.trimmedBaseSec + activeItem.trimmedDurationSec
+      : activeItem.endSec;
+
+  const hasMatchedTelemetry = telemetry?.itemId === activeItem.id;
+  const windowStart = hasMatchedTelemetry ? telemetry.windowStart : fallbackStart;
+  const windowEnd = hasMatchedTelemetry ? telemetry.windowEnd : fallbackEnd;
+  const currentTime = hasMatchedTelemetry ? telemetry.displayedSec : fallbackStart;
+  const activeSubtitle = hasMatchedTelemetry ? telemetry.activeSubtitle : '';
+  const isManualPanned = hasMatchedTelemetry ? telemetry.isManualPanned : false;
+  const isAiControlling = hasMatchedTelemetry ? telemetry.isAiControlling : false;
+  const isAiActivelyPanning = hasMatchedTelemetry ? telemetry.isAiActivelyPanning : false;
+  const lockPulseTick = hasMatchedTelemetry ? telemetry.lockPulseTick : 0;
+
+  const currentTimeRef = useRef<number>(currentTime);
+  currentTimeRef.current = currentTime;
+  const windowStartRef = useRef<number>(windowStart);
+  windowStartRef.current = windowStart;
+  const windowEndRef = useRef<number>(windowEnd);
+  windowEndRef.current = windowEnd;
+
+  const showAiInPill = aiGimbalEnabled && !isManualPanned;
+  const aiExpandAnim = useRef(new Animated.Value(showAiInPill ? 1 : 0)).current;
+  const aiBorderPulseAnim = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    Animated.timing(aiExpandAnim, {
+      toValue: showAiInPill ? 1 : 0,
+      duration: 320,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: false,
+    }).start();
+  }, [showAiInPill, aiExpandAnim]);
+
+  useEffect(() => {
+    if (!showAiInPill) {
+      aiBorderPulseAnim.stopAnimation();
+      aiBorderPulseAnim.setValue(0);
+      return;
+    }
+    if (!isAiControlling) {
+      aiBorderPulseAnim.stopAnimation();
+      Animated.timing(aiBorderPulseAnim, {
+        toValue: 0.35,
+        duration: 220,
+        useNativeDriver: true,
+      }).start();
+      return;
+    }
+    const halfPeriodMs = isAiActivelyPanning ? 260 : 560;
+    aiBorderPulseAnim.stopAnimation();
+    aiBorderPulseAnim.setValue(0.22);
+    const pulseLoop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(aiBorderPulseAnim, {
+          toValue: 1,
+          duration: halfPeriodMs,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+        Animated.timing(aiBorderPulseAnim, {
+          toValue: 0.18,
+          duration: halfPeriodMs,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+      ])
+    );
+    pulseLoop.start();
+    return () => pulseLoop.stop();
+  }, [showAiInPill, isAiControlling, isAiActivelyPanning, aiBorderPulseAnim]);
+
+  useEffect(() => {
+    if (lockPulseTick <= 0 || lockPulseTick === prevLockPulseTickRef.current) return;
+    prevLockPulseTickRef.current = lockPulseTick;
+    lockBannerScale.stopAnimation();
+    lockBannerScale.setValue(1);
+    Animated.sequence([
+      Animated.timing(lockBannerScale, {
+        toValue: 1.07,
+        duration: 110,
+        easing: Easing.out(Easing.quad),
+        useNativeDriver: true,
+      }),
+      Animated.spring(lockBannerScale, {
+        toValue: 1,
+        stiffness: 260,
+        damping: 12,
+        useNativeDriver: true,
+      }),
+    ]).start();
+  }, [lockPulseTick, lockBannerScale]);
+
+  // Animate dynamic bottom metadata + Xem Ngay avatar inside stationary portrait zones on swipe
+  useEffect(() => {
+    if (prevClipIdRef.current === activeItem.id) return;
+    prevClipIdRef.current = activeItem.id;
+    prevLockPulseTickRef.current = 0;
+    setIsScrubbing(false);
+    setSubPopupVisible(false);
+    setWishlistBusy(false);
+
+    infoSlideAnim.stopAnimation();
+    infoFadeAnim.stopAnimation();
+    infoSlideAnim.setValue(swipeDirection * 24);
+    infoFadeAnim.setValue(0.08);
+
+    avatarScaleAnim.stopAnimation();
+    avatarFadeAnim.stopAnimation();
+    avatarScaleAnim.setValue(0.76);
+    avatarFadeAnim.setValue(0.32);
+
+    Animated.parallel([
+      Animated.timing(infoSlideAnim, {
+        toValue: 0,
+        duration: 240,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }),
+      Animated.timing(infoFadeAnim, {
+        toValue: 1,
+        duration: 210,
+        easing: Easing.out(Easing.quad),
+        useNativeDriver: true,
+      }),
+      Animated.spring(avatarScaleAnim, {
+        toValue: 1,
+        friction: 6,
+        tension: 190,
+        useNativeDriver: true,
+      }),
+      Animated.timing(avatarFadeAnim, {
+        toValue: 1,
+        duration: 200,
+        easing: Easing.out(Easing.quad),
+        useNativeDriver: true,
+      }),
+    ]).start();
+  }, [
+    activeItem.id,
+    swipeDirection,
+    infoSlideAnim,
+    infoFadeAnim,
+    avatarScaleAnim,
+    avatarFadeAnim,
+  ]);
+
+  // Clear optimistic override when prop matches
+  useEffect(() => {
+    setOptimisticWishlist(null);
+  }, [activeItem.id, activeItem.inWishlist]);
+
+  // Deferred subtitle availability check after swipe settles
+  useEffect(() => {
+    let cancelled = false;
+    const cached = getCachedSubtitleAvailability(activeItem.fileKey);
+    setSubAvail(cached);
+    setSubChecking(false);
+    if (!cached.checkedVn || !cached.checkedEn) {
+      const timer = setTimeout(() => {
+        probeShortSubtitlesAvailability(activeItem)
+          .then((res) => {
+            if (!cancelled) setSubAvail(res);
+          })
+          .catch(() => {});
+      }, 220);
+      return () => {
+        cancelled = true;
+        clearTimeout(timer);
+      };
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [activeItem]);
+
+  const inWishlist =
+    optimisticWishlist && optimisticWishlist.itemId === activeItem.id
+      ? optimisticWishlist.val
+      : activeItem.inWishlist;
+
+  const handleOpenFullPress = useCallback(() => {
+    if (activeItem.videosId <= 0) {
+      onShowToast('Phim này chưa hỗ trợ mở bản đầy đủ');
+      return;
+    }
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+    onOpenFullMovie(activeItem, currentTimeRef.current);
+  }, [activeItem, onOpenFullMovie, onShowToast]);
+
+  const handleWishlistPress = useCallback(async () => {
+    if (activeItem.videosId <= 0) {
+      onShowToast('Phim này chưa có trong thư viện chính');
+      return;
+    }
+    if (wishlistBusy) return;
+    const prev = inWishlist;
+    const nextVal = !prev;
+    setOptimisticWishlist({ itemId: activeItem.id, val: nextVal });
+    setWishlistBusy(true);
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    try {
+      const res = await toggleWishlistApi(activeItem.videosId);
+      if (res && typeof res.in_wishlist === 'boolean') {
+        setOptimisticWishlist({ itemId: activeItem.id, val: res.in_wishlist });
+        onWishlistChanged(activeItem.videosId, res.in_wishlist);
+        onShowToast(res.in_wishlist ? 'Đã thêm vào Tủ phim' : 'Đã xóa khỏi Tủ phim');
+      } else {
+        onWishlistChanged(activeItem.videosId, nextVal);
+      }
+    } catch {
+      setOptimisticWishlist({ itemId: activeItem.id, val: prev });
+      onShowToast('Không thể cập nhật Tủ phim lúc này');
+    } finally {
+      setWishlistBusy(false);
+    }
+  }, [activeItem.id, activeItem.videosId, inWishlist, wishlistBusy, onWishlistChanged, onShowToast]);
+
+  const handleOpenSubPopup = useCallback(() => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    setSubPopupVisible((prev) => {
+      const next = !prev;
+      if (next) {
+        const cached = getCachedSubtitleAvailability(activeItem.fileKey);
+        setSubAvail(cached);
+        if (!cached.checkedVn || !cached.checkedEn) {
+          setSubChecking(true);
+          probeShortSubtitlesAvailability(activeItem)
+            .then((res) => {
+              setSubAvail(res);
+            })
+            .catch(() => {})
+            .finally(() => {
+              setSubChecking(false);
+            });
+        }
+      }
+      return next;
+    });
+  }, [activeItem]);
+
+  const handleChooseSubLang = useCallback(
+    (lang: SubtitleLangMode) => {
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+      onSelectSubLang(lang);
+      setSubPopupVisible(false);
+    },
+    [onSelectSubLang]
+  );
+
+  const handleScrubTrackLayout = useCallback((e: LayoutChangeEvent) => {
+    scrubTrackWidthRef.current = Math.max(1, e.nativeEvent.layout.width);
+  }, []);
+
+  const computeScrubTimeFromX = useCallback((locationX: number) => {
+    const w = scrubTrackWidthRef.current;
+    const frac = Math.max(0, Math.min(1, locationX / w));
+    const start = windowStartRef.current;
+    const end = Math.max(start + 1, windowEndRef.current);
+    return start + frac * (end - start);
+  }, []);
+
+  const handleScrubGrant = useCallback(
+    (locationX: number) => {
+      setIsScrubbing(true);
+      const t = computeScrubTimeFromX(locationX);
+      setScrubPreviewSec(t);
+      Haptics.selectionAsync().catch(() => {});
+    },
+    [computeScrubTimeFromX]
+  );
+
+  const handleScrubMove = useCallback(
+    (locationX: number) => {
+      const t = computeScrubTimeFromX(locationX);
+      setScrubPreviewSec(t);
+    },
+    [computeScrubTimeFromX]
+  );
+
+  const handleScrubRelease = useCallback(
+    (locationX: number) => {
+      const t = computeScrubTimeFromX(locationX);
+      setScrubPreviewSec(t);
+      setIsScrubbing(false);
+      activeCardControlRef.current?.seekTo(t);
+    },
+    [computeScrubTimeFromX, activeCardControlRef]
+  );
+
+  const displayedSec = isScrubbing ? scrubPreviewSec : currentTime;
+  const clipSpan = Math.max(1, windowEnd - windowStart);
+  const progressRatio = Math.max(0, Math.min(1, (displayedSec - windowStart) / clipSpan));
+  const showAvatarImage = Boolean(activeItem.posterUrl && posterFailedId !== activeItem.id);
+
+  return (
+    <View
+      pointerEvents="box-none"
+      style={[StyleSheet.absoluteFill, { zIndex: subPopupVisible ? 28 : 9 }]}
+    >
+      {/* Fixed Top & Bottom Scrim Gradients */}
+      <LinearGradient
+        pointerEvents="none"
+        colors={['rgba(7, 9, 15, 0.72)', 'rgba(7, 9, 15, 0)']}
+        style={[styles.topGradient, { height: insets.top + 96 }]}
+      />
+      <LinearGradient
+        pointerEvents="none"
+        colors={['rgba(7, 9, 15, 0)', 'rgba(7, 9, 15, 0.72)', 'rgba(7, 9, 15, 0.94)']}
+        locations={[0, 0.52, 1]}
+        style={[styles.bottomGradient, { height: Math.max(264, insets.bottom + 240) }]}
+      />
+
+      {/* Fixed Top Bar */}
+      <View pointerEvents="box-none" style={[styles.topBar, { top: Math.max(insets.top + 8, 16) }]}>
+        <BouncyButton
+          onPress={onClose}
+          accessibilityLabel="Đóng Shorts"
+          style={styles.topCircleBtnWrap}
+        >
+          <ShortsGlass radius={40} style={styles.topCircleBtn} contentStyle={styles.centeredFill}>
+            <Ionicons name="close" size={22} color="#FFFFFF" />
+          </ShortsGlass>
+        </BouncyButton>
+
+        <ShortsGlass
+          radius={40}
+          style={styles.shortsPill}
+          contentStyle={styles.shortsPillContent}
+          borderOverlay={
+            <Animated.View
+              pointerEvents="none"
+              style={[
+                StyleSheet.absoluteFill,
+                styles.shortsPillAiBorder,
+                { opacity: aiBorderPulseAnim },
+              ]}
+            />
+          }
+        >
+          <View style={styles.shortsLiveDot} />
+          <Text style={styles.shortsPillText}>Shorts</Text>
+          <Animated.View
+            style={{
+              overflow: 'hidden',
+              maxWidth: aiExpandAnim.interpolate({ inputRange: [0, 1], outputRange: [0, 60] }),
+              opacity: aiExpandAnim.interpolate({ inputRange: [0, 0.28, 1], outputRange: [0, 0, 1] }),
+              marginLeft: aiExpandAnim.interpolate({ inputRange: [0, 1], outputRange: [0, 7] }),
+            }}
+          >
+            <View style={styles.aiLiveTag}>
+              <AiGimbalIcon size={12} color="#34D399" active={isAiControlling} />
+              <Text style={styles.aiLiveTagText} numberOfLines={1}>
+                AI
+              </Text>
+            </View>
+          </Animated.View>
+        </ShortsGlass>
+
+        <ShortsGlass radius={40} style={styles.timeBadge} contentStyle={styles.timeBadgeContent}>
+          <Text style={styles.timeBadgeText}>
+            {formatClock(displayedSec)} / {formatClock(windowEnd)}
+          </Text>
+        </ShortsGlass>
+      </View>
+
+      {/* Fixed Manual Off-Center Pan Lock Notice / Pan Hint */}
+      {isManualPanned ? (
+        <View pointerEvents="box-none" style={[styles.panHintWrap, { top: Math.max(insets.top + 62, 70) }]}>
+          <Animated.View style={{ transform: [{ scale: lockBannerScale }] }}>
+            <BouncyButton onPress={() => activeCardControlRef.current?.recenterPan(true)}>
+              <ShortsGlass
+                radius={40}
+                style={styles.lockNoticePill}
+                contentStyle={styles.lockNoticeContent}
+              >
+                <Ionicons name="lock-closed-outline" size={14} color="#FBBF24" />
+                <Text style={styles.lockNoticeText} numberOfLines={1}>
+                  Đang giữ góc nhìn — Chạm
+                </Text>
+                <View style={styles.lockRecenterChip}>
+                  <Ionicons name="scan-outline" size={12} color="#FFFFFF" />
+                  <Text style={styles.lockRecenterChipText}>Căn giữa</Text>
+                </View>
+              </ShortsGlass>
+            </BouncyButton>
+          </Animated.View>
+        </View>
+      ) : !aiGimbalEnabled && showPanHint ? (
+        <View pointerEvents="none" style={[styles.panHintWrap, { top: Math.max(insets.top + 62, 70) }]}>
+          <ShortsGlass radius={40} style={styles.panHintPill} contentStyle={styles.panHintContent}>
+            <Ionicons name="swap-horizontal-outline" size={14} color="#E2E8F0" />
+            <Text style={styles.panHintText}>Kéo ngang để lia góc nhìn</Text>
+          </ShortsGlass>
+        </View>
+      ) : null}
+
+      {/* Fixed Active Subtitle Cue (above bottom info) */}
+      {activeSubtitle ? (
+        <View
+          pointerEvents="none"
+          style={[
+            styles.portraitSubtitleWrap,
+            { bottom: Math.max(insets.bottom + 178, 192) },
+          ]}
+        >
+          <ShortsGlass radius={20} style={styles.subtitleGlass} contentStyle={styles.subtitleGlassContent}>
+            <Text style={styles.subtitleText}>{activeSubtitle}</Text>
+          </ShortsGlass>
+        </View>
+      ) : null}
+
+      {/* Fixed Bottom-Left Metadata Slot with MaskedView & Vertical Swipe Slide */}
+      <View
+        pointerEvents="none"
+        style={[
+          styles.bottomLeftInfo,
+          { bottom: Math.max(insets.bottom + 40, 46) },
+        ]}
+      >
+        <MaskedView
+          style={styles.bottomInfoMaskWrap}
+          maskElement={
+            <LinearGradient
+              pointerEvents="none"
+              colors={['transparent', '#000000', '#000000', 'transparent']}
+              locations={[0, 0.08, 0.92, 1]}
+              style={StyleSheet.absoluteFill}
+            />
+          }
+        >
+          <Animated.View
+            style={[
+              styles.bottomInfoAnimatedInner,
+              {
+                opacity: infoFadeAnim,
+                transform: [{ translateY: infoSlideAnim }],
+              },
+            ]}
+          >
+            <View style={styles.metaPillsRow}>
+              {activeItem.isTvSeries && activeItem.episodeLabel ? (
+                <View style={styles.episodePill}>
+                  <Text style={styles.episodePillText}>{activeItem.episodeLabel}</Text>
+                </View>
+              ) : null}
+              <ShortsGlass radius={40} style={styles.windowPillGlass} contentStyle={styles.windowPillContent}>
+                <Ionicons name="time-outline" size={12} color="#E2E8F0" />
+                <Text style={styles.windowPillText}>
+                  Đoạn {formatClock(windowStart)} – {formatClock(windowEnd)}
+                </Text>
+              </ShortsGlass>
+            </View>
+
+            <Text style={styles.movieTitle} numberOfLines={2}>
+              {activeItem.title}
+            </Text>
+
+            {activeItem.description ? (
+              <Text style={styles.movieDesc} numberOfLines={2}>
+                {activeItem.description}
+              </Text>
+            ) : null}
+          </Animated.View>
+        </MaskedView>
+      </View>
+
+      {/* Fixed Right Vertical Action Column */}
+      <View
+        pointerEvents="box-none"
+        style={[
+          styles.rightActionColumn,
+          { bottom: Math.max(insets.bottom + 46, 52) },
+        ]}
+      >
+        {/* 1. Xem Ngay (Movie Poster Avatar with spring switch animation) */}
+        <BouncyButton
+          onPress={handleOpenFullPress}
+          accessibilityLabel="Xem Ngay"
+          style={styles.actionBtnItem}
+        >
+          <Animated.View
+            style={{
+              opacity: avatarFadeAnim,
+              transform: [{ scale: avatarScaleAnim }],
+            }}
+          >
+            <View
+              style={[
+                showAvatarImage ? styles.actionAvatarWrap : styles.actionBareIconWrap,
+                activeItem.videosId <= 0 ? styles.actionIconDisabled : undefined,
+              ]}
+            >
+              {showAvatarImage ? (
+                <CachedImage
+                  source={{ uri: activeItem.posterUrl }}
+                  cacheKey={activeItem.videosId > 0 ? `poster:${activeItem.videosId}` : undefined}
+                  style={styles.actionAvatarImg}
+                  resizeMode="cover"
+                  onError={() => setPosterFailedId(activeItem.id)}
+                />
+              ) : (
+                <Ionicons
+                  name="film-outline"
+                  size={32}
+                  color="#FFFFFF"
+                  style={styles.actionBareIconShadow}
+                />
+              )}
+            </View>
+          </Animated.View>
+          <View
+            pointerEvents="none"
+            style={[
+              styles.avatarPlayDot,
+              showAvatarImage ? styles.avatarPlayDotCentered : styles.avatarPlayDotIconFallback,
+            ]}
+          >
+            <Ionicons name="play" size={9} color="#FFFFFF" style={{ marginLeft: 1 }} />
+          </View>
+          <Text style={[styles.actionLabel, showAvatarImage && styles.actionAvatarLabel]}>
+            Xem Ngay
+          </Text>
+        </BouncyButton>
+
+        {/* 2. Tủ phim */}
+        <BouncyButton
+          onPress={handleWishlistPress}
+          disabled={wishlistBusy}
+          accessibilityLabel="Tủ phim"
+          style={styles.actionBtnItem}
+        >
+          <View
+            style={[
+              styles.actionBareIconWrap,
+              activeItem.videosId <= 0 ? styles.actionIconDisabled : undefined,
+            ]}
+          >
+            <Ionicons
+              name="bookmark"
+              size={32}
+              color={inWishlist ? COLORS.accentGold : '#FFFFFF'}
+              style={styles.actionBareIconShadow}
+            />
+          </View>
+          <Text style={styles.actionLabel}>{inWishlist ? 'Đã lưu' : 'Tủ phim'}</Text>
+        </BouncyButton>
+
+        {/* 3. Phụ đề */}
+        <BouncyButton
+          onPress={handleOpenSubPopup}
+          accessibilityLabel="Chọn phụ đề"
+          style={styles.actionBtnItem}
+        >
+          <View style={styles.actionBareIconWrap}>
+            <Ionicons
+              name="chatbox-ellipses"
+              size={32}
+              color={subLang === 'off' ? 'rgba(255, 255, 255, 0.55)' : '#FFFFFF'}
+              style={styles.actionBareIconShadow}
+            />
+            <View style={[styles.subMiniBadge, subLang === 'off' && styles.subMiniBadgeOff]}>
+              <Text style={styles.subMiniBadgeText}>{subLangLabel(subLang)}</Text>
+            </View>
+          </View>
+          <Text style={styles.actionLabel}>Phụ đề</Text>
+        </BouncyButton>
+
+        {/* 4. AI Gimbal */}
+        <BouncyButton
+          onPress={() => {
+            if (isManualPanned) {
+              activeCardControlRef.current?.recenterPan(false);
+            }
+            onToggleAiGimbal();
+          }}
+          accessibilityLabel="Bật hoặc tắt AI Gimbal bám khuôn mặt"
+          style={styles.actionBtnItem}
+        >
+          <View style={styles.actionBareIconWrap}>
+            <AiGimbalIcon
+              size={30}
+              color={aiGimbalEnabled ? '#34D399' : '#FFFFFF'}
+              active={aiGimbalEnabled}
+              shadowed
+            />
+          </View>
+          <Text style={styles.actionLabel}>{aiGimbalEnabled ? 'AI Bật' : 'AI Tắt'}</Text>
+        </BouncyButton>
+
+        {/* 5. Xoay ngang */}
+        <BouncyButton
+          onPress={onToggleLandscape}
+          accessibilityLabel="Xoay ngang toàn màn hình"
+          style={styles.actionBtnItem}
+        >
+          <View style={styles.actionBareIconWrap}>
+            <Ionicons
+              name="phone-landscape-outline"
+              size={30}
+              color="#FFFFFF"
+              style={styles.actionBareIconShadow}
+            />
+          </View>
+          <Text style={styles.actionLabel}>Xoay ngang</Text>
+        </BouncyButton>
+
+        {/* 6. Âm thanh */}
+        <BouncyButton
+          onPress={onToggleMute}
+          accessibilityLabel={isMuted ? 'Bật âm thanh' : 'Tắt âm thanh'}
+          style={styles.actionBtnItem}
+        >
+          <View style={styles.actionBareIconWrap}>
+            <Ionicons
+              name={isMuted ? 'volume-mute' : 'volume-high'}
+              size={32}
+              color={isMuted ? COLORS.danger : '#FFFFFF'}
+              style={styles.actionBareIconShadow}
+            />
+          </View>
+          <Text style={styles.actionLabel}>{isMuted ? 'Tắt tiếng' : 'Âm thanh'}</Text>
+        </BouncyButton>
+      </View>
+
+      {/* Fixed Interactive Larger Portrait Seek Bar */}
+      <View
+        pointerEvents="box-none"
+        style={[
+          styles.portraitSeekWrap,
+          { bottom: Math.max(insets.bottom + 6, 8) },
+        ]}
+      >
+        {isScrubbing ? (
+          <View pointerEvents="none" style={styles.portraitScrubBubbleWrap}>
+            <ShortsGlass radius={40} style={styles.portraitScrubBubble} contentStyle={styles.centeredFill}>
+              <Text style={styles.portraitScrubBubbleText}>
+                {formatClock(scrubPreviewSec)} / {formatClock(windowEnd)}
+              </Text>
+            </ShortsGlass>
+          </View>
+        ) : null}
+
+        <View
+          style={styles.portraitSeekTouchArea}
+          onLayout={handleScrubTrackLayout}
+          onStartShouldSetResponder={() => true}
+          onMoveShouldSetResponder={() => true}
+          onResponderTerminationRequest={() => false}
+          onResponderGrant={(e) => handleScrubGrant(e.nativeEvent.locationX)}
+          onResponderMove={(e) => handleScrubMove(e.nativeEvent.locationX)}
+          onResponderRelease={(e) => handleScrubRelease(e.nativeEvent.locationX)}
+        >
+          <View
+            style={[
+              styles.portraitSeekTrackBg,
+              isScrubbing && styles.portraitSeekTrackBgActive,
+            ]}
+          >
+            <View
+              style={[
+                styles.portraitSeekTrackFill,
+                { width: `${progressRatio * 100}%` },
+              ]}
+            />
+          </View>
+          <View
+            style={[
+              styles.portraitSeekThumb,
+              { left: `${progressRatio * 100}%` },
+              isScrubbing && styles.portraitSeekThumbActive,
+            ]}
+          />
+        </View>
+      </View>
+
+      {/* Portrait Subtitle Picker Popup */}
+      {subPopupVisible ? (
+        <View style={styles.subPopupBackdrop} pointerEvents="box-none">
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={() => setSubPopupVisible(false)}
+          />
+          <WaterDropPopupView
+            visible={subPopupVisible}
+            from="bottom"
+            style={[
+              styles.subPopupAnchor,
+              { right: 80, bottom: Math.max(insets.bottom + 170, 180) },
+            ]}
+          >
+            <ShortsGlass radius={28} style={styles.subPopupCard} contentStyle={styles.subPopupCardContent}>
+              <Text style={styles.subPopupHeader}>Chọn phụ đề</Text>
+
+              {subChecking ? (
+                <Text style={styles.subPopupEmptyNote}>Đang kiểm tra phụ đề...</Text>
+              ) : (
+                <>
+                  {subAvail.vn ? (
+                    <BouncyButton
+                      onPress={() => handleChooseSubLang('vn')}
+                      style={[
+                        styles.subPopupOption,
+                        subLang === 'vn' && styles.subPopupOptionActive,
+                      ]}
+                    >
+                      <Text style={styles.subPopupOptionText}>Tiếng Việt</Text>
+                      {subLang === 'vn' ? (
+                        <Ionicons name="checkmark-circle" size={18} color={COLORS.accent} />
+                      ) : null}
+                    </BouncyButton>
+                  ) : null}
+
+                  {subAvail.en ? (
+                    <BouncyButton
+                      onPress={() => handleChooseSubLang('en')}
+                      style={[
+                        styles.subPopupOption,
+                        subLang === 'en' && styles.subPopupOptionActive,
+                      ]}
+                    >
+                      <Text style={styles.subPopupOptionText}>Tiếng Anh</Text>
+                      {subLang === 'en' ? (
+                        <Ionicons name="checkmark-circle" size={18} color={COLORS.accent} />
+                      ) : null}
+                    </BouncyButton>
+                  ) : null}
+
+                  {!subAvail.vn && !subAvail.en ? (
+                    <Text style={styles.subPopupEmptyNote}>Video này chưa có phụ đề</Text>
+                  ) : null}
+
+                  <BouncyButton
+                    onPress={() => handleChooseSubLang('off')}
+                    style={[
+                      styles.subPopupOption,
+                      subLang === 'off' && styles.subPopupOptionActive,
+                    ]}
+                  >
+                    <Text style={styles.subPopupOptionText}>Tắt phụ đề</Text>
+                    {subLang === 'off' ? (
+                      <Ionicons name="checkmark-circle" size={18} color={COLORS.accent} />
+                    ) : null}
+                  </BouncyButton>
+                </>
+              )}
+            </ShortsGlass>
+          </WaterDropPopupView>
+        </View>
+      ) : null}
+    </View>
+  );
+});
 
 interface ShortsFeedContentProps {
   onClose: () => void;
@@ -3571,6 +4212,45 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
   const seenKeysRef = useRef<Set<string>>(new Set());
   const usedWindowsRef = useRef<Map<string, Array<{ start: number; end: number }>>>(new Map());
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const swipeDirectionRef = useRef<1 | -1>(1);
+  const programmaticIndexTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const activeCardControlRef = useRef<ActiveShortCardControl | null>(null);
+  const activeTelemetryRef = useRef<ActiveShortTelemetry | null>(null);
+  const telemetryListenersRef = useRef<Set<(telemetry: ActiveShortTelemetry) => void>>(new Set());
+
+  const emitActiveTelemetry = useCallback((nextTelemetry: ActiveShortTelemetry) => {
+    activeTelemetryRef.current = nextTelemetry;
+    for (const cb of Array.from(telemetryListenersRef.current)) {
+      try {
+        cb(nextTelemetry);
+      } catch {}
+    }
+  }, []);
+
+  const subscribeActiveTelemetry = useCallback(
+    (cb: (telemetry: ActiveShortTelemetry) => void) => {
+      telemetryListenersRef.current.add(cb);
+      if (activeTelemetryRef.current) {
+        try {
+          cb(activeTelemetryRef.current);
+        } catch {}
+      }
+      return () => {
+        telemetryListenersRef.current.delete(cb);
+      };
+    },
+    []
+  );
+
+  const commitActiveIndex = useCallback((nextIdx: number) => {
+    const listLen = itemsRef.current.length;
+    if (nextIdx < 0 || nextIdx >= listLen) return;
+    const prevIdx = activeIndexRef.current;
+    if (nextIdx !== prevIdx) {
+      swipeDirectionRef.current = nextIdx > prevIdx ? 1 : -1;
+    }
+    setActiveIndex(nextIdx);
+  }, []);
 
   const subscribeFeedScrolling = useCallback((cb: (scrolling: boolean) => void) => {
     feedScrollListenersRef.current.add(cb);
@@ -3686,6 +4366,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
       if (rotateUnlockTimerRef.current) clearTimeout(rotateUnlockTimerRef.current);
       if (rotateSettleTimerRef.current) clearTimeout(rotateSettleTimerRef.current);
       if (scrollSettleTimerRef.current) clearTimeout(scrollSettleTimerRef.current);
+      if (programmaticIndexTimerRef.current) clearTimeout(programmaticIndexTimerRef.current);
     };
   }, []);
 
@@ -3761,22 +4442,25 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
     void loadBatch(true);
   }, [loadBatch]);
 
-  // 2-Tier Prefetch + Sliding Window cursor update
+  // 2-Tier Prefetch + Sliding Window cursor update (deferred after scroll settle so frame transition stays 60fps)
   useEffect(() => {
     if (!items.length) return;
     const currentItem = items[activeIndex];
-    notifyShortsCursorMoved(activeIndex, currentItem);
+    const timer = setTimeout(() => {
+      notifyShortsCursorMoved(activeIndex, currentItem);
 
-    for (let offset = 1; offset <= SHORTS_PREFETCH_AHEAD_COUNT; offset += 1) {
-      const target = items[activeIndex + offset];
-      if (target && !target.localVideoUri && !getPreloadedShortSync(target)) {
-        prefetchShortSegment(target).catch(() => {});
+      for (let offset = 1; offset <= SHORTS_PREFETCH_AHEAD_COUNT; offset += 1) {
+        const target = items[activeIndex + offset];
+        if (target && !target.localVideoUri && !getPreloadedShortSync(target)) {
+          prefetchShortSegment(target).catch(() => {});
+        }
       }
-    }
 
-    if (items.length - 1 - activeIndex <= FETCH_MORE_THRESHOLD) {
-      void loadBatch(false);
-    }
+      if (items.length - 1 - activeIndex <= FETCH_MORE_THRESHOLD) {
+        void loadBatch(false);
+      }
+    }, 160);
+    return () => clearTimeout(timer);
   }, [activeIndex, items, loadBatch]);
 
   const lockRotationAtCurrentIndex = useCallback((durationMs = 1200) => {
@@ -3916,16 +4600,24 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
         showToast(delta < 0 ? 'Đây là video đầu tiên' : 'Đang tải thêm video...');
         return;
       }
+      swipeDirectionRef.current = delta > 0 ? 1 : -1;
       setIsManualPanLocked(false);
       setIsLandscapeScreenLocked(false);
       markFeedScrolling(520);
       try {
         flatListRef.current?.scrollToIndex({ index: targetIdx, animated: true });
+        if (programmaticIndexTimerRef.current) {
+          clearTimeout(programmaticIndexTimerRef.current);
+        }
+        programmaticIndexTimerRef.current = setTimeout(() => {
+          programmaticIndexTimerRef.current = null;
+          commitActiveIndex(targetIdx);
+        }, 320);
       } catch {
-        setActiveIndex(targetIdx);
+        commitActiveIndex(targetIdx);
       }
     },
-    [items.length, showToast, markFeedScrolling]
+    [items.length, showToast, markFeedScrolling, commitActiveIndex]
   );
 
   const handleAutoAdvance = useCallback(
@@ -3933,16 +4625,24 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
       if (fromIndex !== activeIndexRef.current) return;
       const nextIndex = fromIndex + 1;
       if (nextIndex < items.length) {
+        swipeDirectionRef.current = 1;
         setIsManualPanLocked(false);
         markFeedScrolling(520);
         try {
           flatListRef.current?.scrollToIndex({ index: nextIndex, animated: true });
+          if (programmaticIndexTimerRef.current) {
+            clearTimeout(programmaticIndexTimerRef.current);
+          }
+          programmaticIndexTimerRef.current = setTimeout(() => {
+            programmaticIndexTimerRef.current = null;
+            commitActiveIndex(nextIndex);
+          }, 320);
         } catch {
-          setActiveIndex(nextIndex);
+          commitActiveIndex(nextIndex);
         }
       }
     },
-    [items.length, markFeedScrolling]
+    [items.length, markFeedScrolling, commitActiveIndex]
   );
 
   const handleCloseClean = useCallback(() => {
@@ -3975,23 +4675,12 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
     );
   }, []);
 
-  const viewabilityConfig = useRef({
-    itemVisiblePercentThreshold: 60,
-  }).current;
-
-  const onViewableItemsChanged = useRef(
-    ({ viewableItems }: { viewableItems: Array<{ index?: number | null }> }) => {
-      if (isRotatingRef.current || lockedRotationIndexRef.current !== null) return;
-      if (!viewableItems || !viewableItems.length) return;
-      const primary = viewableItems[0];
-      if (typeof primary.index === 'number' && primary.index >= 0) {
-        setActiveIndex(primary.index);
-      }
-    }
-  ).current;
-
   const handleMomentumScrollEnd = useCallback(
-    (e: { nativeEvent: { contentOffset: { y: number } } }) => {
+    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      if (programmaticIndexTimerRef.current) {
+        clearTimeout(programmaticIndexTimerRef.current);
+        programmaticIndexTimerRef.current = null;
+      }
       settleFeedScrollingSoon(140);
       if (
         isRotatingRef.current ||
@@ -4001,14 +4690,16 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
         return;
       }
       const idx = Math.round(e.nativeEvent.contentOffset.y / screenHeight);
-      if (idx >= 0 && idx < items.length) {
-        setActiveIndex(idx);
-      }
+      commitActiveIndex(idx);
     },
-    [screenHeight, items.length, settleFeedScrollingSoon]
+    [screenHeight, commitActiveIndex, settleFeedScrollingSoon]
   );
 
   const handleFlatListScrollBeginDrag = useCallback(() => {
+    if (programmaticIndexTimerRef.current) {
+      clearTimeout(programmaticIndexTimerRef.current);
+      programmaticIndexTimerRef.current = null;
+    }
     markFeedScrolling(950);
     isRotatingRef.current = false;
     lockedRotationIndexRef.current = null;
@@ -4019,13 +4710,22 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
   }, [markFeedScrolling]);
 
   const handleFlatListScrollEndDrag = useCallback(
-    (e: { nativeEvent: { velocity?: { y: number } } }) => {
+    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
       const vy = Math.abs(e.nativeEvent?.velocity?.y ?? 0);
       if (vy < 0.05) {
         settleFeedScrollingSoon(140);
+        if (
+          !isRotatingRef.current &&
+          lockedRotationIndexRef.current === null &&
+          screenHeight > 0 &&
+          typeof e.nativeEvent?.contentOffset?.y === 'number'
+        ) {
+          const idx = Math.round(e.nativeEvent.contentOffset.y / screenHeight);
+          commitActiveIndex(idx);
+        }
       }
     },
-    [settleFeedScrollingSoon]
+    [screenHeight, commitActiveIndex, settleFeedScrollingSoon]
   );
 
   const handleFlatListLayout = useCallback(
@@ -4072,9 +4772,10 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
         isMuted={isMuted}
         subLang={subLang}
         aiGimbalEnabled={aiGimbalEnabled}
-        showPanHint={showPanHint}
         usedWindowsRef={usedWindowsRef}
         seenKeysRef={seenKeysRef}
+        activeCardControlRef={activeCardControlRef}
+        onActiveTelemetry={emitActiveTelemetry}
         onToggleMute={handleToggleMute}
         onSelectSubLang={handleSelectSubLang}
         onToggleAiGimbal={handleToggleAiGimbal}
@@ -4103,7 +4804,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
       isMuted,
       subLang,
       aiGimbalEnabled,
-      showPanHint,
+      emitActiveTelemetry,
       handleToggleMute,
       handleSelectSubLang,
       handleToggleAiGimbal,
@@ -4157,7 +4858,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
           scrollEnabled={!isManualPanLocked && !isLandscapeScreenLocked}
           windowSize={3}
           initialNumToRender={2}
-          maxToRenderPerBatch={2}
+          maxToRenderPerBatch={1}
           removeClippedSubviews={false}
           getItemLayout={getItemLayout}
           onLayout={handleFlatListLayout}
@@ -4165,12 +4866,33 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
           onScrollBeginDrag={handleFlatListScrollBeginDrag}
           onScrollEndDrag={handleFlatListScrollEndDrag}
           onMomentumScrollEnd={handleMomentumScrollEnd}
-          onViewableItemsChanged={onViewableItemsChanged}
-          viewabilityConfig={viewabilityConfig}
           onScrollToIndexFailed={() => {}}
-          extraData={`${activeIndex}-${appForegroundActive}-${items.length}-${isLandscape}-${landscapeFillMode}-${isMuted}-${subLang}-${aiGimbalEnabled}-${showPanHint}-${isManualPanLocked}-${isLandscapeScreenLocked}`}
+          extraData={`${activeIndex}-${appForegroundActive}-${items.length}-${isLandscape}-${landscapeFillMode}-${isMuted}-${subLang}-${aiGimbalEnabled}`}
         />
       )}
+
+      {/* Fixed Portrait HUD Overlay (Top Bar, Right Column, MaskedView Bottom Info + Seek Bar) */}
+      {!loadingInitial && items.length > 0 && !isLandscape && items[activeIndex] ? (
+        <ShortsPortraitHudOverlay
+          activeItem={items[activeIndex]}
+          swipeDirection={swipeDirectionRef.current}
+          subscribeActiveTelemetry={subscribeActiveTelemetry}
+          initialTelemetry={activeTelemetryRef.current}
+          activeCardControlRef={activeCardControlRef}
+          isMuted={isMuted}
+          subLang={subLang}
+          aiGimbalEnabled={aiGimbalEnabled}
+          showPanHint={showPanHint}
+          onClose={handleCloseClean}
+          onToggleMute={handleToggleMute}
+          onSelectSubLang={handleSelectSubLang}
+          onToggleAiGimbal={handleToggleAiGimbal}
+          onToggleLandscape={handleToggleLandscape}
+          onOpenFullMovie={handleOpenFullMovieClean}
+          onWishlistChanged={handleWishlistChanged}
+          onShowToast={showToast}
+        />
+      ) : null}
 
       {/* Top-right Shorts preload counter under clock (Portrait) */}
       {!loadingInitial && items.length > 0 ? (
@@ -5317,5 +6039,11 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
     fontSize: 13,
     fontWeight: '700',
+  },
+  bottomInfoMaskWrap: {
+    width: '100%',
+  },
+  bottomInfoAnimatedInner: {
+    paddingVertical: 6,
   },
 });
