@@ -183,13 +183,22 @@ function syncShortsBgGuard(active: boolean): void {
   } catch {}
 }
 
-export function getShortsPreloadStats(): ShortsPreloadStats {
+function getAliveAheadSlice(maxCount: number): PreloadedShortRecord[] {
   const safeCursor = Math.max(0, Math.min(deck.length, cursorIndex));
-  const windowSlice = deck
-    .slice(safeCursor, safeCursor + policy.preloadCount)
-    .filter((r) => !r.evicted);
+  const result: PreloadedShortRecord[] = [];
+  for (let i = safeCursor; i < deck.length && result.length < maxCount; i++) {
+    const rec = deck[i];
+    if (rec && !rec.evicted && rec.status !== 'failed') {
+      result.push(rec);
+    }
+  }
+  return result;
+}
+
+export function getShortsPreloadStats(): ShortsPreloadStats {
+  const windowSlice = getAliveAheadSlice(policy.preloadCount);
   const readyInWindow = windowSlice.filter((r) => r.status === 'ready').length;
-  const activeCount = deck.filter((r) => !r.evicted).length;
+  const activeCount = deck.filter((r) => !r.evicted && r.status !== 'failed').length;
 
   return {
     enabled: policy.enabled,
@@ -681,10 +690,9 @@ async function runPreloadWorkerLoop(): Promise<void> {
 
       await ensureDeckFilled();
 
-      const safeCursor = Math.max(0, Math.min(deck.length, cursorIndex));
-      const windowSlice = deck.slice(safeCursor, safeCursor + policy.preloadCount);
+      const windowSlice = getAliveAheadSlice(policy.preloadCount);
       const nextTarget = windowSlice.find(
-        (r) => !r.evicted && (r.status === 'queued' || r.status === 'preparing' || r.status === 'downloading')
+        (r) => r.status === 'queued' || r.status === 'preparing' || r.status === 'downloading'
       );
 
       if (!nextTarget) {
@@ -725,10 +733,18 @@ async function runPreloadWorkerLoop(): Promise<void> {
           syncShortsBgGuard(false);
           break;
         } else {
-          // Permanent or repeated failure -> mark failed so the queue moves cleanly to the next clip
-          nextTarget.status = 'failed';
-          nextTarget.error = msg || 'PRELOAD_ERROR';
+          // Permanent/out_of_range failure -> remove from deck & replace immediately so full N/N batch completes
+          recordWatchedKey(nextTarget.id);
+          await deleteRecordFiles(nextTarget);
+          const rmIdx = deck.indexOf(nextTarget);
+          if (rmIdx >= 0) {
+            deck.splice(rmIdx, 1);
+            if (rmIdx < cursorIndex) {
+              cursorIndex = Math.max(0, cursorIndex - 1);
+            }
+          }
           persistManifest();
+          notifyListeners();
         }
       } finally {
         if (currentAbortController === ctrl) {
@@ -780,7 +796,7 @@ export async function initShortsPreloadService(initialPolicy: ShortsPreloadPolic
         if (parsed && Array.isArray(parsed.deck)) {
           const validRecords: PreloadedShortRecord[] = [];
           for (const rec of parsed.deck) {
-            if (!rec || !rec.id || !rec.item || rec.evicted) continue;
+            if (!rec || !rec.id || !rec.item || rec.evicted || rec.status === 'failed') continue;
             if (rec.status === 'ready' && rec.localVideoUri) {
               const fInfo = await FileSystem.getInfoAsync(rec.localVideoUri).catch(() => null);
               const fSize = fInfo && fInfo.exists && 'size' in fInfo ? Number(fInfo.size || 0) : 0;
@@ -859,40 +875,45 @@ export function setShortsOnlineStreamingActive(active: boolean): void {
 
 /**
  * Return scheduled Shorts items ordered cleanly from current cursorIndex (prioritizing ready offline items first).
+ * Reorders `deck` in-place from `safeCursor` onward so FlatList indices remain 1-1 synchronized with Sliding Window.
  */
 export function getShortsPlaybackDeck(maxCount = 20): ShortClipItem[] {
   const safeCursor = Math.max(0, Math.min(deck.length, cursorIndex));
-  const slice = deck
-    .slice(safeCursor, safeCursor + Math.max(10, maxCount))
-    .filter((r) => !r.evicted && r.status !== 'failed');
+  const head = deck.slice(0, safeCursor);
+  const tailAlive = deck.slice(safeCursor).filter((r) => !r.evicted && r.status !== 'failed');
 
-  // Sort ready clips first while preserving relative order inside each group
-  const readyItems: ShortClipItem[] = [];
-  const pendingItems: ShortClipItem[] = [];
-  for (const rec of slice) {
-    const hydrated: ShortClipItem =
-      rec.status === 'ready' && rec.localVideoUri
-        ? {
-            ...rec.item,
-            localVideoUri: rec.localVideoUri,
-            localSubVnUri: rec.localSubVnUri,
-            localSubEnUri: rec.localSubEnUri,
-            isPreTrimmedClip: true,
-            trimmedBaseSec: rec.actualStartSec,
-            trimmedDurationSec: rec.durationSec,
-          }
-        : {
-            ...rec.item,
-            shortClipKey: rec.clipKey,
-            shortServerBaseUrl: getShortServerBase(rec.item),
-          };
+  const readyTail: PreloadedShortRecord[] = [];
+  const pendingTail: PreloadedShortRecord[] = [];
+  for (const rec of tailAlive) {
     if (rec.status === 'ready' && rec.localVideoUri) {
-      readyItems.push(hydrated);
+      readyTail.push(rec);
     } else {
-      pendingItems.push(hydrated);
+      pendingTail.push(rec);
     }
   }
-  return [...readyItems, ...pendingItems];
+  const sortedTail = [...readyTail, ...pendingTail];
+  if (sortedTail.length > 0) {
+    deck = [...head, ...sortedTail];
+    persistManifest();
+  }
+
+  return sortedTail.slice(0, Math.max(10, maxCount)).map((rec) =>
+    rec.status === 'ready' && rec.localVideoUri
+      ? {
+          ...rec.item,
+          localVideoUri: rec.localVideoUri,
+          localSubVnUri: rec.localSubVnUri,
+          localSubEnUri: rec.localSubEnUri,
+          isPreTrimmedClip: true,
+          trimmedBaseSec: rec.actualStartSec,
+          trimmedDurationSec: rec.durationSec,
+        }
+      : {
+          ...rec.item,
+          shortClipKey: rec.clipKey,
+          shortServerBaseUrl: getShortServerBase(rec.item),
+        }
+  );
 }
 
 export function getPreloadedShortSync(item: ShortClipItem): ResolvedShortPlaybackSource | null {

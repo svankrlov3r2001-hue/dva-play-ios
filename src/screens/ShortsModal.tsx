@@ -2515,9 +2515,11 @@ function ShortItemPlayerSurface({
   });
 
   const prevSourceUriRef = useRef<string>(source.uri);
+  const activatedAtRef = useRef<number>(Date.now());
   useEffect(() => {
     if (prevSourceUriRef.current === source.uri) return;
     prevSourceUriRef.current = source.uri;
+    activatedAtRef.current = Date.now();
     initialSeekDoneRef.current = false;
     windowValidatedRef.current = false;
     player.replaceAsync(source).catch(() => {});
@@ -2721,12 +2723,32 @@ function ShortItemPlayerSurface({
       if (!isScrubbingRef.current) {
         onTimeUpdateRef.current(t);
       }
+      const minElapsedAfterActivate = Date.now() - activatedAtRef.current >= 1500;
+      const reachedTrimmedEnd = isTrimmedRef.current
+        ? rawT >= 5 && rawT >= Math.max(5, windowEndRef.current - trimmedBaseSecRef.current - 0.35)
+        : t >= windowEndRef.current;
       if (
         isActiveRef.current &&
+        minElapsedAfterActivate &&
         !isScrubbingRef.current &&
         !autoAdvancedRef.current &&
         windowEndRef.current > windowStartRef.current &&
-        t >= windowEndRef.current
+        reachedTrimmedEnd
+      ) {
+        autoAdvancedRef.current = true;
+        try {
+          player.pause();
+        } catch {}
+        onAutoAdvanceRef.current(index);
+      }
+    });
+
+    const playToEndSub = player.addListener('playToEnd', () => {
+      if (
+        isActiveRef.current &&
+        Date.now() - activatedAtRef.current >= 1500 &&
+        !isScrubbingRef.current &&
+        !autoAdvancedRef.current
       ) {
         autoAdvancedRef.current = true;
         try {
@@ -2740,6 +2762,7 @@ function ShortItemPlayerSurface({
       statusSub.remove();
       playingSub.remove();
       timeSub.remove();
+      playToEndSub.remove();
     };
   }, [
     player,
@@ -2771,14 +2794,21 @@ function ShortItemPlayerSurface({
         pausePlayerImmediately();
         return;
       }
+      activatedAtRef.current = Date.now();
       autoAdvancedRef.current = false;
-      const cur = Number(player.currentTime || 0);
+      const rawCur = Number(player.currentTime || 0);
+      const logicalCur = isTrimmedRef.current ? trimmedBaseSecRef.current + rawCur : rawCur;
       if (
         initialSeekDoneRef.current &&
-        (cur < windowStartRef.current - 2 || cur >= windowEndRef.current - 1)
+        (logicalCur < windowStartRef.current - 2 || logicalCur >= windowEndRef.current - 1)
       ) {
-        player.currentTime = windowStartRef.current;
-        onTimeUpdateRef.current(windowStartRef.current);
+        if (isTrimmedRef.current) {
+          player.currentTime = 0;
+          onTimeUpdateRef.current(trimmedBaseSecRef.current);
+        } else {
+          player.currentTime = windowStartRef.current;
+          onTimeUpdateRef.current(windowStartRef.current);
+        }
       }
       player.staysActiveInBackground = false;
       player.showNowPlayingNotification = false;
