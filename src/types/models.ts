@@ -6,6 +6,8 @@ export interface User {
   role: string;
   CTV: string | number | null;
   avatar_url: string;
+  lan_sync_key?: string;
+  account_fp?: string;
 }
 
 export interface AuthCookies {
@@ -475,6 +477,8 @@ export interface AppSettings {
   shortsStorageLimitGb: ShortsStorageLimitGbOption;
   shortsAllowCellular: boolean;
   shortsV2DefaultsMigrated?: boolean;
+  lanSyncEnabled?: boolean;
+  lanAutoSyncEnabled?: boolean;
   movieNotificationsEnabled: boolean;
   smartPushRemindersEnabled: boolean;
   v1082DefaultsMigrated?: boolean;
@@ -542,4 +546,53 @@ export interface ChangelogResponse {
   releaseDate: string;
   changelog: string;
   history: VersionHistoryEntry[];
+}
+
+export interface LanPeerDevice {
+  deviceId: string;
+  deviceName: string;
+  platform: 'windows' | 'ios' | string;
+  ip: string;
+  httpPort: number;
+  accountFp: string;
+  itemCount: number;
+  totalBytes: number;
+  lastSeenSec?: number;
+  manual?: boolean;
+}
+
+export interface LanCatalogEntry extends OfflineDownloadItem {
+  files: { rel: string; size: number }[];
+  movie_meta?: OfflineMovieMeta | null;
+}
+
+export type LanSyncDirection = 'ios_to_desktop' | 'desktop_to_ios';
+
+export interface LanSyncTaskItem {
+  id: string;
+  title: string;
+  episode_title?: string;
+  size_bytes: number;
+  status: 'pending' | 'syncing' | 'done' | 'failed';
+}
+
+export interface LanSyncProgressState {
+  active: boolean;
+  direction: LanSyncDirection | null;
+  peerId: string;
+  peerName: string;
+  currentIndex: number;
+  totalItems: number;
+  currentTitle: string;
+  currentEpisode: string;
+  currentFileName: string;
+  itemBytesDone: number;
+  itemBytesTotal: number;
+  totalBytesDone: number;
+  totalBytesExpected: number;
+  speedBps: number;
+  etaSec: number;
+  queue: LanSyncTaskItem[];
+  statusText: string;
+  error?: string;
 }

@@ -69,6 +69,10 @@ import {
 } from './src/services/downloadService';
 import { ensureOfflineMediaServer } from './src/services/localMediaServer';
 import {
+  startLanSyncLifecycle,
+  stopLanSyncLifecycle,
+} from './src/services/lanSyncService';
+import {
   ensureImageCacheInitialized,
   setImageCacheAutoDeleteDays,
 } from './src/services/imageCacheService';
@@ -545,6 +549,28 @@ function RootAppContent() {
     });
     return () => sub.remove();
   }, [serverReady, user, offlineModeActive]);
+
+  useEffect(() => {
+    if (!settingsLoaded) return;
+    if (authTransition === 'logout') {
+      stopLanSyncLifecycle(true);
+      return;
+    }
+    if (settings.lanSyncEnabled === false) {
+      stopLanSyncLifecycle(false);
+      return;
+    }
+    void startLanSyncLifecycle(user ?? null, {
+      enabled: true,
+      autoSync: Boolean(settings.lanAutoSyncEnabled),
+    });
+  }, [
+    settingsLoaded,
+    user,
+    authTransition,
+    settings.lanSyncEnabled,
+    settings.lanAutoSyncEnabled,
+  ]);
 
   useEffect(() => {
     const minTimer = setTimeout(() => {

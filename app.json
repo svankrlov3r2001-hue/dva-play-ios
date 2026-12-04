@@ -3,7 +3,7 @@
     "name": "Đặng Việt Anh",
     "slug": "dva-play-ios",
     "scheme": "dvaplay",
-    "version": "1.0.85",
+    "version": "1.0.86",
     "runtimeVersion": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
@@ -23,12 +23,14 @@
     "ios": {
       "supportsTablet": false,
       "bundleIdentifier": "com.dangvietanh.dvaplay",
-      "buildNumber": "86",
+      "buildNumber": "87",
       "infoPlist": {
         "LSApplicationQueriesSchemes": ["altstore", "sidestore"],
         "NSFaceIDUsageDescription": "Sử dụng Face ID để mở khóa nhanh ứng dụng Đặng Việt Anh.",
         "NSCameraUsageDescription": "Sử dụng Camera để quét mã QR DVA Cast chiếu phim lên TV.",
         "NSPhotoLibraryAddUsageDescription": "Cho phép lưu tệp video đã tải vào thư viện hoặc Tệp trên iPhone.",
+        "NSLocalNetworkUsageDescription": "Cho phép tìm và đồng bộ phim ngoại tuyến tốc độ cao với ứng dụng Đặng Việt Anh trên máy tính trong cùng mạng Wi-Fi.",
+        "NSBonjourServices": ["_dvaplay-sync._tcp"],
         "NSAppTransportSecurity": {
           "NSAllowsArbitraryLoads": true,
           "NSAllowsLocalNetworking": true

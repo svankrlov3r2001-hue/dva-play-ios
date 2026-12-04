@@ -3,7 +3,7 @@ const path = require('path');
 const { withDangerousMod } = require('expo/config-plugins');
 const { DVA_AUDIO_DSP_SWIFT } = require('./dvaIosAudioDspSwift');
 
-const SWIFT_PATCH_MARKER = 'DVA_NATIVE_PROXY_PATCHED_V6';
+const SWIFT_PATCH_MARKER = 'DVA_NATIVE_PROXY_PATCHED_V7';
 const OBJC_PATCH_MARKER = 'DVA_NATIVE_PROXY_WEBVIEW_PATCHED';
 const VIDEO_MODULE_PATCH_MARKER = 'DVA_IOS_VIDEO_CONTRAST_MODULE_V5';
 const VIDEO_VIEW_PATCH_MARKER = 'DVA_IOS_VIDEO_CONTRAST_VIEW_V5';
@@ -57,6 +57,7 @@ function applyExpoFetchModulePatch(sourceText) {
 @preconcurrency import ExpoModulesCore
 import Foundation
 import Darwin
+import CommonCrypto
 #if canImport(Network)
 import Network
 #endif
@@ -4240,6 +4241,1275 @@ internal final class DvaNotificationCenter: NSObject, UNUserNotificationCenterDe
 }
 #endif
 
+// MARK: - DVA LAN P2P Sync (Discovery, HTTP Server & Streaming Transfer)
+
+private func dvaLanHmacSha256Hex(key: String, message: String) -> String {
+  let keyData = Data(key.utf8)
+  let msgData = Data(message.utf8)
+  var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+  keyData.withUnsafeBytes { keyPtr in
+    msgData.withUnsafeBytes { msgPtr in
+      CCHmac(
+        CCHmacAlgorithm(kCCHmacAlgSHA256),
+        keyPtr.baseAddress,
+        keyData.count,
+        msgPtr.baseAddress,
+        msgData.count,
+        &digest
+      )
+    }
+  }
+  return digest.map { String(format: "%02x", $0) }.joined()
+}
+
+private func dvaLanConstantTimeEquals(_ a: String, _ b: String) -> Bool {
+  let aBytes = Array(a.utf8)
+  let bBytes = Array(b.utf8)
+  if aBytes.count != bBytes.count {
+    return false
+  }
+  var diff: UInt8 = 0
+  for i in 0..<aBytes.count {
+    diff |= aBytes[i] ^ bBytes[i]
+  }
+  return diff == 0
+}
+
+private func dvaLanLocalWifiIps() -> [String] {
+  var addrs: [String] = []
+  var ifaddr: UnsafeMutablePointer<ifaddrs>? = nil
+  guard getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr else {
+    return addrs
+  }
+  defer { freeifaddrs(ifaddr) }
+  var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
+  while let current = ptr {
+    let flags = Int32(current.pointee.ifa_flags)
+    let isUp = (flags & IFF_UP) != 0
+    let isLoopback = (flags & IFF_LOOPBACK) != 0
+    if isUp && !isLoopback, let sa = current.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) {
+      let name = String(cString: current.pointee.ifa_name)
+      var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+      let res = getnameinfo(
+        sa,
+        socklen_t(sa.pointee.sa_len),
+        &hostBuf,
+        socklen_t(hostBuf.count),
+        nil,
+        0,
+        NI_NUMERICHOST
+      )
+      if res == 0 {
+        let ip = String(cString: hostBuf)
+        if !ip.isEmpty && !ip.hasPrefix("169.254.") {
+          if name == "en0" {
+            addrs.insert(ip, at: 0)
+          } else if !addrs.contains(ip) {
+            addrs.append(ip)
+          }
+        }
+      }
+    }
+    ptr = current.pointee.ifa_next
+  }
+  return addrs
+}
+
+private func dvaLanNormalizeFsPath(_ raw: String) -> String {
+  let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+  if trimmed.hasPrefix("file://"), let u = URL(string: trimmed) {
+    return u.path
+  }
+  return trimmed
+}
+
+private func dvaLanBindAnySocket(preferredPort: UInt16) -> (fd: Int32, port: UInt16)? {
+  let tryBind = { (reqPort: UInt16) -> (fd: Int32, port: UInt16)? in
+    let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+    if fd < 0 { return nil }
+    dvaConfigureSocketNoSigPipe(fd)
+    var reuse: Int32 = 1
+    _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+    _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &reuse, socklen_t(MemoryLayout<Int32>.size))
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = reqPort.bigEndian
+    addr.sin_addr.s_addr = INADDR_ANY.bigEndian
+    let bindRes = withUnsafePointer(to: &addr) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+      }
+    }
+    if bindRes != 0 || Darwin.listen(fd, 64) != 0 {
+      _ = Darwin.close(fd)
+      return nil
+    }
+    var bound = sockaddr_in()
+    var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let nameRes = withUnsafeMutablePointer(to: &bound) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        Darwin.getsockname(fd, $0, &len)
+      }
+    }
+    if nameRes != 0 {
+      _ = Darwin.close(fd)
+      return nil
+    }
+    let port = UInt16(bigEndian: bound.sin_port)
+    if port == 0 {
+      _ = Darwin.close(fd)
+      return nil
+    }
+    return (fd, port)
+  }
+  if preferredPort > 0, let exact = tryBind(preferredPort) {
+    return exact
+  }
+  return tryBind(0)
+}
+
+private final class DvaLanHttpServer: @unchecked Sendable {
+  private static let acceptQueue = DispatchQueue(label: "com.dangvietanh.dvaplay.lansync.http.accept", qos: .userInitiated)
+  private static let clientQueue = DispatchQueue(label: "com.dangvietanh.dvaplay.lansync.http.client", qos: .userInitiated, attributes: .concurrent)
+
+  private let lock = NSLock()
+  private var listenFd: Int32 = -1
+  private var _port: UInt16 = 0
+  private var stopped = false
+
+  private var rootDirPath: String = ""
+  private var deviceId: String = ""
+  private var deviceName: String = "iPhone"
+  private var accountFp: String = ""
+  private var lanSyncKey: String = ""
+  private var catalogJson: String = "{\"ok\":true,\"items\":[]}"
+  private var itemCount: Int = 0
+  private var totalBytes: Double = 0
+  private var pendingTriggers: [[String: Any]] = []
+
+  var localPort: UInt16 {
+    lock.lock()
+    defer { lock.unlock() }
+    return _port
+  }
+
+  func configure(rootPath: String, deviceId: String, deviceName: String, accountFp: String, lanSyncKey: String) {
+    lock.lock()
+    self.rootDirPath = dvaLanNormalizeFsPath(rootPath)
+    self.deviceId = deviceId
+    self.deviceName = deviceName
+    self.accountFp = accountFp
+    self.lanSyncKey = lanSyncKey
+    lock.unlock()
+  }
+
+  func updateCatalog(_ json: String) {
+    lock.lock()
+    self.catalogJson = json.isEmpty ? "{\"ok\":true,\"items\":[]}" : json
+    if let data = json.data(using: .utf8),
+       let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+       let items = obj["items"] as? [[String: Any]] {
+      self.itemCount = items.count
+      var sum: Double = 0
+      for it in items {
+        sum += (it["size_bytes"] as? Double) ?? Double((it["size_bytes"] as? Int) ?? 0)
+      }
+      self.totalBytes = sum
+    }
+    lock.unlock()
+  }
+
+  func getCounts() -> (Int, Double) {
+    lock.lock()
+    defer { lock.unlock() }
+    return (itemCount, totalBytes)
+  }
+
+  func consumePendingTriggersJson() -> String {
+    lock.lock()
+    let items = pendingTriggers
+    pendingTriggers.removeAll()
+    lock.unlock()
+    if items.isEmpty {
+      return "[]"
+    }
+    if let data = try? JSONSerialization.data(withJSONObject: items),
+       let str = String(data: data, encoding: .utf8) {
+      return str
+    }
+    return "[]"
+  }
+
+  @discardableResult
+  func start(preferredPort: UInt16 = 45922) -> UInt16 {
+    lock.lock()
+    if listenFd >= 0 && _port > 0 && !stopped {
+      let p = _port
+      lock.unlock()
+      return p
+    }
+    stopped = false
+    lock.unlock()
+
+    guard let bound = dvaLanBindAnySocket(preferredPort: preferredPort) else {
+      return 0
+    }
+    lock.lock()
+    if stopped {
+      lock.unlock()
+      _ = Darwin.close(bound.fd)
+      return 0
+    }
+    self.listenFd = bound.fd
+    self._port = bound.port
+    lock.unlock()
+
+    let activeFd = bound.fd
+    Self.acceptQueue.async { [weak self] in
+      while true {
+        let cFd = Darwin.accept(activeFd, nil, nil)
+        if cFd < 0 {
+          if errno == EINTR { continue }
+          break
+        }
+        guard let strongSelf = self, !strongSelf.isStopped else {
+          _ = Darwin.close(cFd)
+          break
+        }
+        Self.clientQueue.async {
+          strongSelf.handleClient(clientFd: cFd)
+        }
+      }
+    }
+    return bound.port
+  }
+
+  private var isStopped: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return stopped
+  }
+
+  func stop() {
+    lock.lock()
+    stopped = true
+    let fd = listenFd
+    listenFd = -1
+    _port = 0
+    lock.unlock()
+    if fd >= 0 {
+      _ = Darwin.shutdown(fd, SHUT_RDWR)
+      _ = Darwin.close(fd)
+    }
+  }
+
+  private func verifyRequest(method: String, pathOnly: String, headers: [String: String]) -> Bool {
+    lock.lock()
+    let key = lanSyncKey
+    lock.unlock()
+    if key.isEmpty { return false }
+    guard let tsStr = headers["x-dva-lan-ts"],
+          let devId = headers["x-dva-lan-dev"],
+          let sig = headers["x-dva-lan-sig"],
+          let ts = Double(tsStr) else {
+      return false
+    }
+    let now = Date().timeIntervalSince1970
+    if abs(now - ts) > 180.0 {
+      return false
+    }
+    let canonical = "\\(method.uppercased())\\n\\(pathOnly)\\n\\(Int(ts))\\n\\(devId)"
+    let expected = dvaLanHmacSha256Hex(key: key, message: canonical)
+    return dvaLanConstantTimeEquals(sig.lowercased(), expected.lowercased())
+  }
+
+  private func handleClient(clientFd: Int32) {
+    dvaConfigureSocketNoSigPipe(clientFd)
+    dvaSetSocketTimeouts(clientFd, seconds: 25)
+    defer {
+      _ = Darwin.shutdown(clientFd, SHUT_RDWR)
+      _ = Darwin.close(clientFd)
+    }
+
+    var reqBuf = [UInt8]()
+    reqBuf.reserveCapacity(4096)
+    var temp = [UInt8](repeating: 0, count: 4096)
+    var headerEndIdx: Int? = nil
+
+    while reqBuf.count < 65536 {
+      let n = temp.withUnsafeMutableBytes { rawBuf -> Int in
+        guard let base = rawBuf.baseAddress else { return -1 }
+        return Darwin.recv(clientFd, base, rawBuf.count, 0)
+      }
+      if n <= 0 {
+        if n < 0 && errno == EINTR { continue }
+        return
+      }
+      reqBuf.append(contentsOf: temp[0..<n])
+      if reqBuf.count >= 4 {
+        for i in 0...(reqBuf.count - 4) {
+          if reqBuf[i] == 13 && reqBuf[i + 1] == 10 && reqBuf[i + 2] == 13 && reqBuf[i + 3] == 10 {
+            headerEndIdx = i
+            break
+          }
+        }
+      }
+      if headerEndIdx != nil { break }
+    }
+    guard let endIdx = headerEndIdx else { return }
+
+    let headerStr = String(decoding: reqBuf[0..<endIdx], as: UTF8.self)
+    var bodyBytes = Array(reqBuf[(endIdx + 4)..<reqBuf.count])
+    let lines = headerStr.components(separatedBy: "\\r\\n")
+    guard let reqLine = lines.first else { return }
+    let reqParts = reqLine.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
+    guard reqParts.count >= 2 else { return }
+    let method = String(reqParts[0]).uppercased()
+    let rawTarget = String(reqParts[1])
+    let pathOnly = String(rawTarget.split(separator: "?", maxSplits: 1).first ?? Substring(rawTarget))
+
+    var headers: [String: String] = [:]
+    for line in lines.dropFirst() {
+      if let colonIdx = line.firstIndex(of: ":") {
+        let k = line[..<colonIdx].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let v = line[line.index(after: colonIdx)...].trimmingCharacters(in: .whitespacesAndNewlines)
+        headers[k] = v
+      }
+    }
+
+    if let clStr = headers["content-length"], let cl = Int(clStr), cl > bodyBytes.count && cl <= 1048576 {
+      while bodyBytes.count < cl {
+        let n = temp.withUnsafeMutableBytes { rawBuf -> Int in
+          guard let base = rawBuf.baseAddress else { return -1 }
+          return Darwin.recv(clientFd, base, min(rawBuf.count, cl - bodyBytes.count), 0)
+        }
+        if n <= 0 { break }
+        bodyBytes.append(contentsOf: temp[0..<n])
+      }
+    }
+
+    if method == "GET" && pathOnly == "/api/lan/health" {
+      dvaSendHttpText(clientFd: clientFd, statusLine: "200 OK", body: "{\\"ok\\":true,\\"protocol\\":1,\\"platform\\":\\"ios\\"}", contentType: "application/json; charset=utf-8")
+      return
+    }
+
+    guard verifyRequest(method: method, pathOnly: pathOnly, headers: headers) else {
+      dvaSendHttpText(clientFd: clientFd, statusLine: "403 Forbidden", body: "{\\"ok\\":false,\\"error\\":\\"FORBIDDEN\\"}", contentType: "application/json; charset=utf-8")
+      return
+    }
+
+    if method == "GET" && pathOnly == "/api/lan/ping" {
+      lock.lock()
+      let did = deviceId
+      let dname = deviceName
+      let fp = accountFp
+      let port = _port
+      let cnt = itemCount
+      let tot = totalBytes
+      lock.unlock()
+      let obj: [String: Any] = [
+        "ok": true,
+        "protocol": 1,
+        "device_id": did,
+        "device_name": dname,
+        "platform": "ios",
+        "account_fp": fp,
+        "http_port": Int(port),
+        "item_count": cnt,
+        "total_bytes": tot
+      ]
+      let json = (try? String(data: JSONSerialization.data(withJSONObject: obj), encoding: .utf8)) ?? "{\\"ok\\":true}"
+      dvaSendHttpText(clientFd: clientFd, statusLine: "200 OK", body: json, contentType: "application/json; charset=utf-8")
+      return
+    }
+
+    if method == "GET" && pathOnly == "/api/lan/catalog" {
+      lock.lock()
+      let cJson = catalogJson
+      lock.unlock()
+      dvaSendHttpText(clientFd: clientFd, statusLine: "200 OK", body: cJson, contentType: "application/json; charset=utf-8")
+      return
+    }
+
+    if method == "POST" && pathOnly == "/api/lan/trigger-pull" {
+      if let obj = (try? JSONSerialization.jsonObject(with: Data(bodyBytes))) as? [String: Any] {
+        lock.lock()
+        pendingTriggers.append(obj)
+        lock.unlock()
+      }
+      dvaSendHttpText(clientFd: clientFd, statusLine: "200 OK", body: "{\\"ok\\":true}", contentType: "application/json; charset=utf-8")
+      return
+    }
+
+    if (method == "GET" || method == "HEAD") && pathOnly == "/api/lan/file" {
+      let query = dvaParseQueryParams(rawTarget)
+      let rawItemId = (query["itemId"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      let rawRel = (query["rel"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      let safeId = URL(fileURLWithPath: rawItemId).lastPathComponent
+      let safeRel = URL(fileURLWithPath: rawRel).lastPathComponent
+      lock.lock()
+      let root = rootDirPath
+      lock.unlock()
+
+      guard !root.isEmpty, !safeId.isEmpty, !safeRel.isEmpty,
+            !rawItemId.contains(".."), !rawRel.contains("..") else {
+        dvaSendHttpText(clientFd: clientFd, statusLine: "400 Bad Request", body: "{\\"ok\\":false}", contentType: "application/json; charset=utf-8")
+        return
+      }
+
+      let targetUrl = URL(fileURLWithPath: root).appendingPathComponent(safeId).appendingPathComponent(safeRel).standardizedFileURL
+      let rootStd = URL(fileURLWithPath: root).standardizedFileURL.path
+      let fullPath = targetUrl.path
+      guard fullPath.hasPrefix(rootStd + "/"),
+            FileManager.default.fileExists(atPath: fullPath),
+            let attrs = try? FileManager.default.attributesOfItem(atPath: fullPath),
+            let fileSizeNum = attrs[.size] as? NSNumber,
+            let fh = FileHandle(forReadingAtPath: fullPath) else {
+        dvaSendHttpText(clientFd: clientFd, statusLine: "404 Not Found", body: "{\\"ok\\":false}", contentType: "application/json; charset=utf-8")
+        return
+      }
+      defer { try? fh.close() }
+
+      let totalSize = fileSizeNum.int64Value
+      let ext = targetUrl.pathExtension
+      let contentType = dvaMimeTypeForExtension(ext)
+      var startByte: Int64 = 0
+      var endByte: Int64 = max(0, totalSize - 1)
+      var isRange = false
+
+      if let rangeHdr = headers["range"], rangeHdr.lowercased().hasPrefix("bytes=") {
+        let spec = String(rangeHdr.dropFirst(6)).split(separator: ",", maxSplits: 1).first ?? ""
+        let bounds = spec.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        if bounds.count == 2 {
+          let sStr = bounds[0].trimmingCharacters(in: .whitespacesAndNewlines)
+          let eStr = bounds[1].trimmingCharacters(in: .whitespacesAndNewlines)
+          if let sVal = Int64(sStr) {
+            startByte = max(0, sVal)
+            if let eVal = Int64(eStr) {
+              endByte = min(totalSize - 1, eVal)
+            }
+            isRange = true
+          }
+        }
+      }
+
+      if totalSize > 0 && (startByte >= totalSize || endByte < startByte) {
+        dvaSendHttpText(clientFd: clientFd, statusLine: "416 Range Not Satisfiable", body: "", contentType: contentType, extraHeaders: ["Content-Range: bytes */\\(totalSize)"])
+        return
+      }
+
+      let respLen = totalSize == 0 ? 0 : (endByte - startByte + 1)
+      var hdrLines = [
+        isRange ? "HTTP/1.1 206 Partial Content" : "HTTP/1.1 200 OK",
+        "Accept-Ranges: bytes",
+        "Content-Type: \\(contentType)",
+        "Content-Length: \\(respLen)",
+        "Connection: close"
+      ]
+      if isRange {
+        hdrLines.append("Content-Range: bytes \\(startByte)-\\(endByte)/\\(totalSize)")
+      }
+      let hdrBytes = Array((hdrLines.joined(separator: "\\r\\n") + "\\r\\n\\r\\n").utf8)
+      if !dvaWriteAll(clientFd, hdrBytes) || method == "HEAD" || respLen == 0 {
+        return
+      }
+
+      do {
+        try fh.seek(toOffset: UInt64(startByte))
+        var remaining = respLen
+        let chunkCap = 524288
+        while remaining > 0 {
+          var stopWrite = false
+          try autoreleasepool {
+            let toRead = Int(min(Int64(chunkCap), remaining))
+            if let data = try fh.read(upToCount: toRead), !data.isEmpty {
+              let ok = data.withUnsafeBytes { rawBuf -> Bool in
+                guard let base = rawBuf.baseAddress else { return false }
+                var sent = 0
+                let cnt = rawBuf.count
+                while sent < cnt {
+                  let n = Darwin.send(clientFd, base.advanced(by: sent), cnt - sent, 0)
+                  if n < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                  }
+                  if n == 0 { return false }
+                  sent += n
+                }
+                return true
+              }
+              if !ok {
+                stopWrite = true
+              } else {
+                remaining -= Int64(data.count)
+              }
+            } else {
+              stopWrite = true
+            }
+          }
+          if stopWrite { break }
+        }
+      } catch {}
+      return
+    }
+
+    dvaSendHttpText(clientFd: clientFd, statusLine: "404 Not Found", body: "{\\"ok\\":false}", contentType: "application/json; charset=utf-8")
+  }
+}
+
+private final class DvaLanDiscoveryManager: NSObject, @unchecked Sendable {
+  private let lock = NSLock()
+  private var udpFd: Int32 = -1
+  private var running = false
+  private var broadcastTimer: DispatchSourceTimer? = nil
+#if canImport(Network)
+  private var nwBrowser: Any? = nil
+#endif
+  private var netService: NetService? = nil
+
+  private var deviceId: String = ""
+  private var deviceName: String = "iPhone"
+  private var accountFp: String = ""
+  private var httpPort: UInt16 = 0
+  private var itemCountProvider: (() -> (Int, Double))? = nil
+  private var peers: [String: [String: Any]] = [:]
+
+  func start(
+    deviceId: String,
+    deviceName: String,
+    accountFp: String,
+    httpPort: UInt16,
+    itemCountProvider: @escaping @Sendable () -> (Int, Double)
+  ) {
+    stop()
+    lock.lock()
+    self.deviceId = deviceId
+    self.deviceName = deviceName
+    self.accountFp = accountFp
+    self.httpPort = httpPort
+    self.itemCountProvider = itemCountProvider
+    self.running = true
+    lock.unlock()
+
+    startUdpSocket()
+    startBonjour()
+
+    let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+    timer.schedule(deadline: .now() + 0.2, repeating: 4.5)
+    timer.setEventHandler { [weak self] in
+      self?.sendUdpDiscovery(wantReply: true)
+      self?.pruneStalePeers()
+    }
+    lock.lock()
+    self.broadcastTimer = timer
+    lock.unlock()
+    timer.resume()
+  }
+
+  func stop() {
+    lock.lock()
+    running = false
+    let fd = udpFd
+    udpFd = -1
+    let timer = broadcastTimer
+    broadcastTimer = nil
+    let svc = netService
+    netService = nil
+#if canImport(Network)
+    let br = nwBrowser as? NWBrowser
+    nwBrowser = nil
+#endif
+    lock.unlock()
+
+    timer?.cancel()
+    if fd >= 0 {
+      _ = Darwin.shutdown(fd, SHUT_RDWR)
+      _ = Darwin.close(fd)
+    }
+    DispatchQueue.main.async {
+      svc?.stop()
+#if canImport(Network)
+      br?.cancel()
+#endif
+    }
+  }
+
+  func getPeersJson() -> String {
+    pruneStalePeers()
+    lock.lock()
+    let arr = Array(peers.values)
+    lock.unlock()
+    if let data = try? JSONSerialization.data(withJSONObject: arr),
+       let s = String(data: data, encoding: .utf8) {
+      return s
+    }
+    return "[]"
+  }
+
+  private func pruneStalePeers() {
+    let now = Date().timeIntervalSince1970
+    lock.lock()
+    peers = peers.filter { (_, val) in
+      let seen = (val["lastSeenSec"] as? Double) ?? 0
+      return (now - seen) <= 20.0
+    }
+    lock.unlock()
+  }
+
+  private func buildDiscoveryBytes(wantReply: Bool) -> [UInt8]? {
+    lock.lock()
+    let did = deviceId
+    let dname = deviceName
+    let fp = accountFp
+    let port = httpPort
+    let prov = itemCountProvider
+    lock.unlock()
+    guard !did.isEmpty, !fp.isEmpty, port > 0 else { return nil }
+    let (cnt, tot) = prov?() ?? (0, 0)
+    let ips = dvaLanLocalWifiIps()
+    let payload: [String: Any] = [
+      "type": "DVA_LAN_DISCOVER_V1",
+      "protocol": 1,
+      "deviceId": did,
+      "deviceName": dname,
+      "platform": "ios",
+      "ip": ips.first ?? "",
+      "httpPort": Int(port),
+      "accountFp": fp,
+      "itemCount": cnt,
+      "totalBytes": tot,
+      "wantReply": wantReply
+    ]
+    guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
+    return [UInt8](data)
+  }
+
+  func sendUdpDiscovery(wantReply: Bool = true) {
+    lock.lock()
+    let fd = udpFd
+    let isRunning = running
+    lock.unlock()
+    guard isRunning, fd >= 0, let bytes = buildDiscoveryBytes(wantReply: wantReply) else { return }
+
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = UInt16(45920).bigEndian
+    addr.sin_addr.s_addr = inet_addr("255.255.255.255")
+
+    bytes.withUnsafeBytes { rawBuf in
+      guard let base = rawBuf.baseAddress else { return }
+      withUnsafePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+          _ = Darwin.sendto(fd, base, bytes.count, 0, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+      }
+    }
+  }
+
+  private func startUdpSocket() {
+    let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+    if fd < 0 { return }
+    var reuse: Int32 = 1
+    _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+    _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &reuse, socklen_t(MemoryLayout<Int32>.size))
+    _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &reuse, socklen_t(MemoryLayout<Int32>.size))
+
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = UInt16(45920).bigEndian
+    addr.sin_addr.s_addr = INADDR_ANY.bigEndian
+
+    let bindRes = withUnsafePointer(to: &addr) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+      }
+    }
+    if bindRes != 0 {
+      // Fallback ephemeral port for outbound broadcast + replies if 45920 is held
+      addr.sin_port = 0
+      let retryBind = withUnsafePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+          Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+      }
+      if retryBind != 0 {
+        _ = Darwin.close(fd)
+        return
+      }
+    }
+
+    lock.lock()
+    self.udpFd = fd
+    lock.unlock()
+
+    DispatchQueue.global(qos: .utility).async { [weak self] in
+      var buf = [UInt8](repeating: 0, count: 4096)
+      while let strongSelf = self {
+        strongSelf.lock.lock()
+        let curFd = strongSelf.udpFd
+        let active = strongSelf.running
+        strongSelf.lock.unlock()
+        if !active || curFd < 0 { break }
+
+        var srcAddr = sockaddr_in()
+        var srcLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let n = buf.withUnsafeMutableBytes { rawBuf -> Int in
+          guard let base = rawBuf.baseAddress else { return -1 }
+          return withUnsafeMutablePointer(to: &srcAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+              Darwin.recvfrom(curFd, base, rawBuf.count, 0, saPtr, &srcLen)
+            }
+          }
+        }
+        if n <= 0 {
+          if n < 0 && errno == EINTR { continue }
+          break
+        }
+        var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        var sinAddrCopy = srcAddr.sin_addr
+        inet_ntop(AF_INET, &sinAddrCopy, &ipBuf, socklen_t(INET_ADDRSTRLEN))
+        let senderIp = String(cString: ipBuf)
+        let data = Data(buf[0..<n])
+        strongSelf.handleIncomingPacket(data, senderIp: senderIp, senderAddr: srcAddr)
+      }
+    }
+  }
+
+  private func handleIncomingPacket(_ data: Data, senderIp: String, senderAddr: sockaddr_in) {
+    guard let pkt = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          (pkt["type"] as? String) == "DVA_LAN_DISCOVER_V1",
+          let peerId = pkt["deviceId"] as? String,
+          let peerFp = pkt["accountFp"] as? String else {
+      return
+    }
+    lock.lock()
+    let myId = deviceId
+    let myFp = accountFp
+    let fd = udpFd
+    lock.unlock()
+    if peerId.isEmpty || peerId == myId || peerFp != myFp {
+      return
+    }
+    let peerPort = (pkt["httpPort"] as? Int) ?? 0
+    let peerIp = (pkt["ip"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? senderIp
+    if peerPort > 0 && !peerIp.isEmpty {
+      lock.lock()
+      peers[peerId] = [
+        "deviceId": peerId,
+        "deviceName": (pkt["deviceName"] as? String) ?? "DVA Play",
+        "platform": (pkt["platform"] as? String) ?? "windows",
+        "ip": peerIp,
+        "httpPort": peerPort,
+        "accountFp": peerFp,
+        "itemCount": (pkt["itemCount"] as? Int) ?? 0,
+        "totalBytes": (pkt["totalBytes"] as? Double) ?? Double((pkt["totalBytes"] as? Int) ?? 0),
+        "lastSeenSec": Date().timeIntervalSince1970
+      ]
+      lock.unlock()
+    }
+    if (pkt["wantReply"] as? Bool) == true && fd >= 0, let replyBytes = buildDiscoveryBytes(wantReply: false) {
+      var target = senderAddr
+      replyBytes.withUnsafeBytes { rawBuf in
+        guard let base = rawBuf.baseAddress else { return }
+        withUnsafePointer(to: &target) {
+          $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+            _ = Darwin.sendto(fd, base, replyBytes.count, 0, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+          }
+        }
+      }
+    }
+  }
+
+  private func startBonjour() {
+    lock.lock()
+    let did = deviceId
+    let fp = accountFp
+    let dname = deviceName
+    let port = httpPort
+    lock.unlock()
+    guard !did.isEmpty, port > 0 else { return }
+
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      let svc = NetService(domain: "local.", type: "_dvaplay-sync._tcp.", name: did, port: Int32(port))
+      let txtDict: [String: Data] = [
+        "fp": Data(fp.utf8),
+        "did": Data(did.utf8),
+        "name": Data(String(dname.prefix(40)).utf8),
+        "plat": Data("ios".utf8)
+      ]
+      svc.setTXTRecord(NetService.data(fromTXTRecord: txtDict))
+      svc.publish()
+
+#if canImport(Network)
+      let params = NWParameters.tcp
+      params.includePeerToPeer = true
+      let browser = NWBrowser(for: .bonjourWithTXTRecord(type: "_dvaplay-sync._tcp", domain: "local."), using: params)
+      browser.browseResultsChangedHandler = { [weak self] results, _ in
+        guard let self else { return }
+        self.lock.lock()
+        let myFp = self.accountFp
+        let myId = self.deviceId
+        self.lock.unlock()
+        for res in results {
+          if case .bonjour(let txt) = res.metadata {
+            let rFp = txt["fp"] ?? ""
+            let rDid = txt["did"] ?? ""
+            if !rDid.isEmpty && rDid != myId && rFp == myFp {
+              // Trigger UDP unicast/broadcast refresh to pick up exact IPv4 quickly
+              self.sendUdpDiscovery(wantReply: true)
+            }
+          }
+        }
+      }
+      browser.start(queue: DispatchQueue.global(qos: .utility))
+      self.lock.lock()
+      self.nwBrowser = browser
+      self.lock.unlock()
+#endif
+      self.lock.lock()
+      self.netService = svc
+      self.lock.unlock()
+    }
+  }
+}
+
+private final class DvaLanTransferTaskState: @unchecked Sendable {
+  let taskId: String
+  var bytesDone: Int64 = 0
+  var totalBytes: Int64 = 0
+  var speedBps: Double = 0
+  var state: String = "running"
+  var error: String = ""
+  let startedAt: TimeInterval = Date().timeIntervalSince1970
+  var cancelled: Bool = false
+  weak var activeTask: URLSessionTask? = nil
+
+  init(taskId: String, totalBytes: Int64) {
+    self.taskId = taskId
+    self.totalBytes = totalBytes
+  }
+}
+
+private final class DvaLanDownloadDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+  let state: DvaLanTransferTaskState
+  let fileHandle: FileHandle
+  let lock = NSLock()
+  var expectedLength: Int64
+  let initialOffset: Int64
+  let onFinish: (Error?) -> Void
+  var finishedOnce = false
+
+  init(
+    state: DvaLanTransferTaskState,
+    fileHandle: FileHandle,
+    initialOffset: Int64,
+    onFinish: @escaping (Error?) -> Void
+  ) {
+    self.state = state
+    self.fileHandle = fileHandle
+    self.initialOffset = initialOffset
+    self.expectedLength = initialOffset
+    self.onFinish = onFinish
+    super.init()
+  }
+
+  func urlSession(
+    _ session: URLSession,
+    dataTask: URLSessionDataTask,
+    didReceive response: URLResponse,
+    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+  ) {
+    if let httpRes = response as? HTTPURLResponse, httpRes.statusCode >= 400 {
+      completionHandler(.cancel)
+      finish(NSError(domain: "DvaLanDownload", code: httpRes.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP_\\(httpRes.statusCode)"]))
+      return
+    }
+    let contentLen = response.expectedContentLength
+    if contentLen > 0 {
+      let tot = initialOffset + contentLen
+      lock.lock()
+      expectedLength = tot
+      state.totalBytes = tot
+      lock.unlock()
+    }
+    completionHandler(.allow)
+  }
+
+  func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+    if state.cancelled {
+      dataTask.cancel()
+      return
+    }
+    do {
+      try fileHandle.write(contentsOf: data)
+      lock.lock()
+      state.bytesDone += Int64(data.count)
+      let elapsed = max(0.15, Date().timeIntervalSince1970 - state.startedAt)
+      state.speedBps = Double(state.bytesDone - initialOffset) / elapsed
+      lock.unlock()
+    } catch {
+      dataTask.cancel()
+      finish(error)
+    }
+  }
+
+  func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    finish(error)
+  }
+
+  private func finish(_ err: Error?) {
+    lock.lock()
+    if finishedOnce {
+      lock.unlock()
+      return
+    }
+    finishedOnce = true
+    lock.unlock()
+    try? fileHandle.synchronize()
+    try? fileHandle.close()
+    onFinish(err)
+  }
+}
+
+private final class DvaLanUploadDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+  let state: DvaLanTransferTaskState
+  let baseOffset: Int64
+  let lock = NSLock()
+  let onFinish: (Error?) -> Void
+  var finishedOnce = false
+
+  init(state: DvaLanTransferTaskState, baseOffset: Int64, onFinish: @escaping (Error?) -> Void) {
+    self.state = state
+    self.baseOffset = baseOffset
+    self.onFinish = onFinish
+    super.init()
+  }
+
+  func urlSession(
+    _ session: URLSession,
+    task: URLSessionTask,
+    didSendBodyData bytesSent: Int64,
+    totalBytesSent: Int64,
+    totalBytesExpectedToSend: Int64
+  ) {
+    lock.lock()
+    state.bytesDone = baseOffset + totalBytesSent
+    let elapsed = max(0.15, Date().timeIntervalSince1970 - state.startedAt)
+    state.speedBps = Double(state.bytesDone) / elapsed
+    lock.unlock()
+  }
+
+  func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    lock.lock()
+    if finishedOnce {
+      lock.unlock()
+      return
+    }
+    finishedOnce = true
+    lock.unlock()
+    if let err = error {
+      onFinish(err)
+      return
+    }
+    if let httpRes = task.response as? HTTPURLResponse, httpRes.statusCode >= 400 {
+      onFinish(NSError(domain: "DvaLanUpload", code: httpRes.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP_\\(httpRes.statusCode)"]))
+      return
+    }
+    onFinish(nil)
+  }
+}
+
+private final class DvaLanTransferEngine: @unchecked Sendable {
+  static let shared = DvaLanTransferEngine()
+  private let lock = NSLock()
+  private var tasks: [String: DvaLanTransferTaskState] = [:]
+
+  func getProgressJson(taskId: String) -> String {
+    lock.lock()
+    let st = tasks[taskId]
+    let payload: [String: Any] = st != nil ? [
+      "taskId": st!.taskId,
+      "bytesDone": st!.bytesDone,
+      "totalBytes": st!.totalBytes,
+      "speedBps": st!.speedBps,
+      "state": st!.state,
+      "error": st!.error
+    ] : [
+      "taskId": taskId,
+      "bytesDone": 0,
+      "totalBytes": 0,
+      "speedBps": 0,
+      "state": "unknown",
+      "error": ""
+    ]
+    lock.unlock()
+    if let data = try? JSONSerialization.data(withJSONObject: payload),
+       let str = String(data: data, encoding: .utf8) {
+      return str
+    }
+    return "{}"
+  }
+
+  func cancel(taskId: String) -> Bool {
+    lock.lock()
+    let st = tasks[taskId]
+    st?.cancelled = true
+    st?.state = "cancelled"
+    let t = st?.activeTask
+    lock.unlock()
+    t?.cancel()
+    return st != nil
+  }
+
+  func downloadFile(
+    sourceUrl: String,
+    destPath: String,
+    headersJson: String,
+    resumeOffset: Int64,
+    taskId: String,
+    completion: @escaping @Sendable (Result<Int64, Error>) -> Void
+  ) {
+    let cleanDest = dvaLanNormalizeFsPath(destPath)
+    guard let url = URL(string: sourceUrl) else {
+      completion(.failure(NSError(domain: "DvaLanDownload", code: 1, userInfo: [NSLocalizedDescriptionKey: "URL không hợp lệ"])))
+      return
+    }
+
+    let fm = FileManager.default
+    let parentDir = URL(fileURLWithPath: cleanDest).deletingLastPathComponent().path
+    do {
+      try fm.createDirectory(atPath: parentDir, withIntermediateDirectories: true, attributes: nil)
+      if resumeOffset <= 0 || !fm.fileExists(atPath: cleanDest) {
+        if fm.fileExists(atPath: cleanDest) {
+          try fm.removeItem(atPath: cleanDest)
+        }
+        fm.createFile(atPath: cleanDest, contents: nil, attributes: nil)
+      }
+      guard let fh = FileHandle(forUpdatingAtPath: cleanDest) else {
+        throw NSError(domain: "DvaLanDownload", code: 2, userInfo: [NSLocalizedDescriptionKey: "Không thể mở tệp ghi"])
+      }
+      let effectiveOffset: Int64 = resumeOffset > 0 ? (Int64((try? fh.seekToEnd()) ?? 0)) : 0
+      if effectiveOffset == 0 {
+        try? fh.seek(toOffset: 0)
+      }
+
+      let st = DvaLanTransferTaskState(taskId: taskId, totalBytes: 0)
+      st.bytesDone = effectiveOffset
+      lock.lock()
+      tasks[taskId] = st
+      lock.unlock()
+
+      var req = URLRequest(url: url, timeoutInterval: 60)
+      req.httpMethod = "GET"
+      if let hData = headersJson.data(using: .utf8),
+         let hDict = (try? JSONSerialization.jsonObject(with: hData)) as? [String: String] {
+        for (k, v) in hDict {
+          req.setValue(v, forHTTPHeaderField: k)
+        }
+      }
+      if effectiveOffset > 0 {
+        req.setValue("bytes=\\(effectiveOffset)-", forHTTPHeaderField: "Range")
+      }
+
+      let cfg = URLSessionConfiguration.ephemeral
+      cfg.timeoutIntervalForRequest = 30
+      cfg.timeoutIntervalForResource = 3600
+      let delegate = DvaLanDownloadDelegate(state: st, fileHandle: fh, initialOffset: effectiveOffset) { [weak self] err in
+        self?.lock.lock()
+        if let err {
+          st.state = st.cancelled ? "cancelled" : "failed"
+          st.error = err.localizedDescription
+        } else {
+          st.state = "completed"
+        }
+        st.activeTask = nil
+        self?.lock.unlock()
+        if let err {
+          completion(.failure(err))
+        } else {
+          completion(.success(st.bytesDone))
+        }
+      }
+      let sess = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+      let task = sess.dataTask(with: req)
+      st.activeTask = task
+      task.resume()
+      sess.finishTasksAndInvalidate()
+    } catch {
+      completion(.failure(error))
+    }
+  }
+
+  func uploadFile(
+    filePath: String,
+    targetUrl: String,
+    headersJson: String,
+    offset: Int64,
+    taskId: String,
+    completion: @escaping @Sendable (Result<Int64, Error>) -> Void
+  ) {
+    let cleanPath = dvaLanNormalizeFsPath(filePath)
+    guard let baseUrl = URL(string: targetUrl),
+          FileManager.default.fileExists(atPath: cleanPath),
+          let attrs = try? FileManager.default.attributesOfItem(atPath: cleanPath),
+          let sizeNum = attrs[.size] as? NSNumber else {
+      completion(.failure(NSError(domain: "DvaLanUpload", code: 1, userInfo: [NSLocalizedDescriptionKey: "Tệp nguồn không tồn tại"])))
+      return
+    }
+    let totalSize = sizeNum.int64Value
+    let st = DvaLanTransferTaskState(taskId: taskId, totalBytes: totalSize)
+    st.bytesDone = max(0, min(offset, totalSize))
+    lock.lock()
+    tasks[taskId] = st
+    lock.unlock()
+
+    var extraHeaders: [String: String] = [:]
+    if let hData = headersJson.data(using: .utf8),
+       let hDict = (try? JSONSerialization.jsonObject(with: hData)) as? [String: String] {
+      extraHeaders = hDict
+    }
+
+    if offset <= 0 {
+      var req = URLRequest(url: baseUrl, timeoutInterval: 60)
+      req.httpMethod = "PUT"
+      for (k, v) in extraHeaders { req.setValue(v, forHTTPHeaderField: k) }
+      let cfg = URLSessionConfiguration.ephemeral
+      cfg.timeoutIntervalForRequest = 45
+      cfg.timeoutIntervalForResource = 3600
+      let delegate = DvaLanUploadDelegate(state: st, baseOffset: 0) { [weak self] err in
+        self?.lock.lock()
+        if let err {
+          st.state = st.cancelled ? "cancelled" : "failed"
+          st.error = err.localizedDescription
+        } else {
+          st.state = "completed"
+          st.bytesDone = totalSize
+        }
+        st.activeTask = nil
+        self?.lock.unlock()
+        if let err {
+          completion(.failure(err))
+        } else {
+          completion(.success(totalSize))
+        }
+      }
+      let sess = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+      let task = sess.uploadTask(with: req, fromFile: URL(fileURLWithPath: cleanPath))
+      st.activeTask = task
+      task.resume()
+      sess.finishTasksAndInvalidate()
+      return
+    }
+
+    // Resume from offset > 0 in 8MB slices so memory stays flat
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      guard let fh = FileHandle(forReadingAtPath: cleanPath) else {
+        completion(.failure(NSError(domain: "DvaLanUpload", code: 2, userInfo: [NSLocalizedDescriptionKey: "Không thể đọc tệp"])))
+        return
+      }
+      defer { try? fh.close() }
+      do {
+        var curOffset = min(offset, totalSize)
+        try fh.seek(toOffset: UInt64(curOffset))
+        let sliceSize = 8 * 1024 * 1024
+        while curOffset < totalSize {
+          if st.cancelled {
+            throw NSError(domain: "DvaLanUpload", code: 3, userInfo: [NSLocalizedDescriptionKey: "Đã hủy"])
+          }
+          guard let chunk = try fh.read(upToCount: sliceSize), !chunk.isEmpty else {
+            break
+          }
+          let sep = targetUrl.contains("?") ? "&" : "?"
+          let sliceUrlStr = "\\(targetUrl)\\(sep)offset=\\(curOffset)"
+          guard let sliceUrl = URL(string: sliceUrlStr) else {
+            throw NSError(domain: "DvaLanUpload", code: 4, userInfo: [NSLocalizedDescriptionKey: "URL không hợp lệ"])
+          }
+          var req = URLRequest(url: sliceUrl, timeoutInterval: 60)
+          req.httpMethod = "PUT"
+          for (k, v) in extraHeaders { req.setValue(v, forHTTPHeaderField: k) }
+
+          let sem = DispatchSemaphore(value: 0)
+          var sliceErr: Error? = nil
+          let cfg = URLSessionConfiguration.ephemeral
+          let delegate = DvaLanUploadDelegate(state: st, baseOffset: curOffset) { err in
+            sliceErr = err
+            sem.signal()
+          }
+          let sess = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+          let task = sess.uploadTask(with: req, from: chunk)
+          st.activeTask = task
+          task.resume()
+          sess.finishTasksAndInvalidate()
+          sem.wait()
+          if let err = sliceErr {
+            throw err
+          }
+          curOffset += Int64(chunk.count)
+          st.bytesDone = curOffset
+        }
+        self?.lock.lock()
+        st.state = "completed"
+        st.activeTask = nil
+        self?.lock.unlock()
+        completion(.success(totalSize))
+      } catch {
+        self?.lock.lock()
+        st.state = st.cancelled ? "cancelled" : "failed"
+        st.error = error.localizedDescription
+        st.activeTask = nil
+        self?.lock.unlock()
+        completion(.failure(error))
+      }
+    }
+  }
+}
+
+private final class DvaLanSyncCoordinator: @unchecked Sendable {
+  static let shared = DvaLanSyncCoordinator()
+  let httpServer = DvaLanHttpServer()
+  let discovery = DvaLanDiscoveryManager()
+
+  func start(configJson: String) -> String {
+    guard let data = configJson.data(using: .utf8),
+          let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+      return "{\\"ok\\":false,\\"error\\":\\"INVALID_CONFIG\\"}"
+    }
+    let rootPath = (obj["rootDirPath"] as? String) ?? ""
+    let deviceId = (obj["deviceId"] as? String) ?? ""
+    let deviceName = (obj["deviceName"] as? String) ?? "iPhone"
+    let accountFp = (obj["accountFp"] as? String) ?? ""
+    let lanSyncKey = (obj["lanSyncKey"] as? String) ?? ""
+    let prefPort = UInt16((obj["preferredPort"] as? Int) ?? 45922)
+
+    httpServer.configure(rootPath: rootPath, deviceId: deviceId, deviceName: deviceName, accountFp: accountFp, lanSyncKey: lanSyncKey)
+    let port = httpServer.start(preferredPort: prefPort)
+    if port > 0 && !accountFp.isEmpty {
+      discovery.start(deviceId: deviceId, deviceName: deviceName, accountFp: accountFp, httpPort: port) { [weak self] in
+        return self?.httpServer.getCounts() ?? (0, 0)
+      }
+    }
+    let res: [String: Any] = [
+      "ok": port > 0,
+      "httpPort": Int(port),
+      "ips": dvaLanLocalWifiIps()
+    ]
+    if let rData = try? JSONSerialization.data(withJSONObject: res),
+       let rStr = String(data: rData, encoding: .utf8) {
+      return rStr
+    }
+    return "{\\"ok\\":false}"
+  }
+
+  func stop() {
+    discovery.stop()
+    httpServer.stop()
+  }
+}
+
 public final class ExpoFetchModule: Module {
   private var dvaProxySpec: DvaProxySpec?
   private var dvaActiveRelay: DvaLocalProxyRelay?
@@ -4257,6 +5527,7 @@ public final class ExpoFetchModule: Module {
     }
 
     OnDestroy {
+      DvaLanSyncCoordinator.shared.stop()
       DvaBackgroundDownloadGuard.shared.setVideoPlaybackActive(false)
       DvaBackgroundDownloadGuard.shared.setActive(false)
       dvaActiveRelay?.stop()
@@ -4685,7 +5956,89 @@ public final class ExpoFetchModule: Module {
           promise.resolve(resultJson)
         }
       }
-    }.runOnQueue(fetchRequestQueue)`
+    }.runOnQueue(fetchRequestQueue)
+
+    Function("dvaLanSignRequest") { (key: String, message: String) -> String in
+      return dvaLanHmacSha256Hex(key: key, message: message)
+    }
+
+    Function("dvaLanStart") { (configJson: String) -> String in
+      return DvaLanSyncCoordinator.shared.start(configJson: configJson)
+    }
+
+    Function("dvaLanStop") { () -> Bool in
+      DvaLanSyncCoordinator.shared.stop()
+      return true
+    }
+
+    Function("dvaLanTriggerBroadcast") { () -> Bool in
+      DvaLanSyncCoordinator.shared.discovery.sendUdpDiscovery(wantReply: true)
+      return true
+    }
+
+    Function("dvaLanGetPeers") { () -> String in
+      return DvaLanSyncCoordinator.shared.discovery.getPeersJson()
+    }
+
+    Function("dvaLanGetLocalIps") { () -> String in
+      let ips = dvaLanLocalWifiIps()
+      if let data = try? JSONSerialization.data(withJSONObject: ips),
+         let str = String(data: data, encoding: .utf8) {
+        return str
+      }
+      return "[]"
+    }
+
+    Function("dvaLanUpdateCatalog") { (catalogJson: String) -> Bool in
+      DvaLanSyncCoordinator.shared.httpServer.updateCatalog(catalogJson)
+      return true
+    }
+
+    Function("dvaLanConsumePendingTriggers") { () -> String in
+      return DvaLanSyncCoordinator.shared.httpServer.consumePendingTriggersJson()
+    }
+
+    AsyncFunction("dvaLanUploadFile") { (filePath: String, targetUrl: String, headersJson: String, offset: Double, taskId: String, promise: Promise) in
+      DvaLanTransferEngine.shared.uploadFile(
+        filePath: filePath,
+        targetUrl: targetUrl,
+        headersJson: headersJson,
+        offset: Int64(max(0, offset)),
+        taskId: taskId
+      ) { result in
+        switch result {
+        case .success(let bytes):
+          promise.resolve(Double(bytes))
+        case .failure(let err):
+          promise.reject("E_LAN_UPLOAD", err.localizedDescription)
+        }
+      }
+    }
+
+    AsyncFunction("dvaLanDownloadFile") { (sourceUrl: String, destPath: String, headersJson: String, resumeOffset: Double, taskId: String, promise: Promise) in
+      DvaLanTransferEngine.shared.downloadFile(
+        sourceUrl: sourceUrl,
+        destPath: destPath,
+        headersJson: headersJson,
+        resumeOffset: Int64(max(0, resumeOffset)),
+        taskId: taskId
+      ) { result in
+        switch result {
+        case .success(let bytes):
+          promise.resolve(Double(bytes))
+        case .failure(let err):
+          promise.reject("E_LAN_DOWNLOAD", err.localizedDescription)
+        }
+      }
+    }
+
+    Function("dvaLanGetTransferProgress") { (taskId: String) -> String in
+      return DvaLanTransferEngine.shared.getProgressJson(taskId: taskId)
+    }
+
+    Function("dvaLanCancelTransfer") { (taskId: String) -> Bool in
+      return DvaLanTransferEngine.shared.cancel(taskId: taskId)
+    }`
   );
 
   updated = updated.replace(

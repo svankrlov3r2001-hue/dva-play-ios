@@ -94,6 +94,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   shortsStorageLimitGb: 10,
   shortsAllowCellular: false,
   shortsV2DefaultsMigrated: true,
+  lanSyncEnabled: true,
+  lanAutoSyncEnabled: false,
   movieNotificationsEnabled: false,
   smartPushRemindersEnabled: true,
   v1082DefaultsMigrated: true,
