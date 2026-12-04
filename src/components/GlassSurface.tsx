@@ -1,8 +1,11 @@
-import React, { useCallback, useEffect, useRef } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Animated,
   Easing,
+  KeyboardAvoidingView,
+  Modal,
   Platform,
+  Pressable,
   StyleProp,
   StyleSheet,
   Text,
@@ -109,6 +112,260 @@ export function WaterDropPopupView({
     >
       {children}
     </Animated.View>
+  );
+}
+
+interface LiquidPopupHostProps {
+  visible: boolean;
+  onClose: () => void;
+  inline?: boolean;
+  from?: 'center' | 'top' | 'bottom';
+  backdropColor?: string;
+  backdropOpacity?: Animated.Value | Animated.AnimatedInterpolation<number> | number;
+  backdropStyle?: StyleProp<ViewStyle>;
+  avoidKeyboard?: boolean;
+  keyboardWrapStyle?: StyleProp<ViewStyle>;
+  zIndex?: number;
+  alertHost?: React.ReactNode;
+  children: React.ReactNode;
+}
+
+/**
+ * Blur-preserving Liquid Glass popup host.
+ * Renders inline inside the parent UIWindow (or in a zero-transition Modal when outside PlayerModal)
+ * and runs a smooth 140ms JS exit fade before unmounting so iOS UIVisualEffectView never flashes black.
+ */
+export function LiquidPopupHost({
+  visible,
+  onClose,
+  inline = true,
+  from = 'center',
+  backdropColor = 'rgba(0, 0, 0, 0.36)',
+  backdropOpacity,
+  backdropStyle,
+  avoidKeyboard = false,
+  keyboardWrapStyle,
+  zIndex = 70,
+  alertHost,
+  children,
+}: LiquidPopupHostProps) {
+  const [mounted, setMounted] = useState<boolean>(visible);
+  const visibleRef = useRef<boolean>(visible);
+  visibleRef.current = visible;
+  const activeAnimRef = useRef<Animated.CompositeAnimation | null>(null);
+
+  const backdropFade = useRef(new Animated.Value(visible ? 1 : 0)).current;
+  const cardOpacity = useRef(new Animated.Value(visible ? 1 : 0)).current;
+  const scaleX = useRef(new Animated.Value(visible ? 1 : 0.76)).current;
+  const scaleY = useRef(new Animated.Value(visible ? 1 : 1.16)).current;
+  const translateY = useRef(
+    new Animated.Value(visible ? 0 : from === 'top' ? -18 : from === 'bottom' ? 18 : 10)
+  ).current;
+
+  useEffect(() => {
+    if (activeAnimRef.current) {
+      activeAnimRef.current.stop();
+      activeAnimRef.current = null;
+    }
+
+    if (visible) {
+      setMounted(true);
+      const startY = from === 'top' ? -18 : from === 'bottom' ? 18 : 10;
+      backdropFade.stopAnimation();
+      cardOpacity.stopAnimation();
+      scaleX.stopAnimation();
+      scaleY.stopAnimation();
+      translateY.stopAnimation();
+
+      backdropFade.setValue(0);
+      cardOpacity.setValue(0);
+      scaleX.setValue(0.76);
+      scaleY.setValue(1.16);
+      translateY.setValue(startY);
+
+      const enterAnim = Animated.parallel([
+        Animated.timing(backdropFade, {
+          toValue: 1,
+          duration: 180,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        }),
+        Animated.timing(cardOpacity, {
+          toValue: 1,
+          duration: 190,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        }),
+        Animated.spring(translateY, {
+          toValue: 0,
+          stiffness: 170,
+          damping: 12.5,
+          mass: 1.05,
+          useNativeDriver: true,
+        }),
+        Animated.sequence([
+          Animated.timing(scaleX, {
+            toValue: 1.055,
+            duration: 185,
+            easing: Easing.bezier(0.34, 1.56, 0.64, 1),
+            useNativeDriver: true,
+          }),
+          Animated.spring(scaleX, {
+            toValue: 1,
+            stiffness: 185,
+            damping: 8.2,
+            mass: 1.05,
+            useNativeDriver: true,
+          }),
+        ]),
+        Animated.sequence([
+          Animated.timing(scaleY, {
+            toValue: 0.945,
+            duration: 185,
+            easing: Easing.bezier(0.34, 1.56, 0.64, 1),
+            useNativeDriver: true,
+          }),
+          Animated.spring(scaleY, {
+            toValue: 1,
+            stiffness: 185,
+            damping: 8.2,
+            mass: 1.05,
+            useNativeDriver: true,
+          }),
+        ]),
+      ]);
+      activeAnimRef.current = enterAnim;
+      enterAnim.start();
+      return;
+    }
+
+    if (!mounted) return;
+
+    const exitY = from === 'top' ? -10 : from === 'bottom' ? 10 : 6;
+    backdropFade.stopAnimation();
+    cardOpacity.stopAnimation();
+    scaleX.stopAnimation();
+    scaleY.stopAnimation();
+    translateY.stopAnimation();
+
+    const exitAnim = Animated.parallel([
+      Animated.timing(backdropFade, {
+        toValue: 0,
+        duration: 140,
+        easing: Easing.in(Easing.cubic),
+        useNativeDriver: true,
+      }),
+      Animated.timing(cardOpacity, {
+        toValue: 0,
+        duration: 130,
+        easing: Easing.in(Easing.cubic),
+        useNativeDriver: true,
+      }),
+      Animated.timing(scaleX, {
+        toValue: 0.94,
+        duration: 140,
+        easing: Easing.in(Easing.cubic),
+        useNativeDriver: true,
+      }),
+      Animated.timing(scaleY, {
+        toValue: 0.94,
+        duration: 140,
+        easing: Easing.in(Easing.cubic),
+        useNativeDriver: true,
+      }),
+      Animated.timing(translateY, {
+        toValue: exitY,
+        duration: 140,
+        easing: Easing.in(Easing.cubic),
+        useNativeDriver: true,
+      }),
+    ]);
+    activeAnimRef.current = exitAnim;
+    exitAnim.start(({ finished }) => {
+      if (finished && !visibleRef.current) {
+        setMounted(false);
+      }
+    });
+  }, [visible, mounted, from, backdropFade, cardOpacity, scaleX, scaleY, translateY]);
+
+  useEffect(() => {
+    return () => {
+      if (activeAnimRef.current) {
+        activeAnimRef.current.stop();
+        activeAnimRef.current = null;
+      }
+    };
+  }, []);
+
+  if (!mounted) return null;
+
+  const animatedCard = (
+    <Animated.View
+      style={{
+        opacity: cardOpacity,
+        transform: [{ translateY }, { scaleX }, { scaleY }],
+      }}
+    >
+      {children}
+    </Animated.View>
+  );
+
+  const hostBody = (
+    <View
+      pointerEvents={visible ? 'auto' : 'none'}
+      style={[
+        inline ? [styles.liquidPopupInlineRoot, { zIndex, elevation: zIndex }] : styles.liquidPopupModalRoot,
+        backdropStyle,
+      ]}
+    >
+      <Animated.View
+        pointerEvents="none"
+        style={[StyleSheet.absoluteFill, { opacity: backdropFade }]}
+      >
+        <Animated.View
+          style={[
+            StyleSheet.absoluteFill,
+            {
+              backgroundColor: backdropColor,
+              opacity: backdropOpacity ?? 1,
+            },
+          ]}
+        />
+      </Animated.View>
+
+      <Pressable style={StyleSheet.absoluteFill} onPress={onClose} />
+
+      {avoidKeyboard ? (
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          style={[styles.liquidPopupKeyboardWrap, keyboardWrapStyle]}
+          pointerEvents="box-none"
+        >
+          {animatedCard}
+        </KeyboardAvoidingView>
+      ) : (
+        animatedCard
+      )}
+
+      {alertHost}
+    </View>
+  );
+
+  if (inline) {
+    return hostBody;
+  }
+
+  return (
+    <Modal
+      visible={mounted}
+      transparent
+      animationType="none"
+      statusBarTranslucent
+      supportedOrientations={['portrait', 'landscape', 'landscape-left', 'landscape-right']}
+      onRequestClose={onClose}
+    >
+      {hostBody}
+    </Modal>
   );
 }
 
@@ -222,6 +479,27 @@ const styles = StyleSheet.create({
   },
   liquidOuter: {
     overflow: 'visible',
+  },
+  liquidPopupInlineRoot: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 12,
+  },
+  liquidPopupModalRoot: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 12,
+  },
+  liquidPopupKeyboardWrap: {
+    width: '100%',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   glassShadow: {
     boxShadow: GLASS_SHADOW,

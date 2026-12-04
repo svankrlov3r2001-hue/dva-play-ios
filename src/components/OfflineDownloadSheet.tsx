@@ -1,8 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
-  Modal,
-  Pressable,
   ScrollView,
   StyleSheet,
   Switch,
@@ -15,7 +13,7 @@ import * as Haptics from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AppAlertInlineHost, showAppAlert } from './AppAlertModal';
 import { BouncyButton } from './BouncyButton';
-import { GlassSurface, WaterDropPopupView } from './GlassSurface';
+import { GlassSurface, LiquidPopupHost } from './GlassSurface';
 import { COLORS, MAX_AUTO_DOWNLOAD_NEXT_COUNT } from '../constants/config';
 import { useSettings } from '../context/SettingsContext';
 import { fetchMovieDetailsApi } from '../services/api';
@@ -42,6 +40,7 @@ import { EpisodeItem, OfflineDownloadItem } from '../types/models';
 
 export interface OfflineDownloadSheetProps {
   visible: boolean;
+  inline?: boolean;
   onClose: () => void;
   videosId: number;
   title: string;
@@ -57,6 +56,7 @@ export interface OfflineDownloadSheetProps {
 
 export function OfflineDownloadSheet({
   visible,
+  inline = false,
   onClose,
   videosId,
   title,
@@ -629,8 +629,6 @@ export function OfflineDownloadSheet({
     </View>
   );
 
-  if (!visible) return null;
-
   const cardWidth = isLandscape
     ? Math.min(740, winWidth - Math.max(40, insets.left + insets.right + 20))
     : Math.min(460, winWidth - 24);
@@ -646,17 +644,15 @@ export function OfflineDownloadSheet({
   );
 
   return (
-    <Modal
+    <LiquidPopupHost
       visible={visible}
-      transparent
-      animationType="fade"
-      statusBarTranslucent
-      supportedOrientations={['portrait', 'landscape', 'landscape-left', 'landscape-right']}
-      onRequestClose={onClose}
+      onClose={onClose}
+      inline={inline}
+      from="center"
+      backdropColor="rgba(0, 0, 0, 0.26)"
+      backdropStyle={styles.modalBackdrop}
+      alertHost={<AppAlertInlineHost active={visible} />}
     >
-      <View style={styles.modalBackdrop}>
-        <Pressable style={StyleSheet.absoluteFill} onPress={onClose} />
-        <WaterDropPopupView visible={visible} from="center">
           <GlassSurface
             variant="liquid"
             radius={40}
@@ -713,19 +709,13 @@ export function OfflineDownloadSheet({
               )}
             </View>
           </GlassSurface>
-        </WaterDropPopupView>
-        <AppAlertInlineHost active={visible} />
-      </View>
-    </Modal>
+    </LiquidPopupHost>
   );
 }
 
 const styles = StyleSheet.create({
   modalBackdrop: {
-    flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.26)',
-    alignItems: 'center',
-    justifyContent: 'center',
+    padding: 0,
   },
   cardWrap: {
     borderRadius: 40,

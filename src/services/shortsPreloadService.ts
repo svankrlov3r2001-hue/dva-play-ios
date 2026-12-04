@@ -22,7 +22,7 @@ const SHORTS_PRELOAD_INDEX = `${FileSystem.documentDirectory ?? ''}dva_shorts_pr
 const DEFAULT_SHORT_SERVER_BASE = 'https://balancing.dangvietanh.com';
 
 const KEEP_BEHIND_COUNT = 5;
-const MIN_VALID_SHORT_MP4_BYTES = 256 * 1024;
+const MIN_VALID_SHORT_MP4_BYTES = 128 * 1024;
 const MAX_WATCHED_HISTORY_KEYS = 400;
 
 export type ShortsPreloadPauseReason =
@@ -87,6 +87,7 @@ export interface ShortsPreloadStats {
   currentTitle: string;
   currentProgress: number;
   pauseReason: ShortsPreloadPauseReason;
+  readyRevision: number;
 }
 
 export interface ResolvedShortPlaybackSource {
@@ -104,8 +105,8 @@ const listeners = new Set<StatsListener>();
 
 let policy: ShortsPreloadPolicy = {
   enabled: true,
-  preloadCount: 20,
-  limitGb: 20,
+  preloadCount: 10,
+  limitGb: 10,
   allowCellular: false,
 };
 
@@ -123,6 +124,7 @@ let shortsOnlineStreamingActive = false;
 let lastPauseReason: ShortsPreloadPauseReason = 'none';
 let currentDownloadingTitle = '';
 let currentDownloadingProgress = 0;
+let readyRevision = 0;
 let batchFetchPromise: Promise<void> | null = null;
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let priorityUnsubscribe: (() => void) | null = null;
@@ -143,7 +145,7 @@ function normalizeClipKey(item: ShortClipItem): string {
     return item.shortClipKey.trim();
   }
   const start = Math.max(0, Math.floor(item.startSec || 0));
-  const dur = Math.max(60, Math.min(600, Math.floor(item.clipDurationSec || 300)));
+  const dur = Math.max(20, Math.min(600, Math.floor(item.clipDurationSec || 60)));
   return `${item.fileKey}__s${start}_d${dur}`;
 }
 
@@ -172,7 +174,7 @@ function getTotalPreloadBytes(): number {
 }
 
 function getLimitBytes(): number {
-  return Math.max(10, policy.limitGb) * 1024 * 1024 * 1024;
+  return Math.max(5, policy.limitGb) * 1024 * 1024 * 1024;
 }
 
 function syncShortsBgGuard(active: boolean): void {
@@ -212,6 +214,7 @@ export function getShortsPreloadStats(): ShortsPreloadStats {
     currentTitle: currentDownloadingTitle,
     currentProgress: currentDownloadingProgress,
     pauseReason: lastPauseReason,
+    readyRevision,
   };
 }
 
@@ -237,7 +240,7 @@ export function subscribeShortsPreload(listener: StatsListener): () => void {
 function persistManifest(): void {
   if (!FileSystem.documentDirectory) return;
   const snapshot: PersistedPreloadManifest = {
-    version: 1,
+    version: 2,
     cursorIndex,
     deck: deck.map((r) => ({ ...r })),
     watchedHistoryKeys: watchedHistoryKeys.slice(-MAX_WATCHED_HISTORY_KEYS),
@@ -285,7 +288,6 @@ function computePriorityPauseReason(): ShortsPreloadPauseReason {
   if (!policy.enabled) return 'disabled';
   if (isOnlinePlaybackStreamingNow()) return 'watching_online';
   if (isOfflineDownloadBusy()) return 'offline_priority';
-  if (shortsOnlineStreamingActive) return 'shorts_streaming';
   const netInfo = getNativeNetworkInfo();
   if (netInfo && !netInfo.isConnected) return 'no_network';
   if (isWifiBlockedNow()) return 'wifi_only';
@@ -338,7 +340,7 @@ async function ensureDeckFilled(): Promise<void> {
           },
           status: 'queued',
           actualStartSec: clip.startSec,
-          durationSec: clip.clipDurationSec || 300,
+          durationSec: clip.clipDurationSec || 60,
           sizeBytes: 0,
           progress: 0,
           createdAt: Date.now(),
@@ -358,7 +360,7 @@ async function ensureDeckFilled(): Promise<void> {
   return batchFetchPromise;
 }
 
-async function reclaimStorageIfOverLimit(reservedNextBytes = 90 * 1024 * 1024): Promise<boolean> {
+async function reclaimStorageIfOverLimit(reservedNextBytes = 35 * 1024 * 1024): Promise<boolean> {
   const limitBytes = getLimitBytes();
   let curBytes = getTotalPreloadBytes();
   if (curBytes + reservedNextBytes <= limitBytes) {
@@ -491,7 +493,7 @@ async function processOneShortRecord(
   const baseUrl = getShortServerBase(rec.item);
   const clipKey = rec.clipKey || normalizeClipKey(rec.item);
   const startSec = Math.max(0, Math.floor(rec.item.startSec || 0));
-  const durationSec = Math.max(60, Math.min(600, Math.floor(rec.item.clipDurationSec || 300)));
+  const durationSec = Math.max(20, Math.min(600, Math.floor(rec.item.clipDurationSec || 60)));
 
   rec.status = 'preparing';
   rec.progress = 0;
@@ -569,7 +571,7 @@ async function processOneShortRecord(
     : durationSec;
 
   const hasRoom = await reclaimStorageIfOverLimit(
-    expectedServerBytes > 0 ? expectedServerBytes : 90 * 1024 * 1024
+    expectedServerBytes > 0 ? expectedServerBytes : 35 * 1024 * 1024
   );
   if (!hasRoom) {
     throw new Error('STORAGE_LIMIT_REACHED');
@@ -660,6 +662,7 @@ async function processOneShortRecord(
   rec.sizeBytes = downloadedSize;
   rec.progress = 100;
   rec.error = undefined;
+  readyRevision++;
 
   persistManifest();
   notifyListeners();
@@ -691,9 +694,12 @@ async function runPreloadWorkerLoop(): Promise<void> {
       await ensureDeckFilled();
 
       const windowSlice = getAliveAheadSlice(policy.preloadCount);
-      const nextTarget = windowSlice.find(
-        (r) => r.status === 'queued' || r.status === 'preparing' || r.status === 'downloading'
-      );
+      const isPending = (r: PreloadedShortRecord) =>
+        r.status === 'queued' || r.status === 'preparing' || r.status === 'downloading';
+      const nextTarget =
+        shortsOnlineStreamingActive && windowSlice.length > 1
+          ? (windowSlice.slice(1).find(isPending) ?? windowSlice.find(isPending))
+          : windowSlice.find(isPending);
 
       if (!nextTarget) {
         lastPauseReason = 'completed';
@@ -793,10 +799,22 @@ export async function initShortsPreloadService(initialPolicy: ShortsPreloadPolic
       if (info.exists && !info.isDirectory) {
         const raw = await FileSystem.readAsStringAsync(SHORTS_PRELOAD_INDEX);
         const parsed = JSON.parse(raw) as Partial<PersistedPreloadManifest>;
+        const manifestVersion = Number(parsed?.version || 1);
+        let migratedLegacyClips = manifestVersion < 2;
         if (parsed && Array.isArray(parsed.deck)) {
           const validRecords: PreloadedShortRecord[] = [];
           for (const rec of parsed.deck) {
             if (!rec || !rec.id || !rec.item || rec.evicted || rec.status === 'failed') continue;
+            const isLegacy5MinClip =
+              manifestVersion < 2 ||
+              Number(rec.durationSec || 0) > 90 ||
+              Number(rec.item?.clipDurationSec || 0) > 90 ||
+              String(rec.clipKey || '').endsWith('_d300');
+            if (isLegacy5MinClip) {
+              migratedLegacyClips = true;
+              await deleteRecordFiles(rec);
+              continue;
+            }
             if (rec.status === 'ready' && rec.localVideoUri) {
               const fInfo = await FileSystem.getInfoAsync(rec.localVideoUri).catch(() => null);
               const fSize = fInfo && fInfo.exists && 'size' in fInfo ? Number(fInfo.size || 0) : 0;
@@ -816,10 +834,21 @@ export async function initShortsPreloadService(initialPolicy: ShortsPreloadPolic
             validRecords.push(rec);
           }
           deck = validRecords;
-          cursorIndex = Math.max(0, Math.min(deck.length, Number(parsed.cursorIndex) || 0));
-          watchedHistoryKeys = Array.isArray(parsed.watchedHistoryKeys)
-            ? parsed.watchedHistoryKeys.slice(-MAX_WATCHED_HISTORY_KEYS)
-            : [];
+          cursorIndex = migratedLegacyClips
+            ? 0
+            : Math.max(0, Math.min(deck.length, Number(parsed.cursorIndex) || 0));
+          watchedHistoryKeys = migratedLegacyClips
+            ? []
+            : Array.isArray(parsed.watchedHistoryKeys)
+              ? parsed.watchedHistoryKeys.slice(-MAX_WATCHED_HISTORY_KEYS)
+              : [];
+          if (migratedLegacyClips) {
+            if (deck.length === 0) {
+              await FileSystem.deleteAsync(SHORTS_PRELOAD_DIR, { idempotent: true }).catch(() => {});
+              await ensurePreloadDir();
+            }
+            persistManifest();
+          }
         }
       }
     } catch {
@@ -873,6 +902,53 @@ export function setShortsOnlineStreamingActive(active: boolean): void {
   triggerShortsPreloadEvaluation();
 }
 
+export async function ensureShortsPreloadReady(): Promise<void> {
+  if (initialized) return;
+  if (initPromise) {
+    await initPromise.catch(() => {});
+  }
+}
+
+export function seedShortsDeckFromModal(clips: ShortClipItem[]): void {
+  if (!initialized || !policy.enabled || !Array.isArray(clips) || clips.length === 0) return;
+  const knownIds = new Set(deck.map((d) => d.id));
+  const activeAhead = deck
+    .slice(Math.max(0, cursorIndex))
+    .filter((r) => !r.evicted && r.status !== 'failed').length;
+  let room = Math.max(0, policy.preloadCount - activeAhead);
+  if (room <= 0) return;
+
+  let added = 0;
+  for (const clip of clips) {
+    if (room <= 0) break;
+    if (!clip || !clip.id || knownIds.has(clip.id) || clip.localVideoUri) continue;
+    knownIds.add(clip.id);
+    const clipKey = normalizeClipKey(clip);
+    deck.push({
+      id: clip.id,
+      clipKey,
+      item: {
+        ...clip,
+        shortClipKey: clipKey,
+        shortServerBaseUrl: getShortServerBase(clip),
+      },
+      status: 'queued',
+      actualStartSec: clip.startSec,
+      durationSec: clip.clipDurationSec || 60,
+      sizeBytes: 0,
+      progress: 0,
+      createdAt: Date.now(),
+    });
+    added++;
+    room--;
+  }
+  if (added > 0) {
+    persistManifest();
+    notifyListeners();
+    triggerShortsPreloadEvaluation();
+  }
+}
+
 /**
  * Return scheduled Shorts items ordered cleanly from current cursorIndex (prioritizing ready offline items first).
  * Reorders `deck` in-place from `safeCursor` onward so FlatList indices remain 1-1 synchronized with Sliding Window.
@@ -922,7 +998,7 @@ export function getPreloadedShortSync(item: ShortClipItem): ResolvedShortPlaybac
       mode: 'local_trimmed',
       uri: item.localVideoUri,
       actualStartSec: item.trimmedBaseSec ?? item.startSec,
-      durationSec: item.trimmedDurationSec ?? item.clipDurationSec ?? 300,
+      durationSec: item.trimmedDurationSec ?? item.clipDurationSec ?? 60,
       localSubVnUri: item.localSubVnUri,
       localSubEnUri: item.localSubEnUri,
     };
@@ -948,7 +1024,7 @@ export async function checkServerTrimmedShortFast(
   const baseUrl = getShortServerBase(item);
   const clipKey = normalizeClipKey(item);
   const startSec = Math.max(0, Math.floor(item.startSec || 0));
-  const dur = Math.max(60, Math.min(600, Math.floor(item.clipDurationSec || 300)));
+  const dur = Math.max(20, Math.min(600, Math.floor(item.clipDurationSec || 60)));
   const url =
     `${baseUrl}/check_file_short` +
     `?clip_key=${encodeURIComponent(clipKey)}` +
@@ -1065,6 +1141,7 @@ export async function clearAllShortsPreloadWithStats(): Promise<{
   deck = [];
   cursorIndex = 0;
   watchedHistoryKeys = [];
+  readyRevision++;
   lastPauseReason = policy.enabled ? 'none' : 'disabled';
 
   await FileSystem.deleteAsync(SHORTS_PRELOAD_DIR, { idempotent: true }).catch(() => {});

@@ -1438,7 +1438,8 @@ function PlayerModalSession({
   // Throttle HLS offline download bandwidth to ~50% while actively streaming online
   const isPlayingFromLocalOffline = Boolean(
     activeServerId === '99' ||
-      (matchedOfflineItem?.status === 'completed' &&
+      (!activeServerId &&
+        matchedOfflineItem?.status === 'completed' &&
         (params?.offlineUri || settings.preferOfflineWhenOnline))
   );
   useEffect(() => {
@@ -7552,6 +7553,7 @@ function PlayerModalSession({
 
         <OfflineDownloadSheet
           visible={offlineSheetOpen}
+          inline
           onClose={() => {
             setOfflineSheetOpen(false);
             showHudWithTimer();

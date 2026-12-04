@@ -1,8 +1,6 @@
 import React from 'react';
 import {
   ActivityIndicator,
-  Modal,
-  Pressable,
   ScrollView,
   StyleSheet,
   Text,
@@ -13,7 +11,7 @@ import { Feather, Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { AppAlertInlineHost } from './AppAlertModal';
 import { BouncyButton } from './BouncyButton';
-import { GlassSurface, WaterDropPopupView } from './GlassSurface';
+import { GlassSurface, LiquidPopupHost } from './GlassSurface';
 import {
   BackupServerId,
   formatVietnameseEta,
@@ -60,29 +58,21 @@ export function PlayerServerPanelModal({
   const isAutoEffective = autoOptimal && !manualLocked;
 
   return (
-    <Modal
+    <LiquidPopupHost
       visible={visible}
-      transparent
-      animationType="fade"
-      statusBarTranslucent
-      supportedOrientations={['portrait', 'landscape', 'landscape-left', 'landscape-right']}
-      onRequestClose={onClose}
+      onClose={onClose}
+      inline
+      from="top"
+      backdropColor="rgba(0, 0, 0, 0.36)"
+      backdropStyle={[styles.backdrop, { paddingTop: isLandscape ? 66 : 96 }]}
+      alertHost={<AppAlertInlineHost active={visible} />}
     >
-      <View
-        style={[
-          styles.backdrop,
-          { paddingTop: isLandscape ? 66 : 96 },
-        ]}
+      <GlassSurface
+        variant="liquid"
+        radius={40}
+        intensity={28}
+        style={[styles.sheetCard, { width: cardWidth, maxHeight: cardMaxHeight }]}
       >
-        <Pressable style={StyleSheet.absoluteFill} onPress={onClose} />
-
-        <WaterDropPopupView visible={visible} from="top">
-          <GlassSurface
-            variant="liquid"
-            radius={40}
-            intensity={28}
-            style={[styles.sheetCard, { width: cardWidth, maxHeight: cardMaxHeight }]}
-          >
           <View style={styles.inner}>
             {/* Sleek Single-Line Header */}
             <View style={styles.headerRow}>
@@ -297,18 +287,12 @@ export function PlayerServerPanelModal({
             </ScrollView>
           </View>
         </GlassSurface>
-        </WaterDropPopupView>
-        <AppAlertInlineHost active={visible} />
-      </View>
-    </Modal>
+    </LiquidPopupHost>
   );
 }
 
 const styles = StyleSheet.create({
   backdrop: {
-    flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.36)',
-    alignItems: 'center',
     justifyContent: 'flex-start',
     paddingHorizontal: 16,
     paddingBottom: 16,

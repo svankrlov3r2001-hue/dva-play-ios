@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   FlatList,
   Image,
-  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -20,7 +19,7 @@ import {
   BouncyDiffItem,
   useListDiffTransition,
 } from './BouncyDiffMotion';
-import { GlassSurface, WaterDropPopupView } from './GlassSurface';
+import { GlassSurface, LiquidPopupHost, WaterDropPopupView } from './GlassSurface';
 import { CachedImage } from './LazyImage';
 import { SkeletonCrossfade } from './SkeletonCrossfade';
 import { EpisodeGridSkeleton } from './SkeletonLoaders';
@@ -441,14 +440,16 @@ export function PlayerEpisodeListModal({
         epReqSeqRef.current += 1;
         autoScrolledStreamRef.current = '';
         setSeasonPopupOpen(false);
-        setHasLoadedOnce(false);
         setLoading(false);
-        setEpisodes((prev) => (prev.length === 0 ? prev : []));
-        setSeasons((prev) => (prev.length === 0 ? prev : []));
-        setSelectedSeasonId(null);
-        setWatchingSeasonId(null);
       }
       return;
+    }
+    if (!wasVisibleRef.current) {
+      setHasLoadedOnce(false);
+      setEpisodes((prev) => (prev.length === 0 ? prev : []));
+      setSeasons((prev) => (prev.length === 0 ? prev : []));
+      setSelectedSeasonId(null);
+      setWatchingSeasonId(null);
     }
     wasVisibleRef.current = true;
     autoScrolledStreamRef.current = '';
@@ -521,8 +522,6 @@ export function PlayerEpisodeListModal({
     }
   }, [watchingIndex, numCols, episodes.length, watchingSeasonId, selectedSeasonId, loadEpisodes]);
 
-  if (!visible) return null;
-
   const cardWidth = isLandscape
     ? Math.min(820, winWidth - Math.max(36, insets.left + insets.right + 20))
     : Math.min(460, winWidth - 20);
@@ -541,17 +540,15 @@ export function PlayerEpisodeListModal({
   const isSkeletonLoading = loading || !hasLoadedOnce;
 
   return (
-    <Modal
+    <LiquidPopupHost
       visible={visible}
-      transparent
-      animationType="fade"
-      statusBarTranslucent
-      supportedOrientations={['portrait', 'landscape', 'landscape-left', 'landscape-right']}
-      onRequestClose={onClose}
+      onClose={onClose}
+      inline
+      from="center"
+      backdropColor="rgba(0, 0, 0, 0.34)"
+      backdropStyle={styles.backdrop}
+      alertHost={<AppAlertInlineHost active={visible} />}
     >
-      <View style={styles.backdrop}>
-        <Pressable style={StyleSheet.absoluteFill} onPress={onClose} />
-        <WaterDropPopupView visible={visible} from="center">
           <GlassSurface
             variant="liquid"
             radius={40}
@@ -841,19 +838,12 @@ export function PlayerEpisodeListModal({
             </View>
           ) : null}
         </GlassSurface>
-        </WaterDropPopupView>
-        <AppAlertInlineHost active={visible} />
-      </View>
-    </Modal>
+    </LiquidPopupHost>
   );
 }
 
 const styles = StyleSheet.create({
   backdrop: {
-    flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.34)',
-    alignItems: 'center',
-    justifyContent: 'center',
     padding: 10,
   },
   cardWrap: {

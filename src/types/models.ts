@@ -439,8 +439,8 @@ export interface NativeAudioLiveState {
 }
 
 export type FaceIdLockTimeoutSec = 0 | 300 | 600 | 1800 | 3600 | -1;
-export type ShortsPreloadCountOption = 10 | 20 | 30 | 50;
-export type ShortsStorageLimitGbOption = 10 | 20 | 30 | 50 | 75 | 100;
+export type ShortsPreloadCountOption = 5 | 10 | 15 | 20;
+export type ShortsStorageLimitGbOption = 5 | 10 | 15 | 20;
 
 export interface AppSettings {
   preferredQuality: 'auto' | '1080p' | '720p' | '360p';
@@ -474,6 +474,7 @@ export interface AppSettings {
   shortsPreloadCount: ShortsPreloadCountOption;
   shortsStorageLimitGb: ShortsStorageLimitGbOption;
   shortsAllowCellular: boolean;
+  shortsV2DefaultsMigrated?: boolean;
   movieNotificationsEnabled: boolean;
   smartPushRemindersEnabled: boolean;
   v1082DefaultsMigrated?: boolean;

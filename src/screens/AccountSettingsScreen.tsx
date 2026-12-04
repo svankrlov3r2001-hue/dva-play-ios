@@ -174,8 +174,8 @@ const IMAGE_CACHE_DAY_OPTIONS: { days: number; label: string }[] = [
 ];
 
 const THREAD_COUNT_OPTIONS = [1, 2, 3, 4, 5, 6];
-const SHORTS_PRELOAD_COUNT_OPTIONS: ShortsPreloadCountOption[] = [10, 20, 30, 50];
-const SHORTS_STORAGE_LIMIT_GB_OPTIONS: ShortsStorageLimitGbOption[] = [10, 20, 30, 50, 75, 100];
+const SHORTS_PRELOAD_COUNT_OPTIONS: ShortsPreloadCountOption[] = [5, 10, 15, 20];
+const SHORTS_STORAGE_LIMIT_GB_OPTIONS: ShortsStorageLimitGbOption[] = [5, 10, 15, 20];
 
 type PresetProbeStatus = 'testing' | 'ok' | 'timeout' | 'error';
 
@@ -1060,8 +1060,8 @@ export function AccountSettingsScreen({
     settings.preferOfflineWhenOnline ? 'Ưu tiên phát từ máy' : 'Phát trực tuyến'
   } • ${settings.wifiOnlyDownload ? 'Chỉ Wi-Fi' : 'Cả di động'}`;
 
-  const shortsPreloadCount = settings.shortsPreloadCount || 20;
-  const shortsStorageLimitGb = settings.shortsStorageLimitGb || 20;
+  const shortsPreloadCount = settings.shortsPreloadCount || 10;
+  const shortsStorageLimitGb = settings.shortsStorageLimitGb || 10;
   const shortsPreloadPct = Math.min(
     100,
     Math.round(
@@ -1633,7 +1633,7 @@ export function AccountSettingsScreen({
               icon="play-circle"
               badgeColor="#FF2D55"
               label="Tự động tải ngầm Shorts"
-              desc="Chuẩn bị sẵn video ngắn 5 phút khi rảnh để lướt mượt tức thì"
+              desc="Chuẩn bị sẵn video ngắn 30 giây – 1 phút khi rảnh để lướt mượt tức thì"
               value={settings.shortsPreloadEnabled}
               onChange={(v) => {
                 updateShortsPreloadPolicy({ enabled: v });
@@ -1692,31 +1692,27 @@ export function AccountSettingsScreen({
                 </View>
                 <Text style={styles.rightValuePill}>{shortsStorageLimitGb} GB</Text>
               </View>
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                contentContainerStyle={styles.horizontalChipsScroll}
-              >
+              <View style={styles.segmentedControlRow}>
                 {SHORTS_STORAGE_LIMIT_GB_OPTIONS.map((gb) => {
                   const active = shortsStorageLimitGb === gb;
                   return (
                     <BouncyButton
                       key={gb}
                       activeOpacity={0.78}
-                      style={[styles.chipPill, active && styles.chipPillActive]}
+                      style={[styles.segmentOption, active && styles.segmentOptionActive]}
                       onPress={() => {
                         Haptics.selectionAsync();
                         updateShortsPreloadPolicy({ limitGb: gb });
                         void updateSetting('shortsStorageLimitGb', gb);
                       }}
                     >
-                      <Text style={[styles.chipPillTxt, active && styles.chipPillTxtActive]}>
+                      <Text style={[styles.segmentOptionTxt, active && styles.segmentOptionTxtActive]}>
                         {gb} GB
                       </Text>
                     </BouncyButton>
                   );
                 })}
-              </ScrollView>
+              </View>
             </View>
 
             <View style={styles.insetDivider} />

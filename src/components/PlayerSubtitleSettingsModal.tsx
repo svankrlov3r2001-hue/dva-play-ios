@@ -3,8 +3,6 @@ import {
   ActivityIndicator,
   Animated,
   FlatList,
-  Modal,
-  Pressable,
   ScrollView,
   StyleSheet,
   Switch,
@@ -18,7 +16,7 @@ import * as Haptics from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AppAlertInlineHost, showAppAlert } from './AppAlertModal';
 import { BouncyButton } from './BouncyButton';
-import { GlassSurface, WaterDropPopupView } from './GlassSurface';
+import { GlassSurface, LiquidPopupHost } from './GlassSurface';
 import { IosRulerSlider } from './IosRulerSlider';
 import { COLORS } from '../constants/config';
 import { useSettings } from '../context/SettingsContext';
@@ -184,6 +182,13 @@ export function PlayerSubtitleSettingsModal({
     }
   }, [subView, visible, chromeAnim, fontSizeAnim, positionAnim]);
 
+  useEffect(() => {
+    if (visible) {
+      setSubView('grid');
+      setLangQuery('');
+    }
+  }, [visible]);
+
   const filteredLanguages = useMemo(() => {
     const q = langQuery
       .toLowerCase()
@@ -205,8 +210,6 @@ export function PlayerSubtitleSettingsModal({
     [winHeight, subHighRaw]
   );
 
-  if (!visible) return null;
-
   const cardWidth = isLandscape
     ? Math.min(580, winWidth - Math.max(40, insets.left + insets.right + 20))
     : Math.min(440, winWidth - 24);
@@ -216,8 +219,6 @@ export function PlayerSubtitleSettingsModal({
 
   const handleClose = () => {
     setActiveScrubSlider(null);
-    setSubView('grid');
-    setLangQuery('');
     onLivePreviewModeChangeRef.current?.(null);
     onClose();
   };
@@ -823,24 +824,16 @@ export function PlayerSubtitleSettingsModal({
   };
 
   return (
-    <Modal
+    <LiquidPopupHost
       visible={visible}
-      transparent
-      animationType="fade"
-      statusBarTranslucent
-      supportedOrientations={['portrait', 'landscape', 'landscape-left', 'landscape-right']}
-      onRequestClose={handleClose}
+      onClose={handleClose}
+      inline
+      from="center"
+      backdropColor="rgba(0, 0, 0, 0.34)"
+      backdropOpacity={chromeOpacity}
+      backdropStyle={styles.backdrop}
+      alertHost={<AppAlertInlineHost active={visible} />}
     >
-      <View style={styles.backdrop}>
-        <Animated.View
-          pointerEvents="none"
-          style={[
-            StyleSheet.absoluteFill,
-            { backgroundColor: 'rgba(0, 0, 0, 0.34)', opacity: chromeOpacity },
-          ]}
-        />
-        <Pressable style={StyleSheet.absoluteFill} onPress={handleClose} />
-        <WaterDropPopupView visible={visible} from="center">
           <GlassSurface
             variant="liquid"
             radius={40}
@@ -882,19 +875,12 @@ export function PlayerSubtitleSettingsModal({
               {renderBody()}
             </View>
           </GlassSurface>
-        </WaterDropPopupView>
-        <AppAlertInlineHost active={visible} />
-      </View>
-    </Modal>
+    </LiquidPopupHost>
   );
 }
 
 const styles = StyleSheet.create({
   backdrop: {
-    flex: 1,
-    backgroundColor: 'transparent',
-    alignItems: 'center',
-    justifyContent: 'center',
     padding: 12,
   },
   cardWrap: {

@@ -38,15 +38,12 @@ export interface ShortSubtitleCue {
   text: string;
 }
 
-const DEFAULT_CLIP_DURATION_SEC = 300;
+const DEFAULT_CLIP_DURATION_SEC = 60;
 const EDGE_MARGIN_SEC = 120;
-const MIN_FULL_MARGIN_DURATION_SEC = DEFAULT_CLIP_DURATION_SEC + EDGE_MARGIN_SEC * 2; // 540s
 const MAX_CONCURRENT_PREFETCH = 3;
 const MAX_SUBTITLE_CACHE_ENTRIES = 100;
-const MAX_CACHED_SEGMENT_FILES = 16;
-const PREFETCH_RANGE_BYTES = 'bytes=0-1048575'; // 1 MB initial chunk (moov metadata + opening bytes)
 
-export const SHORTS_PREFETCH_AHEAD_COUNT = 8;
+export const SHORTS_PREFETCH_AHEAD_COUNT = 2;
 
 export interface ShortSubtitleAvailability {
   vn: boolean;
@@ -61,9 +58,6 @@ let cacheGeneration = 0;
 let activePrefetchCount = 0;
 const prefetchQueue: Array<() => void> = [];
 const activeAbortControllers = new Set<AbortController>();
-const activeDownloads = new Set<FileSystem.DownloadResumable>();
-const prefetchedVideoKeys = new Set<string>();
-const cachedSegmentFiles: string[] = [];
 
 // Full parsed VTT cues keyed by `${fileKey}|${lang}` so re-rolled windows slice instantaneously
 const subtitleCueCache = new Map<string, ShortSubtitleCue[]>();
@@ -250,42 +244,48 @@ function recordWindow(
 }
 
 /**
- * Picks a non-overlapping 300s playback window for `fileKey` given real `durationSec`,
- * avoiding the first 120s and last 120s whenever `durationSec >= 540`, and records the chosen window.
+ * Picks a non-overlapping 30s/60s playback window for `fileKey` given real `durationSec`,
+ * avoiding the first 120s and last 120s whenever `durationSec` allows, and records the chosen window.
  */
 export function pickNonOverlappingWindow(
   fileKey: string,
   durationSec: number,
   preferredStartSec: number,
-  usedWindows: Map<string, Array<{ start: number; end: number }>>
+  usedWindows: Map<string, Array<{ start: number; end: number }>>,
+  desiredDurationSec: number = DEFAULT_CLIP_DURATION_SEC
 ): { startSec: number; endSec: number } {
+  const clipTargetSec = Math.max(
+    20,
+    Math.min(300, Math.floor(desiredDurationSec || DEFAULT_CLIP_DURATION_SEC))
+  );
+  const minFullMarginSec = clipTargetSec + EDGE_MARGIN_SEC * 2;
   const existing = usedWindows.get(fileKey) ?? [];
   const pref = Number.isFinite(preferredStartSec) ? Math.max(0, Math.floor(preferredStartSec)) : EDGE_MARGIN_SEC;
 
   if (!Number.isFinite(durationSec) || durationSec <= 0) {
     let candidate = Math.max(EDGE_MARGIN_SEC, pref);
     for (let step = 0; step < 30; step++) {
-      if (!windowsOverlap(candidate, candidate + DEFAULT_CLIP_DURATION_SEC, existing)) {
+      if (!windowsOverlap(candidate, candidate + clipTargetSec, existing)) {
         break;
       }
-      candidate += DEFAULT_CLIP_DURATION_SEC;
+      candidate += Math.max(60, clipTargetSec);
     }
-    return recordWindow(fileKey, candidate, candidate + DEFAULT_CLIP_DURATION_SEC, usedWindows);
+    return recordWindow(fileKey, candidate, candidate + clipTargetSec, usedWindows);
   }
 
   const totalDur = Math.floor(durationSec);
 
-  // Full-margin case: duration >= 540s -> strictly enforce [120, totalDur - 120] with 300s clip
-  if (totalDur >= MIN_FULL_MARGIN_DURATION_SEC) {
+  // Full-margin case: strictly enforce [120, totalDur - 120] with clipTargetSec
+  if (totalDur >= minFullMarginSec) {
     const minStart = EDGE_MARGIN_SEC;
-    const maxStart = Math.max(minStart, totalDur - EDGE_MARGIN_SEC - DEFAULT_CLIP_DURATION_SEC);
+    const maxStart = Math.max(minStart, totalDur - EDGE_MARGIN_SEC - clipTargetSec);
 
     const clampedPref = Math.max(minStart, Math.min(maxStart, pref));
-    if (!windowsOverlap(clampedPref, clampedPref + DEFAULT_CLIP_DURATION_SEC, existing)) {
+    if (!windowsOverlap(clampedPref, clampedPref + clipTargetSec, existing)) {
       return recordWindow(
         fileKey,
         clampedPref,
-        clampedPref + DEFAULT_CLIP_DURATION_SEC,
+        clampedPref + clipTargetSec,
         usedWindows
       );
     }
@@ -294,13 +294,13 @@ export function pickNonOverlappingWindow(
     for (const stepSec of [60, 30, 15]) {
       const candidates: number[] = [];
       for (let s = minStart; s <= maxStart; s += stepSec) {
-        if (!windowsOverlap(s, s + DEFAULT_CLIP_DURATION_SEC, existing)) {
+        if (!windowsOverlap(s, s + clipTargetSec, existing)) {
           candidates.push(s);
         }
       }
       if (candidates.length > 0) {
         const picked = candidates[Math.floor(Math.random() * candidates.length)];
-        return recordWindow(fileKey, picked, picked + DEFAULT_CLIP_DURATION_SEC, usedWindows);
+        return recordWindow(fileKey, picked, picked + clipTargetSec, usedWindows);
       }
     }
 
@@ -308,15 +308,15 @@ export function pickNonOverlappingWindow(
     const sorted = [...existing].sort((a, b) => a.start - b.start);
     let cursor = minStart;
     for (const w of sorted) {
-      if (w.start - cursor >= DEFAULT_CLIP_DURATION_SEC && cursor <= maxStart) {
-        return recordWindow(fileKey, cursor, cursor + DEFAULT_CLIP_DURATION_SEC, usedWindows);
+      if (w.start - cursor >= clipTargetSec && cursor <= maxStart) {
+        return recordWindow(fileKey, cursor, cursor + clipTargetSec, usedWindows);
       }
       if (w.end > cursor) {
         cursor = Math.max(cursor, Math.ceil(w.end));
       }
     }
     if (cursor <= maxStart) {
-      return recordWindow(fileKey, cursor, cursor + DEFAULT_CLIP_DURATION_SEC, usedWindows);
+      return recordWindow(fileKey, cursor, cursor + clipTargetSec, usedWindows);
     }
 
     // All non-overlapping slots exhausted for this file; pick random within safe bounds
@@ -325,13 +325,13 @@ export function pickNonOverlappingWindow(
     return recordWindow(
       fileKey,
       fallbackStart,
-      fallbackStart + DEFAULT_CLIP_DURATION_SEC,
+      fallbackStart + clipTargetSec,
       usedWindows
     );
   }
 
-  // Shorter video (< 540s): compute safe middle window
-  if (totalDur <= 30) {
+  // Shorter video (< minFullMarginSec): compute safe middle window
+  if (totalDur <= 20) {
     return recordWindow(fileKey, 0, Math.max(1, totalDur), usedWindows);
   }
 
@@ -339,15 +339,15 @@ export function pickNonOverlappingWindow(
   let minStart: number;
   let maxStart: number;
 
-  if (totalDur > DEFAULT_CLIP_DURATION_SEC) {
-    clipLen = DEFAULT_CLIP_DURATION_SEC;
+  if (totalDur > clipTargetSec) {
+    clipLen = clipTargetSec;
     const symmetricMargin = Math.floor((totalDur - clipLen) / 2);
     // Keep at least half the symmetric margin on each side so we still have room to avoid overlaps
-    const edgeGuard = Math.min(EDGE_MARGIN_SEC, Math.max(15, Math.floor(symmetricMargin * 0.5)));
+    const edgeGuard = Math.min(EDGE_MARGIN_SEC, Math.max(10, Math.floor(symmetricMargin * 0.5)));
     minStart = edgeGuard;
     maxStart = Math.max(minStart, totalDur - edgeGuard - clipLen);
   } else {
-    const trim = Math.min(30, Math.floor(totalDur * 0.1));
+    const trim = Math.min(20, Math.floor(totalDur * 0.1));
     minStart = trim;
     clipLen = Math.max(10, totalDur - trim * 2);
     maxStart = minStart;
@@ -424,7 +424,7 @@ async function fetchAndCacheFullSubtitles(
 ): Promise<ShortSubtitleCue[]> {
   const cacheKey = `${fileKey}|${lang}`;
   const cached = subtitleCueCache.get(cacheKey);
-  if (cached) {
+  if (cached && cached.length > 0) {
     return cached;
   }
 
@@ -433,18 +433,25 @@ async function fetchAndCacheFullSubtitles(
       const preInfo = await FileSystem.getInfoAsync(localPreloadUri);
       if (preInfo.exists && !preInfo.isDirectory) {
         const preText = await FileSystem.readAsStringAsync(localPreloadUri);
-        if (preText) {
+        if (preText && (preText.includes('WEBVTT') || preText.includes('-->'))) {
           const parsedPre = parseVttCues(preText).map((c) => ({
             start: c.start,
             end: c.end,
             text: c.text,
           }));
-          setSubtitleCacheEntry(cacheKey, parsedPre);
-          recordSubtitleAvailability(fileKey, lang, parsedPre.length > 0);
-          return parsedPre;
+          if (parsedPre.length > 0) {
+            setSubtitleCacheEntry(cacheKey, parsedPre);
+            recordSubtitleAvailability(fileKey, lang, true);
+            return parsedPre;
+          }
         }
       }
     } catch {}
+  }
+
+  // Return confirmed empty cache (e.g. HTTP 404 or valid empty VTT) after localPreloadUri check
+  if (cached !== undefined) {
+    return cached;
   }
 
   const existingPromise = subtitleInFlight.get(cacheKey);
@@ -462,24 +469,27 @@ async function fetchAndCacheFullSubtitles(
 
   const task = (async (): Promise<ShortSubtitleCue[]> => {
     try {
-      // Check disk cache first if present
+      // Check disk cache first if present and valid VTT
       if (FileSystem.cacheDirectory) {
         try {
           const info = await FileSystem.getInfoAsync(subFileUri);
           if (info.exists && !info.isDirectory) {
             const diskText = await FileSystem.readAsStringAsync(subFileUri);
-            if (diskText) {
+            if (diskText && (diskText.includes('WEBVTT') || diskText.includes('-->'))) {
               const parsedDisk = parseVttCues(diskText).map((c) => ({
                 start: c.start,
                 end: c.end,
                 text: c.text,
               }));
-              if (genAtStart === cacheGeneration) {
-                setSubtitleCacheEntry(cacheKey, parsedDisk);
-                recordSubtitleAvailability(fileKey, lang, parsedDisk.length > 0);
+              if (parsedDisk.length > 0) {
+                if (genAtStart === cacheGeneration) {
+                  setSubtitleCacheEntry(cacheKey, parsedDisk);
+                  recordSubtitleAvailability(fileKey, lang, true);
+                }
+                return parsedDisk;
               }
-              return parsedDisk;
             }
+            await FileSystem.deleteAsync(subFileUri, { idempotent: true }).catch(() => {});
           }
         } catch {
           // Fallback to network fetch
@@ -491,18 +501,43 @@ async function fetchAndCacheFullSubtitles(
       const timer = setTimeout(() => controller.abort(), 7000);
 
       let vttText = '';
+      let isPermanentNoSub = false;
+      let isTransientFailure = false;
       try {
         const res = await fetch(encodedUrl, { signal: controller.signal });
-        if (res.ok) {
+        if (res.status === 404 || res.status === 410) {
+          isPermanentNoSub = true;
+        } else if (!res.ok) {
+          isTransientFailure = true;
+        } else {
           vttText = await res.text();
         }
+      } catch {
+        isTransientFailure = true;
       } finally {
         clearTimeout(timer);
         activeAbortControllers.delete(controller);
       }
 
-      if (!vttText || genAtStart !== cacheGeneration) {
-        if (genAtStart === cacheGeneration) {
+      if (genAtStart !== cacheGeneration) {
+        return [];
+      }
+
+      if (isPermanentNoSub) {
+        setSubtitleCacheEntry(cacheKey, []);
+        recordSubtitleAvailability(fileKey, lang, false);
+        return [];
+      }
+
+      if (isTransientFailure) {
+        // Do not poison subtitleCueCache with [] on temporary network errors/timeouts
+        return [];
+      }
+
+      const looksLikeVtt = Boolean(vttText && (vttText.includes('WEBVTT') || vttText.includes('-->')));
+      if (!looksLikeVtt) {
+        const isHtml = Boolean(vttText && /<html|<body|<!doctype/i.test(vttText));
+        if (!isHtml) {
           setSubtitleCacheEntry(cacheKey, []);
           recordSubtitleAvailability(fileKey, lang, false);
         }
@@ -515,19 +550,14 @@ async function fetchAndCacheFullSubtitles(
         text: c.text,
       }));
 
-      if (genAtStart === cacheGeneration) {
-        setSubtitleCacheEntry(cacheKey, cues);
-        recordSubtitleAvailability(fileKey, lang, cues.length > 0);
-        if (cues.length > 0 && (await ensureShortsCacheDir())) {
-          await FileSystem.writeAsStringAsync(subFileUri, vttText).catch(() => {});
-        }
+      setSubtitleCacheEntry(cacheKey, cues);
+      recordSubtitleAvailability(fileKey, lang, cues.length > 0);
+      if (cues.length > 0 && (await ensureShortsCacheDir())) {
+        await FileSystem.writeAsStringAsync(subFileUri, vttText).catch(() => {});
       }
 
       return cues;
     } catch {
-      if (genAtStart === cacheGeneration) {
-        recordSubtitleAvailability(fileKey, lang, false);
-      }
       return [];
     } finally {
       subtitleInFlight.delete(cacheKey);
@@ -575,68 +605,10 @@ export async function loadShortSubtitles(
   const allCues = await fetchAndCacheFullSubtitles(item.fileKey, lang, url, localUri);
   if (!allCues.length) return [];
 
-  const windowStart = Math.max(0, item.startSec - 10);
-  const windowEnd = item.endSec + 10;
+  const windowStart = Math.max(0, item.startSec - 20);
+  const windowEnd = item.endSec + 20;
 
   return allCues.filter((cue) => cue.end >= windowStart && cue.start <= windowEnd);
-}
-
-async function prefetchVideoInitialChunk(item: ShortClipItem, genAtStart: number): Promise<void> {
-  if (!item.videoUrl || prefetchedVideoKeys.has(item.fileKey)) {
-    return;
-  }
-  prefetchedVideoKeys.add(item.fileKey);
-
-  const dirReady = await ensureShortsCacheDir();
-  if (genAtStart !== cacheGeneration) return;
-
-  if (dirReady) {
-    const segUri = `${SHORTS_CACHE_DIR}seg_${safeCacheHash(item.fileKey)}.part`;
-    const download = FileSystem.createDownloadResumable(item.videoUrl, segUri, {
-      headers: {
-        Range: PREFETCH_RANGE_BYTES,
-      },
-    });
-    activeDownloads.add(download);
-    try {
-      const result = await download.downloadAsync();
-      if (genAtStart !== cacheGeneration) {
-        await FileSystem.deleteAsync(segUri, { idempotent: true }).catch(() => {});
-        return;
-      }
-      if (result?.uri) {
-        cachedSegmentFiles.push(result.uri);
-        while (cachedSegmentFiles.length > MAX_CACHED_SEGMENT_FILES) {
-          const oldest = cachedSegmentFiles.shift();
-          if (oldest) {
-            await FileSystem.deleteAsync(oldest, { idempotent: true }).catch(() => {});
-          }
-        }
-      }
-    } catch {
-      await FileSystem.deleteAsync(segUri, { idempotent: true }).catch(() => {});
-    } finally {
-      activeDownloads.delete(download);
-    }
-    return;
-  }
-
-  // Fallback DNS/redirect warm-up via Range fetch if cacheDirectory is unavailable
-  const controller = new AbortController();
-  activeAbortControllers.add(controller);
-  const timer = setTimeout(() => controller.abort(), 5000);
-  try {
-    await fetch(item.videoUrl, {
-      method: 'GET',
-      headers: { Range: PREFETCH_RANGE_BYTES },
-      signal: controller.signal,
-    });
-  } catch {
-    // Swallow network errors
-  } finally {
-    clearTimeout(timer);
-    activeAbortControllers.delete(controller);
-  }
 }
 
 export async function prefetchShortSegment(item: ShortClipItem): Promise<void> {
@@ -648,9 +620,12 @@ export async function prefetchShortSegment(item: ShortClipItem): Promise<void> {
     if (genAtStart !== cacheGeneration) return;
 
     await Promise.allSettled([
-      prefetchVideoInitialChunk(item, genAtStart),
-      item.subVnUrl ? fetchAndCacheFullSubtitles(item.fileKey, 'vn', item.subVnUrl) : Promise.resolve([]),
-      item.subEnUrl ? fetchAndCacheFullSubtitles(item.fileKey, 'en', item.subEnUrl) : Promise.resolve([]),
+      item.subVnUrl
+        ? fetchAndCacheFullSubtitles(item.fileKey, 'vn', item.subVnUrl, item.localSubVnUri)
+        : Promise.resolve([]),
+      item.subEnUrl
+        ? fetchAndCacheFullSubtitles(item.fileKey, 'en', item.subEnUrl, item.localSubEnUri)
+        : Promise.resolve([]),
     ]);
   } catch {
     // Swallow prefetch errors gracefully
@@ -672,13 +647,6 @@ export async function clearShortsCache(): Promise<void> {
   }
   activeAbortControllers.clear();
 
-  // Cancel all in-flight file downloads
-  const cancelPromises: Array<Promise<unknown>> = [];
-  for (const dl of Array.from(activeDownloads)) {
-    cancelPromises.push(dl.cancelAsync().catch(() => {}));
-  }
-  activeDownloads.clear();
-
   // Drain waiting prefetch queue so pending promises settle cleanly
   while (prefetchQueue.length > 0) {
     const resume = prefetchQueue.shift();
@@ -691,10 +659,6 @@ export async function clearShortsCache(): Promise<void> {
   subtitleCueCache.clear();
   subtitleInFlight.clear();
   subtitleAvailabilityMap.clear();
-  prefetchedVideoKeys.clear();
-  cachedSegmentFiles.length = 0;
-
-  await Promise.allSettled(cancelPromises);
 
   // Delete entire shorts cache directory on disk
   if (FileSystem.cacheDirectory) {

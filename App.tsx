@@ -369,8 +369,8 @@ function RootAppContent() {
     if (!settingsLoaded) return;
     const policy = {
       enabled: settings.shortsPreloadEnabled !== false,
-      preloadCount: settings.shortsPreloadCount || 20,
-      limitGb: settings.shortsStorageLimitGb || 20,
+      preloadCount: settings.shortsPreloadCount || 10,
+      limitGb: settings.shortsStorageLimitGb || 10,
       allowCellular: Boolean(settings.shortsAllowCellular),
     };
     const timer = setTimeout(() => {

@@ -90,9 +90,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
   offlineThrottleWhileWatching: true,
   offlineDownloadNotifyEnabled: true,
   shortsPreloadEnabled: true,
-  shortsPreloadCount: 20,
-  shortsStorageLimitGb: 20,
+  shortsPreloadCount: 10,
+  shortsStorageLimitGb: 10,
   shortsAllowCellular: false,
+  shortsV2DefaultsMigrated: true,
   movieNotificationsEnabled: false,
   smartPushRemindersEnabled: true,
   v1082DefaultsMigrated: true,
@@ -248,6 +249,12 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
                 }
                 normalizedParsed.v1082DefaultsMigrated = true;
               }
+              const needsShortsV2Defaults = parsed.shortsV2DefaultsMigrated !== true;
+              if (needsShortsV2Defaults) {
+                normalizedParsed.shortsPreloadCount = 10;
+                normalizedParsed.shortsStorageLimitGb = 10;
+                normalizedParsed.shortsV2DefaultsMigrated = true;
+              }
               const merged = syncDerivedContrastFields(DEFAULT_SETTINGS, normalizedParsed);
               const rawColorMap =
                 parsed.videoColorProfiles && typeof parsed.videoColorProfiles === 'object'
@@ -310,20 +317,28 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
                 Math.min(90, Math.round(Number(merged.imageCacheAutoDeleteDays) || 14))
               );
               merged.shortsPreloadEnabled = parsed.shortsPreloadEnabled !== false;
-              const validPreloadCounts: ShortsPreloadCountOption[] = [10, 20, 30, 50];
-              const rawPreloadCount = Number(parsed.shortsPreloadCount);
+              const validPreloadCounts: ShortsPreloadCountOption[] = [5, 10, 15, 20];
+              const rawPreloadCount = Number(
+                needsShortsV2Defaults && normalizedParsed.shortsPreloadCount !== undefined
+                  ? normalizedParsed.shortsPreloadCount
+                  : parsed.shortsPreloadCount
+              );
               merged.shortsPreloadCount = validPreloadCounts.includes(
                 rawPreloadCount as ShortsPreloadCountOption
               )
                 ? (rawPreloadCount as ShortsPreloadCountOption)
-                : 20;
-              const validShortStorageGb: ShortsStorageLimitGbOption[] = [10, 20, 30, 50, 75, 100];
-              const rawShortStorage = Number(parsed.shortsStorageLimitGb);
+                : 10;
+              const validShortStorageGb: ShortsStorageLimitGbOption[] = [5, 10, 15, 20];
+              const rawShortStorage = Number(
+                needsShortsV2Defaults && normalizedParsed.shortsStorageLimitGb !== undefined
+                  ? normalizedParsed.shortsStorageLimitGb
+                  : parsed.shortsStorageLimitGb
+              );
               merged.shortsStorageLimitGb = validShortStorageGb.includes(
                 rawShortStorage as ShortsStorageLimitGbOption
               )
                 ? (rawShortStorage as ShortsStorageLimitGbOption)
-                : 20;
+                : 10;
               merged.shortsAllowCellular = Boolean(parsed.shortsAllowCellular);
               const validFaceIdTimeouts: FaceIdLockTimeoutSec[] = [-1, 0, 300, 600, 1800, 3600];
               const rawTimeout =
@@ -338,7 +353,10 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
               merged.smartPushRemindersEnabled = parsed.smartPushRemindersEnabled !== false;
               settingsRef.current = merged;
               setSettings(merged);
-              if ((needsPlayerDefaultsV2 || needsV1082Defaults) && FileSystem.documentDirectory) {
+              if (
+                (needsPlayerDefaultsV2 || needsV1082Defaults || needsShortsV2Defaults) &&
+                FileSystem.documentDirectory
+              ) {
                 FileSystem.writeAsStringAsync(SETTINGS_FILE, JSON.stringify(merged)).catch(() => {});
               }
             }

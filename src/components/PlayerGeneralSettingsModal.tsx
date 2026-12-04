@@ -1,7 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  Modal,
-  Pressable,
   ScrollView,
   StyleSheet,
   Switch,
@@ -15,7 +13,7 @@ import * as Haptics from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AppAlertInlineHost, showAppAlert } from './AppAlertModal';
 import { BouncyButton } from './BouncyButton';
-import { GlassSurface, WaterDropPopupView } from './GlassSurface';
+import { GlassSurface, LiquidPopupHost } from './GlassSurface';
 import { PlayerAudioSettingsView } from './PlayerAudioSettingsView';
 import { COLORS } from '../constants/config';
 import {
@@ -140,11 +138,10 @@ export function PlayerGeneralSettingsModal({
 
   useEffect(() => {
     if (!visible) {
-      setSubView('main');
-      setSearchQuery('');
       return;
     }
     setSubView(initialSubView);
+    setSearchQuery('');
     setClockNow(new Date());
     const iv = setInterval(() => setClockNow(new Date()), 1000);
     return () => clearInterval(iv);
@@ -435,8 +432,6 @@ export function PlayerGeneralSettingsModal({
       .filter((sec) => sec.rows.length > 0);
   }, [sections, searchQuery]);
 
-  if (!visible) return null;
-
   const cardWidth = isLandscape
     ? Math.min(620, winWidth - Math.max(36, insets.left + insets.right + 20))
     : Math.min(460, winWidth - 20);
@@ -707,71 +702,61 @@ export function PlayerGeneralSettingsModal({
   };
 
   return (
-    <Modal
+    <LiquidPopupHost
       visible={visible}
-      transparent
-      animationType="fade"
-      statusBarTranslucent
-      supportedOrientations={['portrait', 'landscape', 'landscape-left', 'landscape-right']}
-      onRequestClose={onClose}
+      onClose={onClose}
+      inline
+      from="center"
+      backdropColor="rgba(0, 0, 0, 0.42)"
+      backdropStyle={styles.backdrop}
+      alertHost={<AppAlertInlineHost active={visible} />}
     >
-      <View style={styles.backdrop}>
-        <Pressable style={StyleSheet.absoluteFill} onPress={onClose} />
+      <GlassSurface
+        variant="liquid"
+        radius={40}
+        intensity={28}
+        style={[styles.sheetCard, { width: cardWidth, height: cardHeight }]}
+      >
+        <View style={styles.inner}>
+          <View style={styles.header}>
+            {subView !== 'main' ? (
+              <BouncyButton
+                style={styles.iconCircleBtn}
+                onPress={() => {
+                  Haptics.selectionAsync();
+                  setSubView('main');
+                }}
+              >
+                <Ionicons name="chevron-back" size={19} color="#FFFFFF" />
+              </BouncyButton>
+            ) : (
+              <BouncyButton style={styles.iconCircleBtn} onPress={handleRebootConfirm}>
+                <Feather name="rotate-cw" size={16} color="#FFFFFF" />
+              </BouncyButton>
+            )}
 
-        <WaterDropPopupView visible={visible} from="center">
-          <GlassSurface
-            variant="liquid"
-            radius={40}
-            intensity={28}
-            style={[styles.sheetCard, { width: cardWidth, height: cardHeight }]}
-          >
-            <View style={styles.inner}>
-              <View style={styles.header}>
-                {subView !== 'main' ? (
-                  <BouncyButton
-                    style={styles.iconCircleBtn}
-                    onPress={() => {
-                      Haptics.selectionAsync();
-                      setSubView('main');
-                    }}
-                  >
-                    <Ionicons name="chevron-back" size={19} color="#FFFFFF" />
-                  </BouncyButton>
-                ) : (
-                  <BouncyButton style={styles.iconCircleBtn} onPress={handleRebootConfirm}>
-                    <Feather name="rotate-cw" size={16} color="#FFFFFF" />
-                  </BouncyButton>
-                )}
+            <Text style={styles.headerTitle}>{renderSubViewTitle()}</Text>
 
-                <Text style={styles.headerTitle}>{renderSubViewTitle()}</Text>
+            <BouncyButton
+              style={styles.iconCircleBtn}
+              onPress={() => {
+                Haptics.selectionAsync();
+                onClose();
+              }}
+            >
+              <Ionicons name="close" size={19} color="#FFFFFF" />
+            </BouncyButton>
+          </View>
 
-                <BouncyButton
-                  style={styles.iconCircleBtn}
-                  onPress={() => {
-                    Haptics.selectionAsync();
-                    onClose();
-                  }}
-                >
-                  <Ionicons name="close" size={19} color="#FFFFFF" />
-                </BouncyButton>
-              </View>
-
-              {renderContent()}
-            </View>
-          </GlassSurface>
-        </WaterDropPopupView>
-        <AppAlertInlineHost active={visible} />
-      </View>
-    </Modal>
+          {renderContent()}
+        </View>
+      </GlassSurface>
+    </LiquidPopupHost>
   );
 }
 
 const styles = StyleSheet.create({
   backdrop: {
-    flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.42)',
-    alignItems: 'center',
-    justifyContent: 'center',
     padding: 6,
   },
   sheetCard: {

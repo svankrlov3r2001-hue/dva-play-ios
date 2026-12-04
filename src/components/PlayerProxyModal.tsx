@@ -1,10 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  KeyboardAvoidingView,
-  Modal,
-  Platform,
-  Pressable,
   ScrollView,
   StyleSheet,
   Switch,
@@ -18,7 +14,7 @@ import * as Haptics from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AppAlertInlineHost, showAppAlert } from './AppAlertModal';
 import { BouncyButton } from './BouncyButton';
-import { GlassSurface, WaterDropPopupView } from './GlassSurface';
+import { GlassSurface, LiquidPopupHost } from './GlassSurface';
 import { COLORS } from '../constants/config';
 import { fetchProxyPresetsApi, resolveProxyPresetApi } from '../services/api';
 import {
@@ -380,8 +376,6 @@ export function PlayerProxyModal({
     }
   };
 
-  if (!visible) return null;
-
   const cardWidth = isLandscape
     ? Math.min(580, winWidth - Math.max(40, insets.left + insets.right + 20))
     : Math.min(440, winWidth - 24);
@@ -397,29 +391,23 @@ export function PlayerProxyModal({
         : 'Proxy tự cấu hình';
 
   return (
-    <Modal
+    <LiquidPopupHost
       visible={visible}
-      transparent
-      animationType="fade"
-      statusBarTranslucent
-      supportedOrientations={['portrait', 'landscape', 'landscape-left', 'landscape-right']}
-      onRequestClose={onClose}
+      onClose={onClose}
+      inline
+      from="center"
+      backdropColor="rgba(0, 0, 0, 0.36)"
+      backdropStyle={styles.backdrop}
+      avoidKeyboard
+      keyboardWrapStyle={styles.keyboardWrap}
+      alertHost={<AppAlertInlineHost active={visible} />}
     >
-      <View style={styles.backdrop}>
-        <Pressable style={StyleSheet.absoluteFill} onPress={onClose} />
-
-        <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-          style={styles.keyboardWrap}
-          pointerEvents="box-none"
-        >
-          <WaterDropPopupView visible={visible} from="center">
-            <GlassSurface
-              variant="liquid"
-              radius={40}
-              intensity={24}
-              style={[styles.sheetCard, { width: cardWidth, maxHeight: cardHeight }]}
-            >
+      <GlassSurface
+        variant="liquid"
+        radius={40}
+        intensity={24}
+        style={[styles.sheetCard, { width: cardWidth, maxHeight: cardHeight }]}
+      >
               <View style={styles.inner}>
                 {/* Header */}
                 <View style={styles.headerRow}>
@@ -829,21 +817,12 @@ export function PlayerProxyModal({
                 </ScrollView>
               </View>
             </GlassSurface>
-          </WaterDropPopupView>
-        </KeyboardAvoidingView>
-
-        <AppAlertInlineHost active={visible} />
-      </View>
-    </Modal>
+    </LiquidPopupHost>
   );
 }
 
 const styles = StyleSheet.create({
   backdrop: {
-    flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.36)',
-    alignItems: 'center',
-    justifyContent: 'center',
     padding: 12,
   },
   keyboardWrap: {
