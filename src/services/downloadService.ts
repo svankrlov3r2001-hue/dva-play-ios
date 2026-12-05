@@ -31,6 +31,7 @@ import {
 import {
   ensureDownloadNotificationPermissionOnce,
   notifyDownloadCompletedInBackground,
+  registerOfflineDownloadsSnapshotProvider,
 } from './notificationService';
 import { isNetworkError, isOnCellularNetwork, probeConnectivity } from './networkService';
 import { buildSubtitleUrls } from './subtitleService';
@@ -4112,3 +4113,5 @@ export function formatBytes(bytes: number): string {
   }
   return `${mb.toFixed(1)} MB`;
 }
+
+registerOfflineDownloadsSnapshotProvider(() => getOfflineDownloadsSnapshot());

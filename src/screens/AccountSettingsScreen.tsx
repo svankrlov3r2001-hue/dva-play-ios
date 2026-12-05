@@ -2583,25 +2583,17 @@ function configureCollapsibleLayout(expanding: boolean) {
   LayoutAnimation.configureNext(
     expanding
       ? {
-          duration: 380,
-          create: {
-            type: LayoutAnimation.Types.spring,
-            property: LayoutAnimation.Properties.opacity,
-            springDamping: 0.76,
-          },
+          duration: 980,
           update: {
             type: LayoutAnimation.Types.spring,
-            springDamping: 0.76,
+            springDamping: 0.45,
+            initialVelocity: 0.3,
           },
         }
       : {
-          duration: 240,
+          duration: 360,
           update: {
             type: LayoutAnimation.Types.easeInEaseOut,
-          },
-          delete: {
-            type: LayoutAnimation.Types.easeOut,
-            property: LayoutAnimation.Properties.opacity,
           },
         }
   );
@@ -2624,64 +2616,31 @@ function CollapsibleSettingsGroup({
   onToggle: () => void;
   children: React.ReactNode;
 }) {
-  const prevExpandedRef = useRef<boolean>(expanded);
-  const springAnim = useRef(new Animated.Value(expanded ? 1 : 0)).current;
   const chevronAnim = useRef(new Animated.Value(expanded ? 1 : 0)).current;
-
-  if (expanded && !prevExpandedRef.current) {
-    springAnim.stopAnimation();
-    springAnim.setValue(0);
-  }
-  prevExpandedRef.current = expanded;
 
   useEffect(() => {
     chevronAnim.stopAnimation();
     if (expanded) {
-      Animated.parallel([
-        Animated.spring(chevronAnim, {
-          toValue: 1,
-          stiffness: 240,
-          damping: 14,
-          mass: 0.85,
-          useNativeDriver: true,
-        }),
-        Animated.spring(springAnim, {
-          toValue: 1,
-          stiffness: 225,
-          damping: 13.5,
-          mass: 0.88,
-          useNativeDriver: true,
-        }),
-      ]).start();
+      Animated.spring(chevronAnim, {
+        toValue: 1,
+        stiffness: 170,
+        damping: 10.5,
+        mass: 1,
+        useNativeDriver: true,
+      }).start();
     } else {
       Animated.timing(chevronAnim, {
         toValue: 0,
-        duration: 210,
-        easing: Easing.out(Easing.cubic),
+        duration: 320,
+        easing: Easing.inOut(Easing.cubic),
         useNativeDriver: true,
       }).start();
     }
-  }, [expanded, chevronAnim, springAnim]);
+  }, [expanded, chevronAnim]);
 
   const chevronRotate = chevronAnim.interpolate({
     inputRange: [0, 1],
     outputRange: ['0deg', '180deg'],
-  });
-
-  const innerOpacity = springAnim.interpolate({
-    inputRange: [0, 0.35, 1],
-    outputRange: [0, 0.85, 1],
-    extrapolate: 'clamp',
-  });
-
-  const innerTranslateY = springAnim.interpolate({
-    inputRange: [0, 1],
-    outputRange: [-10, 0],
-  });
-
-  const innerScaleY = springAnim.interpolate({
-    inputRange: [0, 1],
-    outputRange: [0.94, 1],
   });
 
   return (
@@ -2714,19 +2673,17 @@ function CollapsibleSettingsGroup({
         </Animated.View>
       </BouncyButton>
 
-      {expanded ? (
-        <Animated.View
-          style={[
-            styles.collapsibleInnerWrap,
-            {
-              opacity: innerOpacity,
-              transform: [{ translateY: innerTranslateY }, { scaleY: innerScaleY }],
-            },
-          ]}
-        >
-          {children}
-        </Animated.View>
-      ) : null}
+      <View
+        pointerEvents={expanded ? 'auto' : 'none'}
+        accessibilityElementsHidden={!expanded}
+        importantForAccessibility={expanded ? 'auto' : 'no-hide-descendants'}
+        style={[
+          styles.collapsibleClipOuter,
+          expanded ? null : styles.collapsibleClipCollapsed,
+        ]}
+      >
+        <View style={styles.collapsibleInnerWrap}>{children}</View>
+      </View>
     </View>
   );
 }
@@ -2807,6 +2764,14 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     letterSpacing: -0.2,
     textAlign: 'center',
+  },
+  collapsibleClipOuter: {
+    overflow: 'hidden',
+    opacity: 1,
+  },
+  collapsibleClipCollapsed: {
+    height: 0,
+    opacity: 0,
   },
   collapsibleInnerWrap: {
     backgroundColor: 'rgba(255, 255, 255, 0.045)',

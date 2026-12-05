@@ -1,7 +1,6 @@
 import { AppState } from 'react-native';
 import { API_BASE_URL } from '../constants/config';
 import { HomeSection, MovieItem, OfflineDownloadItem } from '../types/models';
-import { getOfflineDownloadsSnapshot } from './downloadService';
 import { getCachedImageUriSync } from './imageCacheService';
 import {
   configureNativeMovieNotifications,
@@ -19,6 +18,14 @@ import {
 import { getCachedPageSync } from './pageCacheService';
 
 export const NOTIFICATIONS_API_URL = `${API_BASE_URL}/notifications.php`;
+
+let offlineDownloadsSnapshotProvider: (() => OfflineDownloadItem[]) | null = null;
+
+export function registerOfflineDownloadsSnapshotProvider(
+  provider: () => OfflineDownloadItem[]
+): void {
+  offlineDownloadsSnapshotProvider = provider;
+}
 
 export interface NotificationTapPayload {
   kind: 'download' | 'movie' | 'test' | 'update' | 'info' | 'smart_new' | 'smart_resume';
@@ -443,7 +450,13 @@ function collectResumeWatchingPool(offlineItems: OfflineDownloadItem[]): SmartRe
     upsertOnlineMovie(item);
   }
 
-  const completedOffline = (offlineItems.length > 0 ? offlineItems : getOfflineDownloadsSnapshot())
+  const fallbackOffline =
+    offlineItems.length > 0
+      ? offlineItems
+      : offlineDownloadsSnapshotProvider
+        ? offlineDownloadsSnapshotProvider()
+        : [];
+  const completedOffline = fallbackOffline
     .filter((it) => it.status === 'completed' && (it.resume_sec || 0) >= 60 && it.videos_id > 0)
     .sort((a, b) => (b.resume_updated_at || 0) - (a.resume_updated_at || 0));
 
