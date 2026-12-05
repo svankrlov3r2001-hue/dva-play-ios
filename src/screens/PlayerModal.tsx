@@ -40,9 +40,6 @@ import {
   DownloadSuggestTooltip,
   hasDismissedDownloadSuggestThisRun,
   markDownloadSuggestDismissedThisRun,
-  // [TEMP_TEST_DOWNLOAD_SUGGEST_START]
-  resetDownloadSuggestDismissedThisRun,
-  // [TEMP_TEST_DOWNLOAD_SUGGEST_END]
 } from '../components/DownloadSuggestTooltip';
 import { NativeSubtitleOverlay } from '../components/NativeSubtitleOverlay';
 import { OfflineDownloadSheet } from '../components/OfflineDownloadSheet';
@@ -944,9 +941,6 @@ function PlayerModalSession({
   const [downloadSuggestVisible, setDownloadSuggestVisible] = useState(false);
   const downloadSuggestVisibleRef = useRef(false);
   downloadSuggestVisibleRef.current = downloadSuggestVisible;
-  // [TEMP_TEST_DOWNLOAD_SUGGEST_START]
-  const [downloadSuggestTestMode, setDownloadSuggestTestMode] = useState(false);
-  // [TEMP_TEST_DOWNLOAD_SUGGEST_END]
   const [autoDownloadDelaySatisfied, setAutoDownloadDelaySatisfied] = useState(false);
   const autoDownloadDelaySatisfiedRef = useRef(false);
   autoDownloadDelaySatisfiedRef.current = autoDownloadDelaySatisfied;
@@ -4783,16 +4777,6 @@ function PlayerModalSession({
     setActiveSocialTab(tab);
   }, []);
 
-  // [TEMP_TEST_DOWNLOAD_SUGGEST_START]
-  const handleTestDownloadSuggest = useCallback(() => {
-    resetDownloadSuggestDismissedThisRun();
-    setOfflineSheetOpen(false);
-    showHudWithTimerRef.current(14000);
-    setDownloadSuggestTestMode(true);
-    setDownloadSuggestVisible(true);
-  }, []);
-  // [TEMP_TEST_DOWNLOAD_SUGGEST_END]
-
   const handleCloseSocialDock = useCallback(() => {
     activeSocialTabRef.current = null;
     setActiveSocialTab(null);
@@ -4939,7 +4923,6 @@ function PlayerModalSession({
       activeMovieWatchVideosIdRef.current = 0;
       setAutoDownloadDelaySatisfied(false);
       setDownloadSuggestVisible(false);
-      setDownloadSuggestTestMode(false);
       return;
     }
     if (activeMovieWatchVideosIdRef.current !== curVid) {
@@ -7044,7 +7027,6 @@ function PlayerModalSession({
                           markDownloadSuggestDismissedThisRun();
                           setDownloadSuggestVisible(false);
                         }
-                        setDownloadSuggestTestMode(false);
                         setOfflineSheetOpen(true);
                       }}
                     >
@@ -7150,14 +7132,8 @@ function PlayerModalSession({
 
             {!isOfflineOnlyMode ? (
               <DownloadSuggestTooltip
-                visible={
-                  downloadSuggestVisible &&
-                  (downloadSuggestTestMode || (!isDownloadedNow && !isDownloadingNow))
-                }
-                onDismiss={() => {
-                  setDownloadSuggestTestMode(false);
-                  setDownloadSuggestVisible(false);
-                }}
+                visible={downloadSuggestVisible && !isDownloadedNow && !isDownloadingNow}
+                onDismiss={() => setDownloadSuggestVisible(false)}
                 anchorRightOffset={settings.pipEnabled ? 256 : 210}
                 anchorTopOffset={64}
               />
@@ -8266,7 +8242,6 @@ function PlayerModalSession({
           currentEpisodeId={params.episodeId}
           currentServerFileKey={resolved?.server_file_key}
           episodes={effectiveEpisodes}
-          onTestDownloadSuggest={handleTestDownloadSuggest}
         />
 
         <CastModal

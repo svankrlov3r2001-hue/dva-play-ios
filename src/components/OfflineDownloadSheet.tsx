@@ -59,9 +59,6 @@ export interface OfflineDownloadSheetProps {
   currentEpisodeId?: number;
   currentServerFileKey?: string;
   episodes?: EpisodeItem[];
-  // [TEMP_TEST_DOWNLOAD_SUGGEST_START]
-  onTestDownloadSuggest?: () => void;
-  // [TEMP_TEST_DOWNLOAD_SUGGEST_END]
 }
 
 export function OfflineDownloadSheet({
@@ -78,7 +75,6 @@ export function OfflineDownloadSheet({
   currentEpisodeId,
   currentServerFileKey,
   episodes: propEpisodes,
-  onTestDownloadSuggest,
 }: OfflineDownloadSheetProps) {
   const insets = useSafeAreaInsets();
   const { width: winWidth, height: winHeight } = useWindowDimensions();
@@ -592,22 +588,6 @@ export function OfflineDownloadSheet({
           />
         </View>
       </View>
-
-      {/* [TEMP_TEST_DOWNLOAD_SUGGEST_START] */}
-      {onTestDownloadSuggest ? (
-        <BouncyButton
-          activeOpacity={0.82}
-          style={styles.tempTestSuggestBtn}
-          onPress={() => {
-            Haptics.selectionAsync();
-            onTestDownloadSuggest();
-          }}
-        >
-          <Ionicons name="bulb-outline" size={16} color="#FDE047" />
-          <Text style={styles.tempTestSuggestTxt}>[TEST] Hiện Gợi ý tải phim</Text>
-        </BouncyButton>
-      ) : null}
-      {/* [TEMP_TEST_DOWNLOAD_SUGGEST_END] */}
     </ScrollView>
   );
 
@@ -1084,23 +1064,4 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     paddingHorizontal: 10,
   },
-  // [TEMP_TEST_DOWNLOAD_SUGGEST_START]
-  tempTestSuggestBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    borderRadius: 14,
-    backgroundColor: 'rgba(250, 204, 21, 0.16)',
-    borderWidth: 1,
-    borderColor: 'rgba(250, 204, 21, 0.45)',
-  },
-  tempTestSuggestTxt: {
-    color: '#FEF08A',
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  // [TEMP_TEST_DOWNLOAD_SUGGEST_END]
 });

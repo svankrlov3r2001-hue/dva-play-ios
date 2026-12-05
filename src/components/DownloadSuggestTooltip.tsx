@@ -15,12 +15,6 @@ export function markDownloadSuggestDismissedThisRun(): void {
   dismissedInCurrentAppLaunch = true;
 }
 
-// [TEMP_TEST_DOWNLOAD_SUGGEST_START]
-export function resetDownloadSuggestDismissedThisRun(): void {
-  dismissedInCurrentAppLaunch = false;
-}
-// [TEMP_TEST_DOWNLOAD_SUGGEST_END]
-
 interface DownloadSuggestTooltipProps {
   visible: boolean;
   onDismiss: () => void;
