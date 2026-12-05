@@ -16,6 +16,7 @@ import {
   AppSettings,
   AudioPresetId,
   AudioProfile,
+  AutoDownloadDelayMinOption,
   ContrastLevelOption,
   FaceIdLockTimeoutSec,
   ShortsPreloadCountOption,
@@ -77,6 +78,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   highContrastMode: false,
   videoFillMode: 'contain',
   autoDownloadCurrentOnWatch: false,
+  autoDownloadDelayMin: 15,
   autoDownloadNextCount: 2,
   autoDownloadNextCustomized: false,
   preferOfflineWhenOnline: true,
@@ -90,10 +92,11 @@ export const DEFAULT_SETTINGS: AppSettings = {
   offlineThrottleWhileWatching: true,
   offlineDownloadNotifyEnabled: true,
   shortsPreloadEnabled: true,
-  shortsPreloadCount: 10,
+  shortsPreloadCount: 20,
   shortsStorageLimitGb: 10,
   shortsAllowCellular: false,
   shortsV2DefaultsMigrated: true,
+  shortsV3DefaultsMigrated: true,
   movieNotificationsEnabled: false,
   smartPushRemindersEnabled: true,
   v1082DefaultsMigrated: true,
@@ -251,9 +254,22 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
               }
               const needsShortsV2Defaults = parsed.shortsV2DefaultsMigrated !== true;
               if (needsShortsV2Defaults) {
-                normalizedParsed.shortsPreloadCount = 10;
+                normalizedParsed.shortsPreloadCount = 20;
                 normalizedParsed.shortsStorageLimitGb = 10;
                 normalizedParsed.shortsV2DefaultsMigrated = true;
+              }
+              const needsShortsV3Defaults = parsed.shortsV3DefaultsMigrated !== true;
+              if (needsShortsV3Defaults) {
+                if (
+                  parsed.shortsPreloadCount === undefined ||
+                  Number(parsed.shortsPreloadCount) === 10
+                ) {
+                  normalizedParsed.shortsPreloadCount = 20;
+                }
+                if (parsed.shortsStorageLimitGb === undefined) {
+                  normalizedParsed.shortsStorageLimitGb = 10;
+                }
+                normalizedParsed.shortsV3DefaultsMigrated = true;
               }
               const merged = syncDerivedContrastFields(DEFAULT_SETTINGS, normalizedParsed);
               const rawColorMap =
@@ -319,7 +335,8 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
               merged.shortsPreloadEnabled = parsed.shortsPreloadEnabled !== false;
               const validPreloadCounts: ShortsPreloadCountOption[] = [5, 10, 15, 20];
               const rawPreloadCount = Number(
-                needsShortsV2Defaults && normalizedParsed.shortsPreloadCount !== undefined
+                (needsShortsV2Defaults || needsShortsV3Defaults) &&
+                  normalizedParsed.shortsPreloadCount !== undefined
                   ? normalizedParsed.shortsPreloadCount
                   : parsed.shortsPreloadCount
               );
@@ -327,7 +344,7 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
                 rawPreloadCount as ShortsPreloadCountOption
               )
                 ? (rawPreloadCount as ShortsPreloadCountOption)
-                : 10;
+                : 20;
               const validShortStorageGb: ShortsStorageLimitGbOption[] = [5, 10, 15, 20];
               const rawShortStorage = Number(
                 needsShortsV2Defaults && normalizedParsed.shortsStorageLimitGb !== undefined
@@ -350,11 +367,20 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
                 rawTimeout !== undefined && validFaceIdTimeouts.includes(parsedTimeout)
                   ? parsedTimeout
                   : -1;
+              const validAutoDlDelays: AutoDownloadDelayMinOption[] = [0, 5, 10, 15];
+              const parsedAutoDlDelay = Number(parsed.autoDownloadDelayMin) as AutoDownloadDelayMinOption;
+              merged.autoDownloadDelayMin =
+                parsed.autoDownloadDelayMin !== undefined && validAutoDlDelays.includes(parsedAutoDlDelay)
+                  ? parsedAutoDlDelay
+                  : 15;
               merged.smartPushRemindersEnabled = parsed.smartPushRemindersEnabled !== false;
               settingsRef.current = merged;
               setSettings(merged);
               if (
-                (needsPlayerDefaultsV2 || needsV1082Defaults || needsShortsV2Defaults) &&
+                (needsPlayerDefaultsV2 ||
+                  needsV1082Defaults ||
+                  needsShortsV2Defaults ||
+                  needsShortsV3Defaults) &&
                 FileSystem.documentDirectory
               ) {
                 FileSystem.writeAsStringAsync(SETTINGS_FILE, JSON.stringify(merged)).catch(() => {});

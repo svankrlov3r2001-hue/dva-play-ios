@@ -220,7 +220,7 @@ export function showNetworkRequiredAlert(
       : [{ text: 'Đã hiểu', style: 'default' }];
     showAppAlert(
       'Cần kết nối mạng',
-      `${quotedTitle} chưa được tải sẵn để xem ngoại tuyến. Vui lòng kết nối Wi-Fi hoặc dữ liệu di động để phát trực tuyến, hoặc thưởng thức các phim đã tải trong mục Tủ phim › Ngoại tuyến.`,
+      `${quotedTitle} chưa có trong mục Xem ngoại tuyến. Vui lòng kết nối Wi-Fi hoặc dữ liệu di động để phát trực tuyến, hoặc thưởng thức các phim đã tải trong mục Tủ phim › Ngoại tuyến.`,
       buttons,
       { tone: 'warning', icon: 'cloud-offline-outline' }
     );
@@ -238,7 +238,7 @@ export function showNetworkRequiredAlert(
   }
   showAppAlert(
     'Cần kết nối mạng',
-    `Không thể tải thông tin cho ${quotedTitle} vì nội dung này chưa được lưu sẵn trong bộ nhớ đệm. Vui lòng kết nối Wi-Fi hoặc dữ liệu di động để xem chi tiết.`,
+    `Hiện chưa thể hiển thị thông tin cho ${quotedTitle} khi thiết bị đang ngoại tuyến. Vui lòng kết nối Wi-Fi hoặc dữ liệu di động để tiếp tục.`,
     [{ text: 'Đã hiểu', style: 'default' }],
     { tone: 'warning', icon: 'cloud-offline-outline' }
   );

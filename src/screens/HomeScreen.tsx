@@ -33,6 +33,7 @@ import { HomeHubSkeleton } from '../components/SkeletonLoaders';
 import { MovieCard } from '../components/MovieCard';
 import { BouncyDiffItem, useListDiffTransition } from '../components/BouncyDiffMotion';
 import { COLORS } from '../constants/config';
+import { BRAND_LOGO_SOURCE } from '../constants/brandLogoAsset';
 import { useAuth } from '../context/AuthContext';
 import {
   deleteWatchedMovieApi,
@@ -659,7 +660,8 @@ export function HomeScreen({
               style={styles.brandGroup}
             >
               <Image
-                source={require('../../assets/splash-logo.png')}
+                source={BRAND_LOGO_SOURCE}
+                fadeDuration={0}
                 style={styles.headerLogo}
                 resizeMode="contain"
               />

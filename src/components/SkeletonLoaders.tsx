@@ -838,6 +838,170 @@ export function EpisodeGridSkeleton({
   );
 }
 
+/**
+ * MaskedView Skeleton: Chat friends list rows inside the Split-Screen dock.
+ */
+export function SocialChatFriendsSkeleton({ active = true }: { active?: boolean }) {
+  return (
+    <SkeletonShimmerContainer active={active} initialWidth={240} initialHeight={320} style={styles.socialFlexFill}>
+      <View style={styles.socialColGap8}>
+        {Array.from({ length: 5 }, (_, idx) => (
+          <View key={idx} style={styles.socialFriendSkRow}>
+            <SkeletonBox width={34} height={34} radius={17} />
+            <View style={styles.socialMetaCol}>
+              <SkeletonBox width={idx % 2 === 0 ? '68%' : '54%'} height={11} radius={6} />
+              <SkeletonBox width={idx % 2 === 0 ? '84%' : '72%'} height={9} radius={5} />
+            </View>
+          </View>
+        ))}
+      </View>
+    </SkeletonShimmerContainer>
+  );
+}
+
+/**
+ * MaskedView Skeleton: 1-to-1 Chat alternating message bubbles.
+ */
+export function SocialChatMessagesSkeleton({ active = true }: { active?: boolean }) {
+  const bubbles: Array<{ mine: boolean; width: `${number}%`; height: number }> = [
+    { mine: false, width: '74%', height: 38 },
+    { mine: true, width: '64%', height: 32 },
+    { mine: false, width: '80%', height: 48 },
+    { mine: true, width: '56%', height: 30 },
+    { mine: false, width: '68%', height: 36 },
+  ];
+  return (
+    <SkeletonShimmerContainer active={active} initialWidth={240} initialHeight={280} style={styles.socialFlexFill}>
+      <View style={styles.socialColGap10}>
+        {bubbles.map((b, idx) => (
+          <View key={idx} style={b.mine ? styles.socialAlignEnd : styles.socialAlignStart}>
+            <SkeletonBox width={b.width} height={b.height} radius={14} />
+          </View>
+        ))}
+      </View>
+    </SkeletonShimmerContainer>
+  );
+}
+
+/**
+ * MaskedView Skeleton: Compact shimmer rows for GIF thumbs.
+ */
+export function SocialChatGifSkeleton({ active = true }: { active?: boolean }) {
+  return (
+    <SkeletonShimmerContainer active={active} initialWidth={220} initialHeight={56}>
+      <View style={styles.rowGap8}>
+        <SkeletonBox width={72} height={54} radius={8} />
+        <SkeletonBox width={72} height={54} radius={8} />
+        <SkeletonBox width={54} height={54} radius={8} />
+      </View>
+    </SkeletonShimmerContainer>
+  );
+}
+
+/**
+ * MaskedView Skeleton: VA AI thinking bubble.
+ */
+export function SocialVaTypingSkeleton({ active = true }: { active?: boolean }) {
+  return (
+    <SkeletonShimmerContainer active={active} initialWidth={130} initialHeight={34}>
+      <View style={styles.socialVaTypingCol}>
+        <SkeletonBox width={110} height={10} radius={5} />
+        <SkeletonBox width={74} height={10} radius={5} />
+      </View>
+    </SkeletonShimmerContainer>
+  );
+}
+
+/**
+ * MaskedView Skeleton: Compact horizontal load-more shimmer bar.
+ */
+export function SocialLoadMoreBarSkeleton({ active = true }: { active?: boolean }) {
+  return (
+    <View style={styles.socialLoadMoreWrap}>
+      <SkeletonShimmerContainer active={active} initialWidth={100} initialHeight={14}>
+        <SkeletonBox width={90} height={14} radius={7} />
+      </SkeletonShimmerContainer>
+    </View>
+  );
+}
+
+/**
+ * MaskedView Skeleton: Watch Party room header + member cards.
+ */
+export function SocialWatchPartySkeleton({ active = true }: { active?: boolean }) {
+  return (
+    <SkeletonShimmerContainer active={active} initialWidth={240} initialHeight={300} style={styles.socialFlexFill}>
+      <View style={styles.socialColGap10}>
+        <SkeletonBox width="100%" height={86} radius={20} />
+        {Array.from({ length: 2 }, (_, idx) => (
+          <View key={idx} style={styles.socialWpCardSk}>
+            <View style={styles.rowGap8}>
+              <SkeletonBox width={30} height={30} radius={15} />
+              <View style={styles.socialMetaCol}>
+                <SkeletonBox width="64%" height={11} radius={6} />
+                <SkeletonBox width="82%" height={9} radius={5} />
+              </View>
+            </View>
+            <SkeletonBox width="58%" height={9} radius={5} />
+          </View>
+        ))}
+      </View>
+    </SkeletonShimmerContainer>
+  );
+}
+
+/**
+ * MaskedView Skeleton: Moments cards inside current/history lists.
+ */
+export function SocialMomentsSkeleton({ active = true }: { active?: boolean }) {
+  return (
+    <SkeletonShimmerContainer active={active} initialWidth={240} initialHeight={260} style={styles.socialFlexFill}>
+      <View style={styles.socialColGap8}>
+        {Array.from({ length: 3 }, (_, idx) => (
+          <View key={idx} style={styles.socialMomentSkRow}>
+            <SkeletonBox width={30} height={30} radius={15} />
+            <View style={styles.socialMetaCol}>
+              <SkeletonBox width="56%" height={12} radius={6} />
+              <SkeletonBox width="78%" height={10} radius={5} />
+            </View>
+            <View style={styles.socialIconPair}>
+              <SkeletonBox width={26} height={26} radius={13} />
+              <SkeletonBox width={26} height={26} radius={13} />
+            </View>
+          </View>
+        ))}
+      </View>
+    </SkeletonShimmerContainer>
+  );
+}
+
+/**
+ * MaskedView Skeleton: Compact avatar + text rows for invite search / share picker.
+ */
+export function SocialInlineRowsSkeleton({
+  rows = 3,
+  active = true,
+}: {
+  rows?: number;
+  active?: boolean;
+}) {
+  return (
+    <SkeletonShimmerContainer active={active} initialWidth={220} initialHeight={rows * 36}>
+      <View style={styles.socialColGap8}>
+        {Array.from({ length: rows }, (_, idx) => (
+          <View key={idx} style={styles.rowGap8}>
+            <SkeletonBox width={26} height={26} radius={13} />
+            <View style={styles.socialMetaCol}>
+              <SkeletonBox width={idx % 2 === 0 ? '72%' : '58%'} height={11} radius={6} />
+            </View>
+            <SkeletonBox width={28} height={28} radius={14} />
+          </View>
+        ))}
+      </View>
+    </SkeletonShimmerContainer>
+  );
+}
+
 const styles = StyleSheet.create({
   shimmerHost: {
     position: 'relative',
@@ -1147,5 +1311,61 @@ const styles = StyleSheet.create({
     width: '100%',
     alignItems: 'flex-start',
     gap: 7,
+  },
+  socialFlexFill: {
+    flex: 1,
+    width: '100%',
+  },
+  socialColGap8: {
+    gap: 8,
+  },
+  socialColGap10: {
+    gap: 10,
+  },
+  socialFriendSkRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 9,
+    padding: 8,
+    borderRadius: 14,
+    backgroundColor: 'rgba(255,255,255,0.04)',
+  },
+  socialMetaCol: {
+    flex: 1,
+    minWidth: 0,
+    gap: 6,
+  },
+  socialAlignStart: {
+    alignItems: 'flex-start',
+  },
+  socialAlignEnd: {
+    alignItems: 'flex-end',
+  },
+  socialVaTypingCol: {
+    gap: 6,
+    paddingVertical: 2,
+  },
+  socialLoadMoreWrap: {
+    paddingVertical: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  socialWpCardSk: {
+    padding: 10,
+    borderRadius: 16,
+    backgroundColor: 'rgba(255,255,255,0.04)',
+    gap: 8,
+  },
+  socialMomentSkRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    padding: 8,
+    borderRadius: 14,
+    backgroundColor: 'rgba(255,255,255,0.04)',
+  },
+  socialIconPair: {
+    flexDirection: 'row',
+    gap: 4,
   },
 });

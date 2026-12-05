@@ -4,7 +4,7 @@ import {
   Animated,
   Easing,
   Image,
-  LayoutAnimation,
+  LayoutChangeEvent,
   Linking,
   ScrollView,
   StyleProp,
@@ -175,6 +175,13 @@ const IMAGE_CACHE_DAY_OPTIONS: { days: number; label: string }[] = [
   { days: 7, label: '7 ngày' },
   { days: 14, label: '14 ngày' },
   { days: 30, label: '1 tháng' },
+];
+
+const AUTO_DOWNLOAD_DELAY_OPTIONS: { min: 0 | 5 | 10 | 15; label: string }[] = [
+  { min: 0, label: 'Tức thì' },
+  { min: 5, label: 'Sau 5 phút' },
+  { min: 10, label: 'Sau 10 phút' },
+  { min: 15, label: 'Sau 15 phút' },
 ];
 
 const THREAD_COUNT_OPTIONS = [1, 2, 3, 4, 5, 6];
@@ -1360,14 +1367,58 @@ export function AccountSettingsScreen({
           </View>
 
           <View style={styles.insetDivider} />
-          <IosSwitchRow
-            icon="download"
-            badgeColor="#0EA5E9"
-            label="Tự động tải tập đang xem"
-            desc="Lưu tập đang phát để xem lại không cần mạng"
-            value={settings.autoDownloadCurrentOnWatch}
-            onChange={(v) => void updateSetting('autoDownloadCurrentOnWatch', v)}
-          />
+          <View style={styles.groupedColumnRow}>
+            <View style={styles.switchRowInner}>
+              <View style={[styles.iosBadge, { backgroundColor: '#0EA5E9' }]}>
+                <Ionicons name="download" size={15} color="#FFFFFF" />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.settingLabel}>Tự động tải tập đang xem</Text>
+                <Text style={styles.settingDesc}>
+                  {!settings.autoDownloadCurrentOnWatch
+                    ? 'Lưu tập đang phát để xem lại không cần mạng'
+                    : (settings.autoDownloadDelayMin ?? 15) === 0
+                      ? 'Hệ thống sẽ tự động tải tập đang xem ngay khi mở'
+                      : `Hệ thống sẽ tự động tải tập đang xem sau ${settings.autoDownloadDelayMin ?? 15} phút`}
+                </Text>
+              </View>
+              <Switch
+                value={settings.autoDownloadCurrentOnWatch}
+                onValueChange={(v) => {
+                  Haptics.selectionAsync();
+                  void updateSetting('autoDownloadCurrentOnWatch', v);
+                }}
+                trackColor={{ false: 'rgba(255,255,255,0.2)', true: COLORS.accent }}
+                thumbColor="#FFFFFF"
+              />
+            </View>
+            {settings.autoDownloadCurrentOnWatch ? (
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.horizontalChipsScroll}
+              >
+                {AUTO_DOWNLOAD_DELAY_OPTIONS.map((opt) => {
+                  const active = (settings.autoDownloadDelayMin ?? 15) === opt.min;
+                  return (
+                    <BouncyButton
+                      key={opt.min}
+                      activeOpacity={0.78}
+                      style={[styles.chipPill, active && styles.chipPillActive]}
+                      onPress={() => {
+                        Haptics.selectionAsync();
+                        void updateSetting('autoDownloadDelayMin', opt.min);
+                      }}
+                    >
+                      <Text style={[styles.chipPillTxt, active && styles.chipPillTxtActive]}>
+                        {opt.label}
+                      </Text>
+                    </BouncyButton>
+                  );
+                })}
+              </ScrollView>
+            ) : null}
+          </View>
 
           <View style={styles.insetDivider} />
           <View style={styles.switchRow}>
@@ -2583,28 +2634,6 @@ export function AccountSettingsScreen({
   );
 }
 
-function triggerGentleSiblingLayout(expanding: boolean) {
-  LayoutAnimation.configureNext(
-    expanding
-      ? {
-          duration: 620,
-          update: {
-            type: LayoutAnimation.Types.spring,
-            springDamping: 0.68,
-            initialVelocity: 0.15,
-          },
-        }
-      : {
-          duration: 480,
-          update: {
-            type: LayoutAnimation.Types.spring,
-            springDamping: 0.76,
-            initialVelocity: 0.1,
-          },
-        }
-  );
-}
-
 function LiquidCollapsiblePanel({
   expanded,
   innerStyle,
@@ -2617,126 +2646,141 @@ function LiquidCollapsiblePanel({
   children: React.ReactNode;
 }) {
   const [rendered, setRendered] = useState<boolean>(expanded);
-  const opacity = useRef(new Animated.Value(expanded ? 1 : 0)).current;
-  const scaleX = useRef(new Animated.Value(expanded ? 1 : 0.9)).current;
-  const scaleY = useRef(new Animated.Value(expanded ? 1 : 0.9)).current;
+  const [settledOpen, setSettledOpen] = useState<boolean>(expanded);
+  const [measuredHeight, setMeasuredHeight] = useState<number>(0);
+
+  const progress = useRef(new Animated.Value(expanded ? 1 : 0)).current;
+  const contentHeightRef = useRef<number>(0);
   const expandedRef = useRef<boolean>(expanded);
-  const prevExpandedRef = useRef<boolean>(expanded);
-  const bounceAnimRef = useRef<Animated.CompositeAnimation | null>(null);
+  const animStateRef = useRef<
+    'closed' | 'pending_open' | 'animating_open' | 'open' | 'animating_close'
+  >(expanded ? 'open' : 'closed');
+  const activeAnimRef = useRef<Animated.CompositeAnimation | null>(null);
+  const pendingExpandRafRef = useRef<number | null>(null);
+  const pendingCollapseRafRef = useRef<number | null>(null);
 
   expandedRef.current = expanded;
 
-  const stopAnim = useCallback(() => {
-    if (bounceAnimRef.current) {
-      bounceAnimRef.current.stop();
-      bounceAnimRef.current = null;
+  const clearPendingRafs = useCallback(() => {
+    if (pendingExpandRafRef.current !== null) {
+      cancelAnimationFrame(pendingExpandRafRef.current);
+      pendingExpandRafRef.current = null;
     }
-    opacity.stopAnimation();
-    scaleX.stopAnimation();
-    scaleY.stopAnimation();
-  }, [opacity, scaleX, scaleY]);
+    if (pendingCollapseRafRef.current !== null) {
+      cancelAnimationFrame(pendingCollapseRafRef.current);
+      pendingCollapseRafRef.current = null;
+    }
+  }, []);
+
+  const stopAnim = useCallback(() => {
+    clearPendingRafs();
+    if (activeAnimRef.current) {
+      activeAnimRef.current.stop();
+      activeAnimRef.current = null;
+    }
+    progress.stopAnimation();
+  }, [clearPendingRafs, progress]);
+
+  const startExpandFromHeight = useCallback(() => {
+    if (activeAnimRef.current) {
+      activeAnimRef.current.stop();
+      activeAnimRef.current = null;
+    }
+    progress.stopAnimation();
+    setSettledOpen(false);
+    animStateRef.current = 'animating_open';
+    const anim = Animated.timing(progress, {
+      toValue: 1,
+      duration: 680,
+      easing: Easing.bezier(0.22, 0.85, 0.32, 1),
+      useNativeDriver: false,
+    });
+    activeAnimRef.current = anim;
+    anim.start(({ finished }) => {
+      activeAnimRef.current = null;
+      if (finished && expandedRef.current) {
+        animStateRef.current = 'open';
+        setSettledOpen(true);
+      }
+    });
+  }, [progress]);
+
+  const startCollapse = useCallback(() => {
+    if (activeAnimRef.current) {
+      activeAnimRef.current.stop();
+      activeAnimRef.current = null;
+    }
+    progress.stopAnimation();
+    animStateRef.current = 'animating_close';
+    const anim = Animated.timing(progress, {
+      toValue: 0,
+      duration: 520,
+      easing: Easing.inOut(Easing.cubic),
+      useNativeDriver: false,
+    });
+    activeAnimRef.current = anim;
+    anim.start(({ finished }) => {
+      activeAnimRef.current = null;
+      if (finished && !expandedRef.current) {
+        animStateRef.current = 'closed';
+        setRendered(false);
+      }
+    });
+  }, [progress]);
 
   useEffect(() => {
-    if (prevExpandedRef.current === expanded) return;
-    prevExpandedRef.current = expanded;
-    stopAnim();
-
     if (expanded) {
-      triggerGentleSiblingLayout(true);
+      if (
+        animStateRef.current === 'open' ||
+        animStateRef.current === 'animating_open' ||
+        animStateRef.current === 'pending_open'
+      ) {
+        return;
+      }
+      const wasClosed = animStateRef.current === 'closed';
+      stopAnim();
+      if (wasClosed) {
+        progress.setValue(0);
+      }
       setRendered(true);
-      opacity.setValue(0);
-      scaleX.setValue(0.86);
-      scaleY.setValue(0.84);
-
-      const enterAnim = Animated.parallel([
-        Animated.timing(opacity, {
-          toValue: 1,
-          duration: 360,
-          easing: Easing.out(Easing.cubic),
-          useNativeDriver: true,
-        }),
-        Animated.sequence([
-          Animated.timing(scaleX, {
-            toValue: 1.028,
-            duration: 320,
-            easing: Easing.bezier(0.34, 1.56, 0.64, 1),
-            useNativeDriver: true,
-          }),
-          Animated.spring(scaleX, {
-            toValue: 1,
-            stiffness: 88,
-            damping: 6.4,
-            mass: 1.25,
-            useNativeDriver: true,
-          }),
-        ]),
-        Animated.sequence([
-          Animated.timing(scaleY, {
-            toValue: 1.03,
-            duration: 320,
-            easing: Easing.bezier(0.34, 1.56, 0.64, 1),
-            useNativeDriver: true,
-          }),
-          Animated.spring(scaleY, {
-            toValue: 1,
-            stiffness: 80,
-            damping: 6.0,
-            mass: 1.3,
-            useNativeDriver: true,
-          }),
-        ]),
-      ]);
-      bounceAnimRef.current = enterAnim;
-      enterAnim.start();
-    } else {
-      const exitAnim = Animated.parallel([
-        Animated.sequence([
-          Animated.delay(60),
-          Animated.timing(opacity, {
-            toValue: 0,
-            duration: 260,
-            easing: Easing.inOut(Easing.cubic),
-            useNativeDriver: true,
-          }),
-        ]),
-        Animated.sequence([
-          Animated.timing(scaleX, {
-            toValue: 1.016,
-            duration: 95,
-            easing: Easing.out(Easing.quad),
-            useNativeDriver: true,
-          }),
-          Animated.timing(scaleX, {
-            toValue: 0.88,
-            duration: 225,
-            easing: Easing.inOut(Easing.cubic),
-            useNativeDriver: true,
-          }),
-        ]),
-        Animated.sequence([
-          Animated.timing(scaleY, {
-            toValue: 1.018,
-            duration: 95,
-            easing: Easing.out(Easing.quad),
-            useNativeDriver: true,
-          }),
-          Animated.timing(scaleY, {
-            toValue: 0.86,
-            duration: 225,
-            easing: Easing.inOut(Easing.cubic),
-            useNativeDriver: true,
-          }),
-        ]),
-      ]);
-      bounceAnimRef.current = exitAnim;
-      exitAnim.start(({ finished }) => {
-        if (finished && !expandedRef.current) {
-          triggerGentleSiblingLayout(false);
-          setRendered(false);
-        }
-      });
+      setSettledOpen(false);
+      animStateRef.current = 'pending_open';
+      return;
     }
-  }, [expanded, stopAnim, opacity, scaleX, scaleY]);
+
+    if (animStateRef.current === 'closed' || animStateRef.current === 'animating_close') {
+      return;
+    }
+    stopAnim();
+    setSettledOpen(false);
+    animStateRef.current = 'animating_close';
+    pendingCollapseRafRef.current = requestAnimationFrame(() => {
+      pendingCollapseRafRef.current = null;
+      if (!expandedRef.current) {
+        startCollapse();
+      }
+    });
+  }, [expanded, progress, startCollapse, stopAnim]);
+
+  useEffect(() => {
+    if (
+      !rendered ||
+      !expanded ||
+      measuredHeight <= 0 ||
+      animStateRef.current !== 'pending_open'
+    ) {
+      return;
+    }
+    if (pendingExpandRafRef.current !== null) {
+      cancelAnimationFrame(pendingExpandRafRef.current);
+    }
+    pendingExpandRafRef.current = requestAnimationFrame(() => {
+      pendingExpandRafRef.current = null;
+      if (expandedRef.current && animStateRef.current === 'pending_open') {
+        startExpandFromHeight();
+      }
+    });
+  }, [rendered, expanded, measuredHeight, startExpandFromHeight]);
 
   useEffect(() => {
     return () => {
@@ -2744,22 +2788,68 @@ function LiquidCollapsiblePanel({
     };
   }, [stopAnim]);
 
+  const handleMeasureLayout = useCallback((e: LayoutChangeEvent) => {
+    const h = Math.ceil(e.nativeEvent.layout.height);
+    if (h <= 0) return;
+    if (Math.abs(h - contentHeightRef.current) > 1) {
+      contentHeightRef.current = h;
+      setMeasuredHeight(h);
+    }
+  }, []);
+
   if (!rendered) {
     return null;
   }
+
+  const isSettledOpen = settledOpen && expanded;
+  const animatedHeight = progress.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0, Math.max(1, measuredHeight)],
+  });
+  const contentOpacity = progress.interpolate({
+    inputRange: [0, 0.18, 1],
+    outputRange: [0.35, 0.88, 1],
+  });
+  const curtainOpacity = progress.interpolate({
+    inputRange: [0, 0.08, 0.82, 1],
+    outputRange: [0, 1, 0.9, 0],
+  });
 
   return (
     <Animated.View
       pointerEvents={expanded ? 'auto' : 'none'}
       style={[
-        innerStyle,
-        {
-          opacity,
-          transform: [{ scaleX }, { scaleY }],
-        },
+        styles.collapsibleRevealClip,
+        isSettledOpen ? null : { height: animatedHeight },
       ]}
     >
-      {children}
+      <Animated.View
+        onLayout={handleMeasureLayout}
+        style={[
+          !isSettledOpen && styles.collapsibleInnerAbsolute,
+          innerStyle,
+          { opacity: contentOpacity },
+        ]}
+      >
+        {children}
+      </Animated.View>
+
+      {!isSettledOpen ? (
+        <Animated.View
+          pointerEvents="none"
+          style={[styles.collapsibleBottomCurtain, { opacity: curtainOpacity }]}
+        >
+          <LinearGradient
+            colors={[
+              'rgba(10, 12, 18, 0)',
+              'rgba(10, 12, 18, 0.56)',
+              'rgba(10, 12, 18, 0.94)',
+            ]}
+            locations={[0, 0.48, 1]}
+            style={StyleSheet.absoluteFill}
+          />
+        </Animated.View>
+      ) : null}
     </Animated.View>
   );
 }
@@ -2786,17 +2876,16 @@ function CollapsibleSettingsGroup({
   useEffect(() => {
     chevronAnim.stopAnimation();
     if (expanded) {
-      Animated.spring(chevronAnim, {
+      Animated.timing(chevronAnim, {
         toValue: 1,
-        stiffness: 90,
-        damping: 7.2,
-        mass: 1.2,
+        duration: 560,
+        easing: Easing.out(Easing.cubic),
         useNativeDriver: true,
       }).start();
     } else {
       Animated.timing(chevronAnim, {
         toValue: 0,
-        duration: 480,
+        duration: 460,
         easing: Easing.inOut(Easing.cubic),
         useNativeDriver: true,
       }).start();
@@ -2920,6 +3009,23 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     letterSpacing: -0.2,
     textAlign: 'center',
+  },
+  collapsibleRevealClip: {
+    position: 'relative',
+    overflow: 'hidden',
+  },
+  collapsibleInnerAbsolute: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+  },
+  collapsibleBottomCurtain: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    height: 76,
   },
   collapsibleInnerPad: {
     overflow: 'visible',

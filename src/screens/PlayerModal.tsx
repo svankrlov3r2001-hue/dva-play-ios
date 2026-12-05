@@ -36,6 +36,14 @@ import {
   JwSubtitleIcon,
   WaterDropPopupView,
 } from '../components/GlassSurface';
+import {
+  DownloadSuggestTooltip,
+  hasDismissedDownloadSuggestThisRun,
+  markDownloadSuggestDismissedThisRun,
+  // [TEMP_TEST_DOWNLOAD_SUGGEST_START]
+  resetDownloadSuggestDismissedThisRun,
+  // [TEMP_TEST_DOWNLOAD_SUGGEST_END]
+} from '../components/DownloadSuggestTooltip';
 import { NativeSubtitleOverlay } from '../components/NativeSubtitleOverlay';
 import { OfflineDownloadSheet } from '../components/OfflineDownloadSheet';
 import { PlayerEpisodeListModal } from '../components/PlayerEpisodeListModal';
@@ -60,10 +68,22 @@ import {
   WaterDropToastIcon,
   WaterDropToastPayload,
 } from '../components/WaterDropToastBanner';
+import { PlayerSocialSideDock } from '../components/PlayerSocialSideDock';
+import { ChatDockTab } from '../components/social/ChatDockTab';
+import {
+  ChatImageViewerModal,
+  ChatImageViewerState,
+} from '../components/social/ChatMediaOverlay';
+import { MomentsDockTab } from '../components/social/MomentsDockTab';
+import { WatchPartyDockTab } from '../components/social/WatchPartyDockTab';
+import { WatchPartyModals } from '../components/social/WatchPartyModals';
+import { useWatchPartySync } from '../hooks/useWatchPartySync';
 import { CastModal, CastMoviePayload } from './CastModal';
 import { COLORS, MAX_AUTO_DOWNLOAD_NEXT_COUNT } from '../constants/config';
 import { setFaceIdPipBypass, useAuth } from '../context/AuthContext';
 import { useSettings } from '../context/SettingsContext';
+import { fetchSocialPingApi, markChatNotifiedApi } from '../services/socialService';
+import { SocialTabKey, WatchPartyInvite } from '../types/social';
 import {
   getPlayerServerPrefSync,
   getPlayerStreamMetaSync,
@@ -185,6 +205,7 @@ interface PlayerModalProps {
   stopPipRef?: React.MutableRefObject<(() => void) | null>;
   onClose: () => void;
   onSwitchEpisode?: (ep: EpisodeItem, epIndex: number) => void;
+  onSwitchStreamCode?: (streamCode: string, targetTimeSec?: number) => Promise<void>;
   onSwitchOfflineItem?: (item: OfflineDownloadItem) => void;
   onEnterOfflineMode?: () => void;
   onWatchProgressSaved?: () => void;
@@ -648,6 +669,7 @@ function PlayerModalSession({
   stopPipRef,
   onClose,
   onSwitchEpisode,
+  onSwitchStreamCode,
   onSwitchOfflineItem,
   onEnterOfflineMode,
   onWatchProgressSaved,
@@ -895,6 +917,44 @@ function PlayerModalSession({
     gainBoostDb: 0,
   });
   const [offlineSheetOpen, setOfflineSheetOpen] = useState(false);
+  const [activeSocialTab, setActiveSocialTab] = useState<SocialTabKey | null>(null);
+  const activeSocialTabRef = useRef<SocialTabKey | null>(null);
+  activeSocialTabRef.current = activeSocialTab;
+  const splitProgress = useRef(new Animated.Value(0)).current;
+  const [chatUnreadCount, setChatUnreadCount] = useState(0);
+  const [chatImageViewer, setChatImageViewer] = useState<ChatImageViewerState | null>(null);
+  const chatImageReplyRef = useRef<((msgId: number | undefined, text: string) => Promise<void>) | undefined>(undefined);
+  const [pendingWatchPartyInvite, setPendingWatchPartyInvite] = useState<WatchPartyInvite | null>(null);
+  const [watchPartyActiveRoomId, setWatchPartyActiveRoomId] = useState(0);
+  const watchPartyActiveRoomIdRef = useRef(0);
+  watchPartyActiveRoomIdRef.current = watchPartyActiveRoomId;
+  const wpNotifyActionRef = useRef<(() => void) | null>(null);
+  const [wpSleepTimerOpen, setWpSleepTimerOpen] = useState(false);
+  const [wpServerModalTarget, setWpServerModalTarget] = useState<{
+    memberId: number;
+    memberName: string;
+  } | null>(null);
+  const [wpSleepCheckSetupTarget, setWpSleepCheckSetupTarget] = useState<{
+    targetId: number | 'all';
+    targetName: string;
+  } | null>(null);
+  const [wpInvitePopup, setWpInvitePopup] = useState<WatchPartyInvite | null>(null);
+  const lastNotifiedChatMsgIdRef = useRef(0);
+  const lastPromptedInviteIdRef = useRef(0);
+  const [downloadSuggestVisible, setDownloadSuggestVisible] = useState(false);
+  const downloadSuggestVisibleRef = useRef(false);
+  downloadSuggestVisibleRef.current = downloadSuggestVisible;
+  // [TEMP_TEST_DOWNLOAD_SUGGEST_START]
+  const [downloadSuggestTestMode, setDownloadSuggestTestMode] = useState(false);
+  // [TEMP_TEST_DOWNLOAD_SUGGEST_END]
+  const [autoDownloadDelaySatisfied, setAutoDownloadDelaySatisfied] = useState(false);
+  const autoDownloadDelaySatisfiedRef = useRef(false);
+  autoDownloadDelaySatisfiedRef.current = autoDownloadDelaySatisfied;
+  const activeMovieWatchSecRef = useRef(0);
+  const activeMovieWatchVideosIdRef = useRef<number>(0);
+  const confirmedAutoDownloadVideosRef = useRef<Set<number>>(new Set());
+  const isDownloadedNowRef = useRef(false);
+  const isDownloadingNowRef = useRef(false);
   const [castPopupOpen, setCastPopupOpen] = useState(false);
   const [infoPanel, setInfoPanel] = useState<PlayerPanelType>(null);
 
@@ -1024,6 +1084,8 @@ function PlayerModalSession({
   onEnterOfflineModeRef.current = onEnterOfflineMode;
   const onWatchProgressSavedRef = useRef(onWatchProgressSaved);
   onWatchProgressSavedRef.current = onWatchProgressSaved;
+  const onSwitchStreamCodeRef = useRef(onSwitchStreamCode);
+  onSwitchStreamCodeRef.current = onSwitchStreamCode;
   const handleActivePlayerErrorRef = useRef<() => Promise<void>>(async () => {});
 
   const isOfflineOnlyMode = Boolean(params?.offlineOnlyMode);
@@ -1116,6 +1178,8 @@ function PlayerModalSession({
     },
     [scheduleHudAutoHide]
   );
+  const showHudWithTimerRef = useRef(showHudWithTimer);
+  showHudWithTimerRef.current = showHudWithTimer;
 
   const clearPipRestoreTimer = useCallback(() => {
     if (pipRestoreTimerRef.current) {
@@ -4671,6 +4735,259 @@ function PlayerModalSession({
     resetPlayerStateCleanly,
   ]);
 
+  // Reset split-screen dock when player closes
+  useEffect(() => {
+    if (!visible) {
+      setActiveSocialTab(null);
+    }
+  }, [visible]);
+
+  const isDockShown =
+    visible &&
+    activeSocialTab !== null &&
+    !isInPip &&
+    !screenLocked &&
+    !isOfflineOnlyMode;
+
+  useEffect(() => {
+    Animated.spring(splitProgress, {
+      toValue: isDockShown ? 1 : 0,
+      stiffness: 210,
+      damping: 16.5,
+      mass: 0.92,
+      useNativeDriver: true,
+    }).start();
+  }, [isDockShown, splitProgress]);
+
+  const handleToggleSocialTab = useCallback(
+    (tab: SocialTabKey) => {
+      Haptics.selectionAsync();
+      userInteractedHudRef.current = true;
+      const next = activeSocialTabRef.current === tab ? null : tab;
+      activeSocialTabRef.current = next;
+      setActiveSocialTab(next);
+      if (next !== null) {
+        clearHudTimer();
+        setHudVisible(false);
+        setSpeedMenuOpen(false);
+        setMoreMenuOpen(false);
+      } else {
+        showHudWithTimerRef.current();
+      }
+    },
+    [clearHudTimer]
+  );
+
+  const handleSelectSocialTab = useCallback((tab: SocialTabKey) => {
+    activeSocialTabRef.current = tab;
+    setActiveSocialTab(tab);
+  }, []);
+
+  // [TEMP_TEST_DOWNLOAD_SUGGEST_START]
+  const handleTestDownloadSuggest = useCallback(() => {
+    resetDownloadSuggestDismissedThisRun();
+    setOfflineSheetOpen(false);
+    showHudWithTimerRef.current(14000);
+    setDownloadSuggestTestMode(true);
+    setDownloadSuggestVisible(true);
+  }, []);
+  // [TEMP_TEST_DOWNLOAD_SUGGEST_END]
+
+  const handleCloseSocialDock = useCallback(() => {
+    activeSocialTabRef.current = null;
+    setActiveSocialTab(null);
+    showHudWithTimerRef.current();
+  }, []);
+
+  const handleClearChatUnread = useCallback(() => {
+    setChatUnreadCount(0);
+  }, []);
+
+  const handleOpenChatImageViewer = useCallback(
+    (
+      viewer: ChatImageViewerState,
+      replyCb: (msgId: number | undefined, text: string) => Promise<void>
+    ) => {
+      chatImageReplyRef.current = replyCb;
+      setChatImageViewer(viewer);
+    },
+    []
+  );
+
+  const handleOpenWpSleepTimer = useCallback(() => {
+    setWpSleepTimerOpen(true);
+  }, []);
+
+  const handleOpenWpServerModal = useCallback((memberId: number, memberName: string) => {
+    setWpServerModalTarget({ memberId, memberName });
+  }, []);
+
+  const handleOpenWpSleepCheckSetup = useCallback(
+    (targetId: number | 'all', targetName: string) => {
+      setWpSleepCheckSetupTarget({ targetId, targetName });
+    },
+    []
+  );
+
+  const handleJumpToMoment = useCallback(
+    async (streamCode: string, timeSec: number) => {
+      const targetCode = String(streamCode || '').trim();
+      const safeSec = Math.max(0, Number(timeSec) || 0);
+      if (!targetCode) return;
+
+      if (targetCode === activeStreamCodeRef.current) {
+        try {
+          const p = getActivePlayer();
+          p.currentTime = safeSec;
+          p.play();
+          setCurrentTime(safeSec);
+          currentTimeRef.current = safeSec;
+          userExplicitlyPausedRef.current = false;
+          setIsPlaying(true);
+          showToast('Đã chuyển tới khoảnh khắc', undefined, 'success', {
+            family: 'ionicons',
+            name: 'sparkles',
+            color: '#FBBF24',
+          });
+        } catch {}
+        return;
+      }
+
+      initialResumeUsedForCodeRef.current = '';
+      await persistCurrentProgress(true);
+      await onSwitchStreamCodeRef.current?.(targetCode, safeSec);
+    },
+    [getActivePlayer, persistCurrentProgress, showToast]
+  );
+
+  // Single ultra-lightweight background ping API (runs only after first frame ready + 4s delay)
+  useEffect(() => {
+    if (!visible || !firstFrameReady || isOfflineOnlyMode) return;
+    let active = true;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+    let startDelayTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const runPing = async () => {
+      if (!active || AppState.currentState !== 'active') return;
+      try {
+        const skipWp = watchPartyActiveRoomIdRef.current > 0;
+        const res = await fetchSocialPingApi({ skipWatchParty: skipWp });
+        if (!active || !res?.success) return;
+        setChatUnreadCount(Math.max(0, Number(res.chat_unread_count || 0)));
+        if (!skipWp) {
+          if (typeof res.active_room_id === 'number') {
+            setWatchPartyActiveRoomId(res.active_room_id);
+          }
+          if (res.pending_invite && res.pending_invite.id) {
+            setPendingWatchPartyInvite(res.pending_invite);
+            if (lastPromptedInviteIdRef.current !== res.pending_invite.id && activeSocialTabRef.current !== 'watch_party') {
+              lastPromptedInviteIdRef.current = res.pending_invite.id;
+              setWpInvitePopup(res.pending_invite);
+            }
+          } else {
+            setPendingWatchPartyInvite(null);
+          }
+        }
+
+        const latest = res.latest_chat_message;
+        if (
+          latest &&
+          latest.id > 0 &&
+          latest.id !== lastNotifiedChatMsgIdRef.current &&
+          activeSocialTabRef.current !== 'chat'
+        ) {
+          lastNotifiedChatMsgIdRef.current = latest.id;
+          let preview = latest.content || 'Tin nhắn mới';
+          if (preview.startsWith('[VOICE]')) preview = 'Đã gửi tin nhắn thoại';
+          else if (preview.includes('[IMAGE]')) preview = 'Đã gửi hình ảnh';
+          else if (preview.startsWith('{') && preview.includes('moment_share')) preview = 'Đã chia sẻ một khoảnh khắc';
+          else if (preview.length > 70) preview = `${preview.slice(0, 67)}...`;
+          showToast(
+            latest.sender_name || 'Tin nhắn mới',
+            preview,
+            'info',
+            { family: 'ionicons', name: 'chatbubble-ellipses', color: '#60A5FA' },
+            4
+          );
+          void markChatNotifiedApi(latest.id).catch(() => {});
+        }
+      } catch {}
+    };
+
+    startDelayTimer = setTimeout(() => {
+      if (!active) return;
+      void runPing();
+      pollTimer = setInterval(() => {
+        if (activeSocialTabRef.current !== 'chat') {
+          void runPing();
+        }
+      }, 12000);
+    }, 4000);
+
+    return () => {
+      active = false;
+      if (startDelayTimer) clearTimeout(startDelayTimer);
+      if (pollTimer) clearInterval(pollTimer);
+    };
+  }, [visible, firstFrameReady, isOfflineOnlyMode, showToast]);
+
+  // Reset real watch timer whenever player closes or switches to a different movie
+  useEffect(() => {
+    const curVid = params?.videosId || 0;
+    if (!visible || !curVid) {
+      activeMovieWatchSecRef.current = 0;
+      activeMovieWatchVideosIdRef.current = 0;
+      setAutoDownloadDelaySatisfied(false);
+      setDownloadSuggestVisible(false);
+      setDownloadSuggestTestMode(false);
+      return;
+    }
+    if (activeMovieWatchVideosIdRef.current !== curVid) {
+      activeMovieWatchVideosIdRef.current = curVid;
+      activeMovieWatchSecRef.current = 0;
+      setAutoDownloadDelaySatisfied(confirmedAutoDownloadVideosRef.current.has(curVid));
+    }
+  }, [visible, params?.videosId]);
+
+  // Real playback watch timer (only ticks while video is actively playing & not buffering)
+  useEffect(() => {
+    if (!visible || isOfflineOnlyMode || !params?.videosId || !isPlaying || isBuffering) return;
+    const vid = params.videosId;
+    const iv = setInterval(() => {
+      if (activeMovieWatchVideosIdRef.current !== vid) {
+        activeMovieWatchVideosIdRef.current = vid;
+        activeMovieWatchSecRef.current = 0;
+      }
+      activeMovieWatchSecRef.current += 1;
+      const watchedSec = activeMovieWatchSecRef.current;
+
+      const curSettings = settingsRef.current;
+      const delaySec = Math.max(0, (curSettings.autoDownloadDelayMin ?? 15) * 60);
+      if (
+        curSettings.autoDownloadCurrentOnWatch &&
+        delaySec > 0 &&
+        watchedSec >= delaySec &&
+        !autoDownloadDelaySatisfiedRef.current
+      ) {
+        confirmedAutoDownloadVideosRef.current.add(vid);
+        setAutoDownloadDelaySatisfied(true);
+      }
+
+      if (
+        !curSettings.autoDownloadCurrentOnWatch &&
+        watchedSec >= 600 &&
+        !downloadSuggestVisibleRef.current &&
+        !hasDismissedDownloadSuggestThisRun() &&
+        !isDownloadedNowRef.current &&
+        !isDownloadingNowRef.current
+      ) {
+        setDownloadSuggestVisible(true);
+        showHudWithTimerRef.current(14000);
+      }
+    }, 1000);
+    return () => clearInterval(iv);
+  }, [visible, isOfflineOnlyMode, params?.videosId, isPlaying, isBuffering]);
+
   // Auto-download current / next episodes when enabled in settings
   // Strictly gated: next episodes never download until current episode finishes (Item 4)
   useEffect(() => {
@@ -4685,6 +5002,16 @@ function PlayerModalSession({
       return;
     }
     const wantCurrent = settings.autoDownloadCurrentOnWatch;
+    const delayMin = settings.autoDownloadDelayMin ?? 15;
+    const hasAnyCompletedForMovie = offlineItems.some(
+      (i) => i.videos_id === params.videosId && i.status === 'completed'
+    );
+    const delaySatisfiedForCurrent =
+      delayMin === 0 ||
+      hasAnyCompletedForMovie ||
+      confirmedAutoDownloadVideosRef.current.has(params.videosId) ||
+      autoDownloadDelaySatisfied;
+    const canStartAutoCurrent = wantCurrent && delaySatisfiedForCurrent;
     const rawNextCount = Math.max(
       0,
       Math.min(MAX_AUTO_DOWNLOAD_NEXT_COUNT, settings.autoDownloadNextCount ?? 2)
@@ -4717,7 +5044,7 @@ function PlayerModalSession({
     );
     const currentDlState = isCurrentCompleted ? 'done' : isCurrentActive ? 'active' : 'none';
 
-    const sig = `${params.videosId}|${activeStreamCode}|${wantCurrent ? 1 : 0}|${nextCount}|${trustedEpisodes.length}|${currentDlState}`;
+    const sig = `${params.videosId}|${activeStreamCode}|${wantCurrent ? 1 : 0}|${canStartAutoCurrent ? 1 : 0}|${delayMin}|${nextCount}|${trustedEpisodes.length}|${currentDlState}`;
     if (lastAutoQueuedSigRef.current === sig) return;
     lastAutoQueuedSigRef.current = sig;
 
@@ -4796,7 +5123,8 @@ function PlayerModalSession({
         return;
       }
 
-      if (wantCurrent && currentReq) {
+      if (canStartAutoCurrent && currentReq) {
+        confirmedAutoDownloadVideosRef.current.add(params.videosId);
         const curItem = await enqueueOfflineDownload(currentReq);
         if (
           lastAutoFollowUpParentIdRef.current &&
@@ -4829,9 +5157,12 @@ function PlayerModalSession({
     downloadingOfflineItem?.id,
     downloadingOfflineItem?.status,
     settings.autoDownloadCurrentOnWatch,
+    settings.autoDownloadDelayMin,
     settings.autoDownloadNextCount,
     settings.offlineDownloadFormat,
     settings.offlineDownloadConcurrency,
+    autoDownloadDelaySatisfied,
+    offlineItems,
   ]);
 
   // Skeleton fade animation: black screen -> rotated -> fade in Skeleton -> crossfade Skeleton out & reveal Player
@@ -5409,6 +5740,7 @@ function PlayerModalSession({
       try {
         getActivePlayer().currentTime = clamped;
       } catch {}
+      wpNotifyActionRef.current?.();
     },
     [getActivePlayer, playServerOnActiveLayer, showToast]
   );
@@ -5419,7 +5751,7 @@ function PlayerModalSession({
       clearHudTimer();
       setHudVisible(false);
     } else {
-      showHudWithTimer(3600);
+      showHudWithTimer(activeSocialTabRef.current !== null ? 3000 : 3600);
     }
   }, [clearHudTimer, showHudWithTimer]);
 
@@ -5712,11 +6044,11 @@ function PlayerModalSession({
             seekToWithWarning(r * dur);
           }
           setDragRatio(null);
-          showHudWithTimer(3600);
+          showHudWithTimer(activeSocialTabRef.current !== null ? 3000 : 3600);
         },
         onPanResponderTerminate: () => {
           setDragRatio(null);
-          showHudWithTimer(3600);
+          showHudWithTimer(activeSocialTabRef.current !== null ? 3000 : 3600);
         },
       }),
     [clearHudTimer, seekToWithWarning, showHudWithTimer]
@@ -5936,6 +6268,200 @@ function PlayerModalSession({
     return () => clearInterval(iv);
   }, [visible, generalSettingsOpen, playerA, playerB]);
 
+  const handleRemoteSwitchServer = useCallback(
+    async (rawServerId: string): Promise<boolean> => {
+      const targetId = rawServerId === '9' ? '11' : rawServerId;
+      const target = serversRef.current.find((s) => s.id === targetId);
+      if (!target || !target.streamUrl) return false;
+      try {
+        userExplicitlyPausedRef.current = false;
+        manualLockedServerRef.current = target.id;
+        setIsManualServerLocked(true);
+        lastAutoServerSwitchAtRef.current = Date.now();
+        erroredServersRef.current.delete(target.id);
+        await playServerOnActiveLayer(target, {
+          seekToSec: currentTimeRef.current,
+          serverFileKey: resolvedRef.current?.server_file_key || '',
+          vnUrl: vnSubUrlRef.current,
+          enUrl: enSubUrlRef.current,
+          title: resolvedRef.current?.title || params?.title || '',
+          autoResume: true,
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [params?.title, playServerOnActiveLayer]
+  );
+
+  const safeFullMovieTitle = useMemo(() => {
+    const baseTitle = resolved?.title || params?.title || '';
+    const epPart = formatEpisodeDisplayTitle(
+      activeEpTitle || resolved?.episode_title || params?.episodeTitle || ''
+    );
+    return epPart ? `${baseTitle} ${epPart}` : baseTitle;
+  }, [resolved?.title, params?.title, activeEpTitle, resolved?.episode_title, params?.episodeTitle]);
+
+  const safeDockMovieFullTitle = safeFullMovieTitle || 'Đang phát phim';
+
+  const getCurrentTimeSecStable = useCallback(() => currentTimeRef.current, []);
+  const getDurationSecStable = useCallback(() => durationRef.current, []);
+
+  const handleWpSeekAndPlay = useCallback(
+    (targetSec: number) => {
+      try {
+        const p = getActivePlayer();
+        p.currentTime = targetSec;
+        p.play();
+        setCurrentTime(targetSec);
+        currentTimeRef.current = targetSec;
+        userExplicitlyPausedRef.current = false;
+        setIsPlaying(true);
+      } catch {}
+    },
+    [getActivePlayer]
+  );
+
+  const handleWpPausePlayback = useCallback(() => {
+    try {
+      userExplicitlyPausedRef.current = true;
+      getActivePlayer().pause();
+      setIsPlaying(false);
+    } catch {}
+  }, [getActivePlayer]);
+
+  const handleWpSwitchStreamCode = useCallback((code: string) => {
+    initialResumeUsedForCodeRef.current = '';
+    return onSwitchStreamCodeRef.current?.(code);
+  }, []);
+
+  const handleWpReloadPlayer = useCallback(() => {
+    void persistCurrentProgress(true);
+    loadedEpisodeKeyRef.current = '';
+    void loadEpisodeByCodeRef.current(activeStreamCodeRef.current, {
+      episodeTitleHint: activeEpTitle,
+      offlineOverride: matchedOfflineItem,
+    });
+  }, [activeEpTitle, matchedOfflineItem, persistCurrentProgress]);
+
+  const handleWpRoomIdChange = useCallback((rid: number) => {
+    watchPartyActiveRoomIdRef.current = rid;
+    setWatchPartyActiveRoomId(rid);
+  }, []);
+
+  const handleWpClearPendingInvite = useCallback(() => {
+    setPendingWatchPartyInvite(null);
+    setWpInvitePopup(null);
+  }, []);
+
+  const watchPartySync = useWatchPartySync({
+    enabled: Boolean(visible && !isOfflineOnlyMode),
+    watchPartyTabOpen: activeSocialTab === 'watch_party',
+    pingActiveRoomId: watchPartyActiveRoomId,
+    activeStreamCode,
+    currentMovieFullTitle: safeFullMovieTitle,
+    activeServerId,
+    isPlaying,
+    isBuffering,
+    getCurrentTimeSec: getCurrentTimeSecStable,
+    getDurationSec: getDurationSecStable,
+    onSeekAndPlay: handleWpSeekAndPlay,
+    onPausePlayback: handleWpPausePlayback,
+    onSwitchStreamCode: handleWpSwitchStreamCode,
+    onReloadPlayer: handleWpReloadPlayer,
+    onRemoteSwitchServer: handleRemoteSwitchServer,
+    onShowToast: showToast,
+    onRoomIdChange: handleWpRoomIdChange,
+    onClearPendingInvite: handleWpClearPendingInvite,
+  });
+  wpNotifyActionRef.current = watchPartySync.notifyPlaybackAction;
+
+  const renderChatTabStable = useCallback(
+    () => (
+      <ChatDockTab
+        currentStreamCode={activeStreamCode}
+        currentMovieFullTitle={safeDockMovieFullTitle}
+        getCurrentTimeSec={getCurrentTimeSecStable}
+        onJumpToMoment={handleJumpToMoment}
+        onClearUnread={handleClearChatUnread}
+        onCloseDock={handleCloseSocialDock}
+        onOpenImageViewer={handleOpenChatImageViewer}
+        onShowToast={showToast}
+      />
+    ),
+    [
+      activeStreamCode,
+      safeDockMovieFullTitle,
+      getCurrentTimeSecStable,
+      handleJumpToMoment,
+      handleClearChatUnread,
+      handleCloseSocialDock,
+      handleOpenChatImageViewer,
+      showToast,
+    ]
+  );
+
+  const renderWatchPartyTabStable = useCallback(
+    () => (
+      <WatchPartyDockTab
+        room={watchPartySync.room}
+        myXcUserId={watchPartySync.myXcUserId}
+        loadingRoom={watchPartySync.loadingRoom}
+        sleepRemainingSec={watchPartySync.sleepRemainingSec}
+        pendingInvite={pendingWatchPartyInvite}
+        currentStreamCode={activeStreamCode}
+        currentMovieFullTitle={safeDockMovieFullTitle}
+        onRefreshRoom={watchPartySync.refreshRoomState}
+        onAcceptInvite={watchPartySync.acceptInvite}
+        onDeclineInvite={watchPartySync.declineInvite}
+        onOpenSleepTimerModal={handleOpenWpSleepTimer}
+        onOpenServerModal={handleOpenWpServerModal}
+        onOpenSleepCheckSetup={handleOpenWpSleepCheckSetup}
+        onCloseDock={handleCloseSocialDock}
+        onShowToast={showToast}
+      />
+    ),
+    [
+      watchPartySync.room,
+      watchPartySync.myXcUserId,
+      watchPartySync.loadingRoom,
+      watchPartySync.sleepRemainingSec,
+      pendingWatchPartyInvite,
+      activeStreamCode,
+      safeDockMovieFullTitle,
+      watchPartySync.refreshRoomState,
+      watchPartySync.acceptInvite,
+      watchPartySync.declineInvite,
+      handleOpenWpSleepTimer,
+      handleOpenWpServerModal,
+      handleOpenWpSleepCheckSetup,
+      handleCloseSocialDock,
+      showToast,
+    ]
+  );
+
+  const renderMomentsTabStable = useCallback(
+    () => (
+      <MomentsDockTab
+        currentStreamCode={activeStreamCode}
+        currentMovieFullTitle={safeDockMovieFullTitle}
+        getCurrentTimeSec={getCurrentTimeSecStable}
+        onJumpToMoment={handleJumpToMoment}
+        onCloseDock={handleCloseSocialDock}
+        onShowToast={showToast}
+      />
+    ),
+    [
+      activeStreamCode,
+      safeDockMovieFullTitle,
+      getCurrentTimeSecStable,
+      handleJumpToMoment,
+      handleCloseSocialDock,
+      showToast,
+    ]
+  );
+
   if (!visible || !params) {
     return null;
   }
@@ -5982,6 +6508,8 @@ function PlayerModalSession({
         downloadingOfflineItem.status === 'preparing' ||
         downloadingOfflineItem.status === 'queued')
   );
+  isDownloadedNowRef.current = isDownloadedNow;
+  isDownloadingNowRef.current = isDownloadingNow;
   const serverPreparing = servers.some(
     (s) => (s.id === '11' || s.id === '36') && s.status === 'downloading'
   );
@@ -6069,6 +6597,18 @@ function PlayerModalSession({
       }
     : toastPayload;
 
+  const dockWidth = Math.max(200, Math.min(340, Math.round(winWidth * 0.30)));
+  const splitTargetScale = 0.675;
+  const splitLeftMargin = Math.max(8, Math.round(insets.left * 0.3));
+  const stageTranslateX = splitProgress.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0, splitLeftMargin - (winWidth * (1 - splitTargetScale)) / 2],
+  });
+  const stageScale = splitProgress.interpolate({
+    inputRange: [0, 1],
+    outputRange: [1, splitTargetScale],
+  });
+
   return (
     <View
       pointerEvents={pipMinimized ? 'none' : 'auto'}
@@ -6076,6 +6616,16 @@ function PlayerModalSession({
     >
       <Animated.View style={[styles.playerCloseFadeWrap, { opacity: closeFadeAnim }]}>
       <View style={styles.stage}>
+        <Animated.View
+          pointerEvents="box-none"
+          style={[
+            styles.stageSplitWrap,
+            isDockShown && styles.stageSplitWrapRounded,
+            {
+              transform: [{ translateX: stageTranslateX }, { scale: stageScale }],
+            },
+          ]}
+        >
         <Animated.View
           pointerEvents={showPlayerSkeleton ? 'none' : 'box-none'}
           style={[styles.stageRevealWrap, { opacity: playerRevealOpacity }]}
@@ -6490,6 +7040,11 @@ function PlayerModalSession({
                       onPress={() => {
                         Haptics.selectionAsync();
                         clearHudTimer();
+                        if (downloadSuggestVisible) {
+                          markDownloadSuggestDismissedThisRun();
+                          setDownloadSuggestVisible(false);
+                        }
+                        setDownloadSuggestTestMode(false);
                         setOfflineSheetOpen(true);
                       }}
                     >
@@ -6592,6 +7147,21 @@ function PlayerModalSession({
                 </GlassSurface>
               </View>
             </View>
+
+            {!isOfflineOnlyMode ? (
+              <DownloadSuggestTooltip
+                visible={
+                  downloadSuggestVisible &&
+                  (downloadSuggestTestMode || (!isDownloadedNow && !isDownloadingNow))
+                }
+                onDismiss={() => {
+                  setDownloadSuggestTestMode(false);
+                  setDownloadSuggestVisible(false);
+                }}
+                anchorRightOffset={settings.pipEnabled ? 256 : 210}
+                anchorTopOffset={64}
+              />
+            ) : null}
 
             {/* Right-Edge Vertical Liquid Glass Capsule */}
             <GlassSurface
@@ -7021,6 +7591,74 @@ function PlayerModalSession({
                   </BouncyButton>
                 </View>
 
+                {/* Center Social Capsule (Image 5 target zone: Watch Party · Chat · Moments) */}
+                {!isOfflineOnlyMode ? (
+                  <GlassSurface variant="liquid" radius={40} intensity={28} style={styles.socialCenterCapsule}>
+                    <BouncyButton
+                      activeOpacity={0.82}
+                      pressScale={0.86}
+                      style={[
+                        styles.socialCenterBtn,
+                        activeSocialTab === 'watch_party' && styles.socialCenterBtnActive,
+                      ]}
+                      onPress={() => handleToggleSocialTab('watch_party')}
+                    >
+                      <Ionicons
+                        name={activeSocialTab === 'watch_party' ? 'people' : 'people-outline'}
+                        size={17}
+                        color="#FFF"
+                      />
+                      {watchPartyActiveRoomId > 0 || pendingWatchPartyInvite ? (
+                        <View
+                          style={[
+                            styles.socialCenterDot,
+                            { backgroundColor: watchPartyActiveRoomId > 0 ? '#30D158' : '#FBBF24' },
+                          ]}
+                        />
+                      ) : null}
+                    </BouncyButton>
+
+                    <BouncyButton
+                      activeOpacity={0.82}
+                      pressScale={0.86}
+                      style={[
+                        styles.socialCenterBtn,
+                        activeSocialTab === 'chat' && styles.socialCenterBtnActive,
+                      ]}
+                      onPress={() => handleToggleSocialTab('chat')}
+                    >
+                      <Ionicons
+                        name={activeSocialTab === 'chat' ? 'chatbubble-ellipses' : 'chatbubble-ellipses-outline'}
+                        size={17}
+                        color="#FFF"
+                      />
+                      {chatUnreadCount > 0 ? (
+                        <View style={styles.socialUnreadBadge}>
+                          <Text style={styles.socialUnreadTxt}>
+                            {chatUnreadCount > 99 ? '99+' : chatUnreadCount}
+                          </Text>
+                        </View>
+                      ) : null}
+                    </BouncyButton>
+
+                    <BouncyButton
+                      activeOpacity={0.82}
+                      pressScale={0.86}
+                      style={[
+                        styles.socialCenterBtn,
+                        activeSocialTab === 'moments' && styles.socialCenterBtnActive,
+                      ]}
+                      onPress={() => handleToggleSocialTab('moments')}
+                    >
+                      <Ionicons
+                        name={activeSocialTab === 'moments' ? 'sparkles' : 'sparkles-outline'}
+                        size={17}
+                        color="#FFF"
+                      />
+                    </BouncyButton>
+                  </GlassSurface>
+                ) : null}
+
                 <View style={styles.bottomRightCluster}>
                   <BouncyButton
                     activeOpacity={0.82}
@@ -7217,6 +7855,66 @@ function PlayerModalSession({
           </View>
         ) : null}
         </Animated.View>
+        </Animated.View>
+
+        {!isOfflineOnlyMode ? (
+          <PlayerSocialSideDock
+            visible={isDockShown}
+            activeTab={activeSocialTab}
+            dockWidth={dockWidth}
+            onSelectTab={handleSelectSocialTab}
+            onClose={handleCloseSocialDock}
+            chatUnreadCount={chatUnreadCount}
+            onClearChatUnread={handleClearChatUnread}
+            currentStreamCode={activeStreamCode}
+            currentMovieFullTitle={safeDockMovieFullTitle}
+            getCurrentTimeSec={getCurrentTimeSecStable}
+            onJumpToMoment={handleJumpToMoment}
+            onShowToast={showToast}
+            watchPartyRoom={watchPartySync.room}
+            watchPartyMyUserId={watchPartySync.myXcUserId}
+            watchPartyInRoom={Boolean(watchPartySync.room) || watchPartyActiveRoomId > 0}
+            watchPartyPendingInvite={pendingWatchPartyInvite}
+            renderChatTab={renderChatTabStable}
+            renderWatchPartyTab={renderWatchPartyTabStable}
+            renderMomentsTab={renderMomentsTabStable}
+          />
+        ) : null}
+
+        <ChatImageViewerModal
+          viewer={chatImageViewer}
+          onClose={() => setChatImageViewer(null)}
+          onQuickReply={chatImageReplyRef.current}
+        />
+
+        {!isOfflineOnlyMode ? (
+          <WatchPartyModals
+            inviteModalInvite={wpInvitePopup}
+            onAcceptInvite={async (inv) => {
+              await watchPartySync.acceptInvite(inv);
+              setWpInvitePopup(null);
+            }}
+            onDeclineInvite={async (invId) => {
+              await watchPartySync.declineInvite(invId);
+              setWpInvitePopup(null);
+            }}
+            sleepTimerOpen={wpSleepTimerOpen}
+            onCloseSleepTimer={() => setWpSleepTimerOpen(false)}
+            hasActiveSleepTimer={Boolean(watchPartySync.room?.sleep_time)}
+            durationRemainingSec={
+              wpSleepTimerOpen && duration > 0
+                ? Math.max(0, Math.round(duration - currentTime - (resolved?.end_credits_sec || 0) - 30))
+                : 0
+            }
+            serverModalTarget={wpServerModalTarget}
+            onCloseServerModal={() => setWpServerModalTarget(null)}
+            sleepCheckSetupTarget={wpSleepCheckSetupTarget}
+            onCloseSleepCheckSetup={() => setWpSleepCheckSetupTarget(null)}
+            activeSleepCheck={watchPartySync.activeSleepCheck}
+            onRefreshRoom={watchPartySync.refreshRoomState}
+            onShowToast={showToast}
+          />
+        ) : null}
 
         {/* Native iOS Modals (ALL 100% Liquid Glass radius 40, NO border) */}
         <PlayerServerPanelModal
@@ -7568,6 +8266,7 @@ function PlayerModalSession({
           currentEpisodeId={params.episodeId}
           currentServerFileKey={resolved?.server_file_key}
           episodes={effectiveEpisodes}
+          onTestDownloadSuggest={handleTestDownloadSuggest}
         />
 
         <CastModal
@@ -7759,6 +8458,16 @@ const styles = StyleSheet.create({
   stage: {
     flex: 1,
     backgroundColor: '#000000',
+  },
+  stageSplitWrap: {
+    flex: 1,
+    backgroundColor: '#000000',
+  },
+  stageSplitWrapRounded: {
+    borderRadius: 24,
+    overflow: 'hidden',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
   },
   stageRevealWrap: {
     flex: 1,
@@ -8130,6 +8839,50 @@ const styles = StyleSheet.create({
     height: 42,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  socialCenterCapsule: {
+    height: 42,
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 6,
+    gap: 4,
+    flexShrink: 0,
+  },
+  socialCenterBtn: {
+    width: 34,
+    height: 32,
+    borderRadius: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+    position: 'relative',
+  },
+  socialCenterBtnActive: {
+    backgroundColor: 'rgba(229, 9, 20, 0.85)',
+  },
+  socialCenterDot: {
+    position: 'absolute',
+    top: 4,
+    right: 4,
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+  },
+  socialUnreadBadge: {
+    position: 'absolute',
+    top: 1,
+    right: 0,
+    minWidth: 14,
+    height: 14,
+    borderRadius: 7,
+    paddingHorizontal: 3,
+    backgroundColor: '#EF4444',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  socialUnreadTxt: {
+    color: '#FFFFFF',
+    fontSize: 8.5,
+    fontWeight: '800',
   },
   bottomRightCluster: {
     flexDirection: 'row',

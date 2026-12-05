@@ -19,7 +19,7 @@ import { MovieItem } from '../types/models';
 import { BouncyButton } from './BouncyButton';
 import { GlassSurface } from './GlassSurface';
 import { CachedImage, LazyImage } from './LazyImage';
-import { HeroInfoSkeletonLayer, useShimmerProgress } from './SkeletonLoaders';
+import { useShimmerProgress } from './SkeletonLoaders';
 import { resolvePlayableTrailer } from '../services/trailerService';
 
 interface Hero3DCarouselProps {
@@ -66,7 +66,6 @@ export function Hero3DCarousel({
   const [trailerReady, setTrailerReady] = useState(false);
   const [trailerBuffering, setTrailerBuffering] = useState(false);
   const [trailerMuted, setTrailerMuted] = useState(true);
-  const [heroMetaTransitioning, setHeroMetaTransitioning] = useState(false);
 
   const deckScale = useRef(new Animated.Value(1)).current;
   const infoFade = useRef(new Animated.Value(1)).current;
@@ -74,15 +73,10 @@ export function Hero3DCarousel({
   const dockProgress = useRef(new Animated.Value(0)).current; // 0 = centered top deck, 1 = docked left beside info
   const layoutProgress = useRef(new Animated.Value(0)).current; // non-native driver for left padding & minHeight
   const trailerOpacity = useRef(new Animated.Value(0)).current;
-  const metaSkeletonOpacity = useRef(new Animated.Value(0)).current;
-  const metaRevealProgress = useRef(new Animated.Value(1)).current;
   const playSkeletonProgress = useShimmerProgress(trailerBuffering && !isDocked && isActive);
 
   const prevApiUpdateSeqRef = useRef(apiUpdateSeq);
   const isBouncingDeckRef = useRef(false);
-  const metaTransitionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const metaRevealAnimRef = useRef<Animated.CompositeAnimation | null>(null);
-  const metaTransitionTokenRef = useRef(0);
 
   const activeIndexRef = useRef(0);
   activeIndexRef.current = activeIndex;
@@ -444,7 +438,7 @@ export function Hero3DCarousel({
 
   // API content update effect:
   // - Region 1 (3D deck): GPU spring bounce on deckScale & spreadProgress
-  // - Region 2 (metadata): Skeleton shimmer + MaskedView reveal into updated title/meta/desc
+  // - Region 2 (metadata): Smooth GPU dim-down & swap into updated title/meta/desc
   useEffect(() => {
     if (apiUpdateSeq <= 0 || apiUpdateSeq === prevApiUpdateSeqRef.current) {
       return;
@@ -476,62 +470,22 @@ export function Hero3DCarousel({
       });
     }
 
-    if (metaTransitionTimerRef.current) {
-      clearTimeout(metaTransitionTimerRef.current);
-      metaTransitionTimerRef.current = null;
-    }
-    if (metaRevealAnimRef.current) {
-      metaRevealAnimRef.current.stop();
-      metaRevealAnimRef.current = null;
-    }
-
-    const token = ++metaTransitionTokenRef.current;
-    setHeroMetaTransitioning(true);
-    metaSkeletonOpacity.stopAnimation();
-    metaRevealProgress.stopAnimation();
-    metaSkeletonOpacity.setValue(1);
-    metaRevealProgress.setValue(0);
-
-    metaTransitionTimerRef.current = setTimeout(() => {
-      metaTransitionTimerRef.current = null;
-      if (metaTransitionTokenRef.current !== token) return;
-      const anim = Animated.parallel([
-        Animated.timing(metaSkeletonOpacity, {
-          toValue: 0,
-          duration: 230,
-          easing: Easing.out(Easing.cubic),
-          useNativeDriver: true,
-        }),
-        Animated.spring(metaRevealProgress, {
-          toValue: 1,
-          stiffness: 225,
-          damping: 12.5,
-          mass: 0.88,
-          useNativeDriver: true,
-        }),
-      ]);
-      metaRevealAnimRef.current = anim;
-      anim.start(() => {
-        if (metaTransitionTokenRef.current === token) {
-          metaSkeletonOpacity.setValue(0);
-          setHeroMetaTransitioning(false);
-        }
-      });
-    }, 210);
-  }, [apiUpdateSeq, deckScale, spreadProgress, metaSkeletonOpacity, metaRevealProgress]);
-
-  useEffect(() => {
-    return () => {
-      if (metaTransitionTimerRef.current) {
-        clearTimeout(metaTransitionTimerRef.current);
-        metaTransitionTimerRef.current = null;
-      }
-      if (metaRevealAnimRef.current) {
-        metaRevealAnimRef.current.stop();
-        metaRevealAnimRef.current = null;
-      }
-    };
-  }, []);
+    infoFade.stopAnimation();
+    Animated.sequence([
+      Animated.timing(infoFade, {
+        toValue: 0.34,
+        duration: 130,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }),
+      Animated.timing(infoFade, {
+        toValue: 1,
+        duration: 240,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }),
+    ]).start();
+  }, [apiUpdateSeq, deckScale, spreadProgress, infoFade]);
 
   const panResponder = useMemo(
     () =>
@@ -692,19 +646,6 @@ export function Hero3DCarousel({
     activeItem.total_view && activeItem.total_view > 0
       ? `(${activeItem.total_view.toLocaleString('en-US')} lượt xem)`
       : '';
-  const metaTranslateY = metaRevealProgress.interpolate({
-    inputRange: [0, 1],
-    outputRange: [12, 0],
-  });
-  const metaScale = metaRevealProgress.interpolate({
-    inputRange: [0, 1],
-    outputRange: [0.95, 1],
-  });
-  const metaOpacity = metaRevealProgress.interpolate({
-    inputRange: [0, 0.35, 1],
-    outputRange: [0, 1, 1],
-    extrapolate: 'clamp',
-  });
   const heroMetaElements = (
     <>
       <View style={styles.typePill}>
@@ -917,28 +858,9 @@ export function Hero3DCarousel({
           ]}
         >
           <View style={styles.heroMetaWrap}>
-            <Animated.View
-              style={[
-                styles.heroMetaInnerCol,
-                heroMetaTransitioning
-                  ? {
-                      opacity: metaOpacity,
-                      transform: [{ translateY: metaTranslateY }, { scale: metaScale }],
-                    }
-                  : null,
-              ]}
-            >
+            <View style={styles.heroMetaInnerCol}>
               {heroMetaElements}
-            </Animated.View>
-
-            {heroMetaTransitioning ? (
-              <Animated.View
-                pointerEvents="none"
-                style={[StyleSheet.absoluteFill, { opacity: metaSkeletonOpacity }]}
-              >
-                <HeroInfoSkeletonLayer active={heroMetaTransitioning} />
-              </Animated.View>
-            ) : null}
+            </View>
           </View>
 
           {isDocked ? (

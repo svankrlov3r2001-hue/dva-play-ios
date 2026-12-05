@@ -111,7 +111,7 @@ export interface CachedImageProps extends Omit<ImageProps, 'source'> {
  * Drop-in replacement for `<Image>` that caches remote images on disk and
  * renders local cached files immediately on revisit.
  */
-export function CachedImage({ source, uri, cacheKey, ...rest }: CachedImageProps) {
+export function CachedImage({ source, uri, cacheKey, onError, ...rest }: CachedImageProps) {
   const objectSource =
     source && typeof source === 'object' && !Array.isArray(source) && 'uri' in source
       ? (source as { uri?: string })
@@ -119,13 +119,36 @@ export function CachedImage({ source, uri, cacheKey, ...rest }: CachedImageProps
   const remoteUri = uri ?? objectSource?.uri ?? null;
   const isRemote = Boolean(remoteUri && isRemoteHttpImageUri(remoteUri));
   const resolved = useCachedImageUri(isRemote ? remoteUri : null, cacheKey, isRemote);
-
-  let effectiveSource = source;
-  if (isRemote && resolved) {
-    effectiveSource = objectSource ? { ...objectSource, uri: resolved } : { uri: resolved };
+  const [failedLocalUri, setFailedLocalUri] = useState<string | null>(null);
+  const lastRemoteRef = useRef<string | null>(remoteUri);
+  if (lastRemoteRef.current !== remoteUri) {
+    lastRemoteRef.current = remoteUri;
+    if (failedLocalUri !== null) {
+      setFailedLocalUri(null);
+    }
   }
 
-  return <Image {...rest} source={effectiveSource as ImageSourcePropType} />;
+  const chosenUri =
+    isRemote && resolved && resolved !== failedLocalUri ? resolved : remoteUri || resolved;
+
+  let effectiveSource = source;
+  if (isRemote && chosenUri) {
+    effectiveSource = objectSource ? { ...objectSource, uri: chosenUri } : { uri: chosenUri };
+  }
+
+  return (
+    <Image
+      {...rest}
+      source={effectiveSource as ImageSourcePropType}
+      onError={(e) => {
+        if (isRemote && chosenUri && chosenUri.startsWith('file://') && remoteUri) {
+          setFailedLocalUri(chosenUri);
+          resolveOrFetchCachedImageUri(remoteUri, cacheKey).catch(() => {});
+        }
+        onError?.(e);
+      }}
+    />
+  );
 }
 
 interface LazyImageProps {
@@ -149,8 +172,12 @@ export function LazyImage({
 }: LazyImageProps) {
   const safeUri = (uri || '').trim();
   const effectiveUri = useCachedImageUri(safeUri, cacheKey, enabled);
+  const [failedLocalUri, setFailedLocalUri] = useState<string | null>(null);
+  const effectiveRenderUri =
+    effectiveUri && effectiveUri !== failedLocalUri ? effectiveUri : safeUri;
   const isCached = Boolean(
-    (effectiveUri && (effectiveUri.startsWith('file://') || loadedUriCache.has(effectiveUri))) ||
+    (effectiveRenderUri &&
+      (effectiveRenderUri.startsWith('file://') || loadedUriCache.has(effectiveRenderUri))) ||
       (safeUri && loadedUriCache.has(safeUri))
   );
   const opacity = useRef(new Animated.Value(isCached ? 1 : 0)).current;
@@ -160,6 +187,9 @@ export function LazyImage({
 
   if (activeUriRef.current !== safeUri) {
     activeUriRef.current = safeUri;
+    if (failedLocalUri !== null) {
+      setFailedLocalUri(null);
+    }
     const cachedNow = Boolean(
       (effectiveUri && (effectiveUri.startsWith('file://') || loadedUriCache.has(effectiveUri))) ||
         (safeUri && loadedUriCache.has(safeUri))
@@ -180,14 +210,26 @@ export function LazyImage({
     }
     if (
       loadedUriCache.has(safeUri) ||
-      (effectiveUri && (effectiveUri.startsWith('file://') || loadedUriCache.has(effectiveUri)))
+      (effectiveRenderUri &&
+        (effectiveRenderUri.startsWith('file://') || loadedUriCache.has(effectiveRenderUri)))
     ) {
       loadedForCurrentRef.current = true;
       opacity.setValue(1);
     }
-  }, [enabled, safeUri, effectiveUri, opacity]);
+  }, [enabled, safeUri, effectiveRenderUri, opacity]);
 
   const handleError = () => {
+    if (
+      effectiveRenderUri &&
+      effectiveRenderUri.startsWith('file://') &&
+      isRemoteHttpImageUri(safeUri)
+    ) {
+      hasErrorRef.current = false;
+      loadedForCurrentRef.current = false;
+      setFailedLocalUri(effectiveRenderUri);
+      resolveOrFetchCachedImageUri(safeUri, cacheKey).catch(() => {});
+      return;
+    }
     hasErrorRef.current = true;
   };
 
@@ -195,7 +237,7 @@ export function LazyImage({
     if (!safeUri || hasErrorRef.current || loadedForCurrentRef.current) return;
     loadedForCurrentRef.current = true;
     rememberLoadedUri(safeUri);
-    if (effectiveUri) rememberLoadedUri(effectiveUri);
+    if (effectiveRenderUri) rememberLoadedUri(effectiveRenderUri);
     opacity.stopAnimation();
     Animated.timing(opacity, {
       toValue: 1,
@@ -205,7 +247,7 @@ export function LazyImage({
     }).start();
   };
 
-  const renderUri = effectiveUri || safeUri;
+  const renderUri = effectiveRenderUri || safeUri;
 
   return (
     <View
@@ -214,7 +256,7 @@ export function LazyImage({
     >
       {enabled && renderUri ? (
         <Animated.Image
-          key={safeUri}
+          key={`${safeUri}|${failedLocalUri ? 'remote' : 'cached'}`}
           source={{ uri: renderUri }}
           resizeMode={resizeMode}
           blurRadius={blurRadius}

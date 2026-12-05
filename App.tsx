@@ -52,7 +52,7 @@ import {
   clearActivePlaybackSession,
   loadActivePlaybackSession,
 } from './src/services/activeSessionService';
-import { checkAuthStatusApi } from './src/services/api';
+import { checkAuthStatusApi, resolveStreamApi } from './src/services/api';
 import {
   backfillMissingOfflineMovieMetas,
   enforceOfflineRetentionPolicy,
@@ -114,6 +114,10 @@ type PlayerTransitionPhase = 'idle' | 'hiding' | 'rotating' | 'active' | 'closin
 function RootAppContent() {
   const insets = useSafeAreaInsets();
   const { width: winWidth, height: winHeight } = useWindowDimensions();
+  const winWidthRef = useRef(winWidth);
+  const winHeightRef = useRef(winHeight);
+  winWidthRef.current = winWidth;
+  winHeightRef.current = winHeight;
   const portraitWidth = Math.min(winWidth, winHeight);
   const portraitHeight = Math.max(winWidth, winHeight);
   const [portraitInsets, setPortraitInsets] = useState<EdgeInsets>(insets);
@@ -1268,9 +1272,76 @@ function RootAppContent() {
     });
   }, []);
 
+  const handleSwitchStreamByCode = useCallback(
+    async (streamCode: string, targetTimeSec?: number) => {
+      const code = String(streamCode || '').trim();
+      if (!code) return;
+      try {
+        const resolved = await resolveStreamApi(code);
+        const episodes = resolved?.episodes || [];
+        const matchedIdx = episodes.findIndex((e) => e.stream_code === code);
+        const matchedEp = matchedIdx >= 0 ? episodes[matchedIdx] : undefined;
+        const vid = resolved?.movie?.videos_id || 0;
+        const matchedOffline = findCompletedOfflineItem({
+          streamCode: code,
+          videosId: vid || undefined,
+          episodeId: matchedEp?.episodes_id,
+        });
+        setPlayerParams((prev) => ({
+          videosId: vid || prev?.videosId || 0,
+          streamCode: code,
+          title: resolved?.movie?.title || resolved?.title || prev?.title || 'Đặng Việt Anh',
+          episodeId: matchedEp?.episodes_id ?? (vid === prev?.videosId ? prev?.episodeId : undefined),
+          episodeNumber: matchedIdx >= 0 ? matchedIdx + 1 : undefined,
+          seasonId: matchedEp ? String(matchedEp.seasons_id) : undefined,
+          episodeTitle: matchedEp?.episodes_name || resolved?.episode_title || undefined,
+          episodes: episodes.length > 0 ? episodes : prev?.episodes,
+          posterUrl: resolved?.movie?.poster_url || prev?.posterUrl,
+          thumbnailUrl: resolved?.movie?.thumbnail_url || prev?.thumbnailUrl,
+          initialResumeSec:
+            targetTimeSec !== undefined && targetTimeSec >= 0 ? targetTimeSec : undefined,
+          offlineUri: matchedOffline?.local_uri,
+          offlineItem: matchedOffline || undefined,
+        }));
+      } catch {
+        setPlayerParams((prev) =>
+          prev
+            ? {
+                ...prev,
+                streamCode: code,
+                initialResumeSec:
+                  targetTimeSec !== undefined && targetTimeSec >= 0 ? targetTimeSec : undefined,
+              }
+            : null
+        );
+      }
+    },
+    []
+  );
+
   const handleClosePlayer = useCallback(() => {
     closePlayerWithCurtain();
   }, [closePlayerWithCurtain]);
+
+  const handleCloseShorts = useCallback(() => {
+    if (winWidthRef.current > winHeightRef.current) {
+      clearTransitionTimers();
+      queuedPlayerParamsRef.current = null;
+      pendingAfterRestoreRef.current = undefined;
+      setPortraitRevealingFromBlack(true);
+      portraitOpacity.stopAnimation();
+      portraitOpacity.setValue(0);
+      setShortsVisible(false);
+      setPlayerPhase('closing');
+      closingRafRef.current = requestAnimationFrame(() => {
+        closingRafRef.current = null;
+        ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {});
+      });
+    } else {
+      setShortsVisible(false);
+      ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {});
+    }
+  }, [clearTransitionTimers, portraitOpacity]);
 
   const handleEnterOfflineModeFromPlayer = useCallback(() => {
     closePlayerWithCurtain(() => enterOfflineMode());
@@ -1610,7 +1681,7 @@ function RootAppContent() {
 
         <ShortsModal
           visible={shortsVisible}
-          onClose={() => setShortsVisible(false)}
+          onClose={handleCloseShorts}
           onOpenFullMovie={({ videosId, streamCode, title, resumeSeconds }) => {
             setShortsVisible(false);
             if (streamCode) {
@@ -1638,6 +1709,7 @@ function RootAppContent() {
           stopPipRef={stopPipRef}
           onClose={handleClosePlayer}
           onSwitchEpisode={handleSwitchEpisode}
+          onSwitchStreamCode={handleSwitchStreamByCode}
           onSwitchOfflineItem={handleSwitchOfflineItem}
           onWatchProgressSaved={bumpWatchProgressRevision}
         />
@@ -1654,7 +1726,7 @@ function RootAppContent() {
       <StatusBar hidden={isFullscreenPlayer} style="light" />
       {renderMainContent()}
       <AppUpdateModal
-        visible={updateModalVisible && playerPhase === 'idle' && !isLocked && !splashVisible}
+        visible={updateModalVisible && playerPhase === 'idle' && !isLocked && !splashVisible && !shortsVisible}
         manifest={updateManifest}
         directPageUrl={updateDirectPageUrl}
         canDirectInstall={updateCanDirectInstall}

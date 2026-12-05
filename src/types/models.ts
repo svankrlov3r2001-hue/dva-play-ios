@@ -439,6 +439,7 @@ export interface NativeAudioLiveState {
 }
 
 export type FaceIdLockTimeoutSec = 0 | 300 | 600 | 1800 | 3600 | -1;
+export type AutoDownloadDelayMinOption = 0 | 5 | 10 | 15;
 export type ShortsPreloadCountOption = 5 | 10 | 15 | 20;
 export type ShortsStorageLimitGbOption = 5 | 10 | 15 | 20;
 
@@ -458,6 +459,7 @@ export interface AppSettings {
   highContrastMode: boolean;
   videoFillMode: 'contain' | 'cover';
   autoDownloadCurrentOnWatch: boolean;
+  autoDownloadDelayMin: AutoDownloadDelayMinOption;
   autoDownloadNextCount: number;
   autoDownloadNextCustomized?: boolean;
   preferOfflineWhenOnline: boolean;
@@ -475,6 +477,7 @@ export interface AppSettings {
   shortsStorageLimitGb: ShortsStorageLimitGbOption;
   shortsAllowCellular: boolean;
   shortsV2DefaultsMigrated?: boolean;
+  shortsV3DefaultsMigrated?: boolean;
   movieNotificationsEnabled: boolean;
   smartPushRemindersEnabled: boolean;
   v1082DefaultsMigrated?: boolean;

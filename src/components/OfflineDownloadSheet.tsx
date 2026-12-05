@@ -36,7 +36,14 @@ import {
   setPendingFollowUpDownloads,
   subscribeOfflineDownloads,
 } from '../services/downloadService';
-import { EpisodeItem, OfflineDownloadItem } from '../types/models';
+import { AutoDownloadDelayMinOption, EpisodeItem, OfflineDownloadItem } from '../types/models';
+
+const AUTO_DOWNLOAD_DELAY_OPTIONS: { min: AutoDownloadDelayMinOption; label: string }[] = [
+  { min: 0, label: 'Tức thì' },
+  { min: 5, label: 'Sau 5 phút' },
+  { min: 10, label: 'Sau 10 phút' },
+  { min: 15, label: 'Sau 15 phút' },
+];
 
 export interface OfflineDownloadSheetProps {
   visible: boolean;
@@ -52,6 +59,9 @@ export interface OfflineDownloadSheetProps {
   currentEpisodeId?: number;
   currentServerFileKey?: string;
   episodes?: EpisodeItem[];
+  // [TEMP_TEST_DOWNLOAD_SUGGEST_START]
+  onTestDownloadSuggest?: () => void;
+  // [TEMP_TEST_DOWNLOAD_SUGGEST_END]
 }
 
 export function OfflineDownloadSheet({
@@ -68,6 +78,7 @@ export function OfflineDownloadSheet({
   currentEpisodeId,
   currentServerFileKey,
   episodes: propEpisodes,
+  onTestDownloadSuggest,
 }: OfflineDownloadSheetProps) {
   const insets = useSafeAreaInsets();
   const { width: winWidth, height: winHeight } = useWindowDimensions();
@@ -462,7 +473,13 @@ export function OfflineDownloadSheet({
         <View style={styles.settingRow}>
           <View style={{ flex: 1, paddingRight: 8 }}>
             <Text style={styles.settingTitle}>Tự động tải tập đang xem</Text>
-            <Text style={styles.settingSub}>Tải ngầm tập hiện tại khi mở trình phát</Text>
+            <Text style={styles.settingSub}>
+              {!settings.autoDownloadCurrentOnWatch
+                ? 'Tải ngầm tập hiện tại khi mở trình phát'
+                : (settings.autoDownloadDelayMin ?? 15) === 0
+                  ? 'Hệ thống sẽ tự động tải tập đang xem ngay khi mở'
+                  : `Hệ thống sẽ tự động tải tập đang xem sau ${settings.autoDownloadDelayMin ?? 15} phút`}
+            </Text>
           </View>
           <Switch
             value={settings.autoDownloadCurrentOnWatch}
@@ -474,6 +491,30 @@ export function OfflineDownloadSheet({
             thumbColor="#FFF"
           />
         </View>
+
+        {settings.autoDownloadCurrentOnWatch ? (
+          <View style={{ gap: 6 }}>
+            <View style={styles.presetRow}>
+              {AUTO_DOWNLOAD_DELAY_OPTIONS.map((opt) => {
+                const active = (settings.autoDownloadDelayMin ?? 15) === opt.min;
+                return (
+                  <BouncyButton
+                    key={opt.min}
+                    style={[styles.presetChip, active && styles.presetChipActive]}
+                    onPress={() => {
+                      Haptics.selectionAsync();
+                      void updateSetting('autoDownloadDelayMin', opt.min);
+                    }}
+                  >
+                    <Text style={[styles.presetTxt, active && styles.presetTxtActive]}>
+                      {opt.label}
+                    </Text>
+                  </BouncyButton>
+                );
+              })}
+            </View>
+          </View>
+        ) : null}
 
         <View style={styles.rowDivider} />
 
@@ -551,6 +592,22 @@ export function OfflineDownloadSheet({
           />
         </View>
       </View>
+
+      {/* [TEMP_TEST_DOWNLOAD_SUGGEST_START] */}
+      {onTestDownloadSuggest ? (
+        <BouncyButton
+          activeOpacity={0.82}
+          style={styles.tempTestSuggestBtn}
+          onPress={() => {
+            Haptics.selectionAsync();
+            onTestDownloadSuggest();
+          }}
+        >
+          <Ionicons name="bulb-outline" size={16} color="#FDE047" />
+          <Text style={styles.tempTestSuggestTxt}>[TEST] Hiện Gợi ý tải phim</Text>
+        </BouncyButton>
+      ) : null}
+      {/* [TEMP_TEST_DOWNLOAD_SUGGEST_END] */}
     </ScrollView>
   );
 
@@ -1027,4 +1084,23 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     paddingHorizontal: 10,
   },
+  // [TEMP_TEST_DOWNLOAD_SUGGEST_START]
+  tempTestSuggestBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 14,
+    backgroundColor: 'rgba(250, 204, 21, 0.16)',
+    borderWidth: 1,
+    borderColor: 'rgba(250, 204, 21, 0.45)',
+  },
+  tempTestSuggestTxt: {
+    color: '#FEF08A',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  // [TEMP_TEST_DOWNLOAD_SUGGEST_END]
 });

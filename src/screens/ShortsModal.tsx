@@ -5,7 +5,6 @@ import {
   Easing,
   Image,
   LayoutChangeEvent,
-  Modal,
   NativeScrollEvent,
   NativeSyntheticEvent,
   PanResponder,
@@ -811,6 +810,7 @@ const ShortItemCard = React.memo(function ShortItemCard({
 
   const panX = useRef(new Animated.Value(0)).current;
   const panValRef = useRef<number>(0);
+  const aiSmoothedPanRef = useRef<number>(0);
   const panStartOffsetRef = useRef<number>(0);
   const [isManualPanned, setIsManualPanned] = useState<boolean>(false);
   const isManualPannedRef = useRef<boolean>(false);
@@ -951,6 +951,7 @@ const ShortItemCard = React.memo(function ShortItemCard({
       panX.stopAnimation();
       panX.setValue(0);
       panValRef.current = 0;
+      aiSmoothedPanRef.current = 0;
     }
   }, [isActive, isLandscape, itemWidth, itemHeight, panX, onManualPanLockChange, onScreenLockChange]);
 
@@ -1049,6 +1050,7 @@ const ShortItemCard = React.memo(function ShortItemCard({
         useNativeDriver: true,
       }).start();
       panValRef.current = 0;
+      aiSmoothedPanRef.current = 0;
       isManualPannedRef.current = false;
       setIsManualPanned(false);
       onManualPanLockChange(false);
@@ -1083,9 +1085,6 @@ const ShortItemCard = React.memo(function ShortItemCard({
 
       const isSwitch = transition === 'switch';
       const isCut = transition === 'cut';
-      if (absDelta <= 10 && !isSwitch && !isCut) {
-        return;
-      }
 
       // Far scene-cut jump (> 50% of portrait screen width): cut instantaneously to target without dizzy panning
       if (absDelta > screenW * 0.5) {
@@ -1094,15 +1093,15 @@ const ShortItemCard = React.memo(function ShortItemCard({
           clearTimeout(aiMoveTimerRef.current);
           aiMoveTimerRef.current = null;
         }
+        aiSmoothedPanRef.current = clamped;
         panX.stopAnimation();
         panX.setValue(clamped);
         panValRef.current = clamped;
         return;
       }
 
-      if (absDelta > 18 || isSwitch || isCut) {
-        // deltaPx > 0 shifts video right -> camera view pans LEFT toward left-side character
-        // deltaPx < 0 shifts video left  -> camera view pans RIGHT toward right-side character
+      if (isSwitch || isCut) {
+        aiSmoothedPanRef.current = clamped;
         if (absDelta > 10) {
           setAiMoveDir(deltaPx > 0 ? 'left' : 'right');
           if (aiMoveTimerRef.current) {
@@ -1113,22 +1112,48 @@ const ShortItemCard = React.memo(function ShortItemCard({
             aiMoveTimerRef.current = null;
           }, 950);
         }
+        // Smooth in-frame gimbal curve when target switches/re-acquires within viewport:
+        // - Speaker switch within same shot: 900ms slow cinematic pan
+        // - Moderate cut / re-acquisition: 320ms crisp acquisition
+        const duration = isSwitch ? 900 : 320;
+        const easing = isSwitch ? Easing.inOut(Easing.cubic) : Easing.out(Easing.cubic);
+        Animated.timing(panX, {
+          toValue: clamped,
+          duration,
+          easing,
+          useNativeDriver: true,
+        }).start();
+        return;
       }
 
-      // Smooth in-frame gimbal curve when target stays within or near the vertical viewport:
-      // - Speaker switch within same shot: 900ms slow cinematic pan
-      // - Moderate cut / re-acquisition: 320ms crisp acquisition
-      // - Following same character walking/moving: 540ms smooth glide
-      const duration = isSwitch ? 900 : isCut ? 320 : 540;
-      const easing = isSwitch
-        ? Easing.inOut(Easing.cubic)
-        : isCut
-        ? Easing.out(Easing.cubic)
-        : Easing.out(Easing.quad);
-      Animated.timing(panX, {
-        toValue: clamped,
-        duration,
-        easing,
+      // Continuous tracking: apply EMA low-pass smoothing + velocity-preserving critically damped spring
+      const prevTarget = aiSmoothedPanRef.current;
+      const nextTarget = prevTarget + (clamped - prevTarget) * 0.34;
+      aiSmoothedPanRef.current = nextTarget;
+      const smoothDelta = nextTarget - panValRef.current;
+      if (Math.abs(smoothDelta) <= 2.5) {
+        return;
+      }
+
+      if (Math.abs(smoothDelta) > 12) {
+        setAiMoveDir(smoothDelta > 0 ? 'left' : 'right');
+        if (aiMoveTimerRef.current) {
+          clearTimeout(aiMoveTimerRef.current);
+        }
+        aiMoveTimerRef.current = setTimeout(() => {
+          setAiMoveDir('idle');
+          aiMoveTimerRef.current = null;
+        }, 950);
+      }
+
+      Animated.spring(panX, {
+        toValue: nextTarget,
+        stiffness: 42,
+        damping: 14,
+        mass: 1,
+        overshootClamping: true,
+        restDisplacementThreshold: 0.5,
+        restSpeedThreshold: 0.5,
         useNativeDriver: true,
       }).start();
     },
@@ -1749,7 +1774,7 @@ const ShortItemCard = React.memo(function ShortItemCard({
                 {item.posterUrl ? (
                   <CachedImage
                     source={{ uri: item.posterUrl }}
-                    cacheKey={item.videosId > 0 ? `poster:${item.videosId}` : undefined}
+                    cacheKey={item.videosId > 0 ? `shorts_poster:${item.videosId}` : undefined}
                     style={StyleSheet.absoluteFill}
                     resizeMode="cover"
                     blurRadius={12}
@@ -1759,7 +1784,7 @@ const ShortItemCard = React.memo(function ShortItemCard({
                 )}
                 <View
                   pointerEvents="none"
-                  style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(7, 9, 15, 0.28)' }]}
+                  style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0, 0, 0, 0.28)' }]}
                 />
               </Animated.View>
             ) : null}
@@ -2149,7 +2174,7 @@ const ShortItemCard = React.memo(function ShortItemCard({
                         {showAvatarImage ? (
                           <CachedImage
                             source={{ uri: item.posterUrl }}
-                            cacheKey={item.videosId > 0 ? `poster:${item.videosId}` : undefined}
+                            cacheKey={item.videosId > 0 ? `shorts_poster:${item.videosId}` : undefined}
                             style={styles.lsAvatarThumb}
                             resizeMode="cover"
                             onError={() => setPosterFailed(true)}
@@ -3457,7 +3482,7 @@ function ShortItemPlayerSurface({
           );
         }
       } catch {}
-    }, 170);
+    }, 60);
     return () => clearInterval(timer);
   }, [player, isActive, faceTrackingEnabled, onFaceTrack]);
 
@@ -4067,7 +4092,7 @@ const ShortsPortraitHudOverlay = React.memo(function ShortsPortraitHudOverlay({
               {showAvatarImage ? (
                 <CachedImage
                   source={{ uri: activeItem.posterUrl }}
-                  cacheKey={activeItem.videosId > 0 ? `poster:${activeItem.videosId}` : undefined}
+                  cacheKey={activeItem.videosId > 0 ? `shorts_poster:${activeItem.videosId}` : undefined}
                   style={styles.actionAvatarImg}
                   resizeMode="cover"
                   onError={() => setPosterFailedId(activeItem.id)}
@@ -5231,20 +5256,23 @@ export function ShortsModal({
   if (!visible) return null;
 
   return (
-    <Modal
-      visible={visible}
-      animationType="fade"
-      presentationStyle="fullScreen"
-      statusBarTranslucent
-      supportedOrientations={['portrait', 'landscape-left', 'landscape-right']}
-      onRequestClose={onClose}
-    >
+    <View style={styles.inlineModalHost}>
       <ShortsFeedContent onClose={onClose} onOpenFullMovie={handleOpenFullMovieWrapped} />
-    </Modal>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
+  inlineModalHost: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    zIndex: 45,
+    elevation: 45,
+    backgroundColor: '#000000',
+  },
   rootContainer: {
     flex: 1,
     backgroundColor: '#000000',

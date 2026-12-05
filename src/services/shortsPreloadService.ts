@@ -105,7 +105,7 @@ const listeners = new Set<StatsListener>();
 
 let policy: ShortsPreloadPolicy = {
   enabled: true,
-  preloadCount: 10,
+  preloadCount: 20,
   limitGb: 10,
   allowCellular: false,
 };
