@@ -2,7 +2,6 @@ import React, { useState } from 'react';
 import {
   ActivityIndicator,
   Image,
-  ImageBackground,
   KeyboardAvoidingView,
   Platform,
   ScrollView,
@@ -112,11 +111,12 @@ export function LoginScreen() {
   };
 
   return (
-    <ImageBackground
-      source={require('../../assets/default-poster2.png')}
-      style={styles.bg}
-      resizeMode="cover"
-    >
+    <View style={styles.bg}>
+      <Image
+        source={require('../../assets/default-poster2.png')}
+        style={styles.bgImage}
+        resizeMode="cover"
+      />
       {/* .dva-login-scrim radial red/rose glows & directional gradient */}
       <LinearGradient
         colors={['rgba(229, 9, 20, 0.16)', 'rgba(7, 9, 15, 0.35)', 'rgba(213, 0, 85, 0.14)']}
@@ -319,7 +319,7 @@ export function LoginScreen() {
           await loginWithAuthPayload(payload);
         }}
       />
-    </ImageBackground>
+    </View>
   );
 }
 
@@ -327,6 +327,16 @@ const styles = StyleSheet.create({
   bg: {
     flex: 1,
     backgroundColor: '#07090F',
+    position: 'relative',
+  },
+  bgImage: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    width: '100%',
+    height: '100%',
   },
   flex: {
     flex: 1,

@@ -11,7 +11,6 @@ import {
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import MaskedViewRaw from '@react-native-masked-view/masked-view';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useVideoPlayer, VideoView } from 'expo-video';
 import * as Haptics from 'expo-haptics';
@@ -22,14 +21,6 @@ import { GlassSurface } from './GlassSurface';
 import { CachedImage, LazyImage } from './LazyImage';
 import { HeroInfoSkeletonLayer, useShimmerProgress } from './SkeletonLoaders';
 import { resolvePlayableTrailer } from '../services/trailerService';
-
-const MaskedView = MaskedViewRaw as unknown as React.ComponentType<
-  React.ComponentProps<typeof View> & {
-    maskElement: React.ReactElement;
-    androidRenderingMode?: 'software' | 'hardware';
-    children?: React.ReactNode;
-  }
->;
 
 interface Hero3DCarouselProps {
   items: MovieItem[];
@@ -91,6 +82,7 @@ export function Hero3DCarousel({
   const isBouncingDeckRef = useRef(false);
   const metaTransitionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const metaRevealAnimRef = useRef<Animated.CompositeAnimation | null>(null);
+  const metaTransitionTokenRef = useRef(0);
 
   const activeIndexRef = useRef(0);
   activeIndexRef.current = activeIndex;
@@ -493,6 +485,7 @@ export function Hero3DCarousel({
       metaRevealAnimRef.current = null;
     }
 
+    const token = ++metaTransitionTokenRef.current;
     setHeroMetaTransitioning(true);
     metaSkeletonOpacity.stopAnimation();
     metaRevealProgress.stopAnimation();
@@ -501,6 +494,7 @@ export function Hero3DCarousel({
 
     metaTransitionTimerRef.current = setTimeout(() => {
       metaTransitionTimerRef.current = null;
+      if (metaTransitionTokenRef.current !== token) return;
       const anim = Animated.parallel([
         Animated.timing(metaSkeletonOpacity, {
           toValue: 0,
@@ -510,15 +504,16 @@ export function Hero3DCarousel({
         }),
         Animated.spring(metaRevealProgress, {
           toValue: 1,
-          stiffness: 215,
-          damping: 16,
-          mass: 0.9,
+          stiffness: 225,
+          damping: 12.5,
+          mass: 0.88,
           useNativeDriver: true,
         }),
       ]);
       metaRevealAnimRef.current = anim;
-      anim.start(({ finished }) => {
-        if (finished) {
+      anim.start(() => {
+        if (metaTransitionTokenRef.current === token) {
+          metaSkeletonOpacity.setValue(0);
           setHeroMetaTransitioning(false);
         }
       });
@@ -699,11 +694,16 @@ export function Hero3DCarousel({
       : '';
   const metaTranslateY = metaRevealProgress.interpolate({
     inputRange: [0, 1],
-    outputRange: [10, 0],
+    outputRange: [12, 0],
   });
-  const metaMaskSweepY = metaRevealProgress.interpolate({
+  const metaScale = metaRevealProgress.interpolate({
     inputRange: [0, 1],
-    outputRange: [-18, 0],
+    outputRange: [0.95, 1],
+  });
+  const metaOpacity = metaRevealProgress.interpolate({
+    inputRange: [0, 0.35, 1],
+    outputRange: [0, 1, 1],
+    extrapolate: 'clamp',
   });
   const heroMetaElements = (
     <>
@@ -917,40 +917,19 @@ export function Hero3DCarousel({
           ]}
         >
           <View style={styles.heroMetaWrap}>
-            {heroMetaTransitioning ? (
-              <MaskedView
-                style={styles.heroMetaMaskWrap}
-                maskElement={
-                  <Animated.View
-                    pointerEvents="none"
-                    style={[
-                      StyleSheet.absoluteFill,
-                      { transform: [{ translateY: metaMaskSweepY }] },
-                    ]}
-                  >
-                    <LinearGradient
-                      colors={['#000000', '#000000', 'transparent']}
-                      locations={[0, 0.78, 1]}
-                      style={StyleSheet.absoluteFill}
-                    />
-                  </Animated.View>
-                }
-              >
-                <Animated.View
-                  style={[
-                    styles.heroMetaInnerCol,
-                    {
-                      opacity: metaRevealProgress,
-                      transform: [{ translateY: metaTranslateY }],
-                    },
-                  ]}
-                >
-                  {heroMetaElements}
-                </Animated.View>
-              </MaskedView>
-            ) : (
-              <View style={styles.heroMetaInnerCol}>{heroMetaElements}</View>
-            )}
+            <Animated.View
+              style={[
+                styles.heroMetaInnerCol,
+                heroMetaTransitioning
+                  ? {
+                      opacity: metaOpacity,
+                      transform: [{ translateY: metaTranslateY }, { scale: metaScale }],
+                    }
+                  : null,
+              ]}
+            >
+              {heroMetaElements}
+            </Animated.View>
 
             {heroMetaTransitioning ? (
               <Animated.View
@@ -1233,24 +1212,25 @@ const styles = StyleSheet.create({
     alignItems: 'flex-start',
     gap: 8,
     zIndex: 10,
+    overflow: 'visible',
   },
   infoBodySlot: {
     width: '100%',
     alignItems: 'flex-start',
     gap: 6,
     position: 'relative',
+    overflow: 'visible',
   },
   heroMetaWrap: {
     width: '100%',
     position: 'relative',
-  },
-  heroMetaMaskWrap: {
-    width: '100%',
+    overflow: 'visible',
   },
   heroMetaInnerCol: {
     width: '100%',
     alignItems: 'flex-start',
     gap: 6,
+    overflow: 'visible',
   },
   dockedPosterHitbox: {
     position: 'absolute',

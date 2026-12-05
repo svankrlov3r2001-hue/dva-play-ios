@@ -7,11 +7,13 @@ import {
   LayoutAnimation,
   Linking,
   ScrollView,
+  StyleProp,
   StyleSheet,
   Switch,
   Text,
   TextInput,
   View,
+  ViewStyle,
 } from 'react-native';
 import { Feather, Ionicons } from '@expo/vector-icons';
 import * as FileSystem from 'expo-file-system/legacy';
@@ -2076,9 +2078,12 @@ export function AccountSettingsScreen({
               </BouncyButton>
             ) : null}
 
-            {proxyConfigOpen || proxyCfg.enabled ? (
-              <>
-                {!nativeProxyReady ? (
+            <LiquidCollapsiblePanel
+              expanded={proxyConfigOpen || proxyCfg.enabled}
+              keepMounted={false}
+              innerStyle={styles.inlineSubPanelWrap}
+            >
+              {!nativeProxyReady ? (
                   <View style={styles.proxyNoticeBanner}>
                     <Ionicons name="information-circle-outline" size={16} color="#FDE68A" />
                     <Text style={styles.proxyNoticeTxt}>
@@ -2391,8 +2396,7 @@ export function AccountSettingsScreen({
                     </View>
                   ) : null}
                 </View>
-              </>
-            ) : null}
+            </LiquidCollapsiblePanel>
           </View>
         </GlassSurface>
 
@@ -2456,7 +2460,7 @@ export function AccountSettingsScreen({
             />
           </BouncyButton>
 
-          {changelogOpen ? (
+          <LiquidCollapsiblePanel expanded={changelogOpen} keepMounted={false}>
             <View style={styles.changelogWrap}>
               {loadingChangelog && (!changelogHistory || changelogHistory.length === 0) ? (
                 <View style={styles.changelogLoadingRow}>
@@ -2503,7 +2507,7 @@ export function AccountSettingsScreen({
                 })
               )}
             </View>
-          ) : null}
+          </LiquidCollapsiblePanel>
 
           <View style={styles.insetDivider} />
           <BouncyButton
@@ -2579,23 +2583,184 @@ export function AccountSettingsScreen({
   );
 }
 
-function configureCollapsibleLayout(expanding: boolean) {
+function triggerGentleSiblingLayout(expanding: boolean) {
   LayoutAnimation.configureNext(
     expanding
       ? {
-          duration: 980,
+          duration: 620,
           update: {
             type: LayoutAnimation.Types.spring,
-            springDamping: 0.45,
-            initialVelocity: 0.3,
+            springDamping: 0.68,
+            initialVelocity: 0.15,
           },
         }
       : {
-          duration: 360,
+          duration: 480,
           update: {
-            type: LayoutAnimation.Types.easeInEaseOut,
+            type: LayoutAnimation.Types.spring,
+            springDamping: 0.76,
+            initialVelocity: 0.1,
           },
         }
+  );
+}
+
+function LiquidCollapsiblePanel({
+  expanded,
+  innerStyle,
+  children,
+}: {
+  expanded: boolean;
+  keepMounted?: boolean;
+  outerStyle?: StyleProp<ViewStyle>;
+  innerStyle?: StyleProp<ViewStyle>;
+  children: React.ReactNode;
+}) {
+  const [rendered, setRendered] = useState<boolean>(expanded);
+  const opacity = useRef(new Animated.Value(expanded ? 1 : 0)).current;
+  const scaleX = useRef(new Animated.Value(expanded ? 1 : 0.9)).current;
+  const scaleY = useRef(new Animated.Value(expanded ? 1 : 0.9)).current;
+  const expandedRef = useRef<boolean>(expanded);
+  const prevExpandedRef = useRef<boolean>(expanded);
+  const bounceAnimRef = useRef<Animated.CompositeAnimation | null>(null);
+
+  expandedRef.current = expanded;
+
+  const stopAnim = useCallback(() => {
+    if (bounceAnimRef.current) {
+      bounceAnimRef.current.stop();
+      bounceAnimRef.current = null;
+    }
+    opacity.stopAnimation();
+    scaleX.stopAnimation();
+    scaleY.stopAnimation();
+  }, [opacity, scaleX, scaleY]);
+
+  useEffect(() => {
+    if (prevExpandedRef.current === expanded) return;
+    prevExpandedRef.current = expanded;
+    stopAnim();
+
+    if (expanded) {
+      triggerGentleSiblingLayout(true);
+      setRendered(true);
+      opacity.setValue(0);
+      scaleX.setValue(0.86);
+      scaleY.setValue(0.84);
+
+      const enterAnim = Animated.parallel([
+        Animated.timing(opacity, {
+          toValue: 1,
+          duration: 360,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        }),
+        Animated.sequence([
+          Animated.timing(scaleX, {
+            toValue: 1.028,
+            duration: 320,
+            easing: Easing.bezier(0.34, 1.56, 0.64, 1),
+            useNativeDriver: true,
+          }),
+          Animated.spring(scaleX, {
+            toValue: 1,
+            stiffness: 88,
+            damping: 6.4,
+            mass: 1.25,
+            useNativeDriver: true,
+          }),
+        ]),
+        Animated.sequence([
+          Animated.timing(scaleY, {
+            toValue: 1.03,
+            duration: 320,
+            easing: Easing.bezier(0.34, 1.56, 0.64, 1),
+            useNativeDriver: true,
+          }),
+          Animated.spring(scaleY, {
+            toValue: 1,
+            stiffness: 80,
+            damping: 6.0,
+            mass: 1.3,
+            useNativeDriver: true,
+          }),
+        ]),
+      ]);
+      bounceAnimRef.current = enterAnim;
+      enterAnim.start();
+    } else {
+      const exitAnim = Animated.parallel([
+        Animated.sequence([
+          Animated.delay(60),
+          Animated.timing(opacity, {
+            toValue: 0,
+            duration: 260,
+            easing: Easing.inOut(Easing.cubic),
+            useNativeDriver: true,
+          }),
+        ]),
+        Animated.sequence([
+          Animated.timing(scaleX, {
+            toValue: 1.016,
+            duration: 95,
+            easing: Easing.out(Easing.quad),
+            useNativeDriver: true,
+          }),
+          Animated.timing(scaleX, {
+            toValue: 0.88,
+            duration: 225,
+            easing: Easing.inOut(Easing.cubic),
+            useNativeDriver: true,
+          }),
+        ]),
+        Animated.sequence([
+          Animated.timing(scaleY, {
+            toValue: 1.018,
+            duration: 95,
+            easing: Easing.out(Easing.quad),
+            useNativeDriver: true,
+          }),
+          Animated.timing(scaleY, {
+            toValue: 0.86,
+            duration: 225,
+            easing: Easing.inOut(Easing.cubic),
+            useNativeDriver: true,
+          }),
+        ]),
+      ]);
+      bounceAnimRef.current = exitAnim;
+      exitAnim.start(({ finished }) => {
+        if (finished && !expandedRef.current) {
+          triggerGentleSiblingLayout(false);
+          setRendered(false);
+        }
+      });
+    }
+  }, [expanded, stopAnim, opacity, scaleX, scaleY]);
+
+  useEffect(() => {
+    return () => {
+      stopAnim();
+    };
+  }, [stopAnim]);
+
+  if (!rendered) {
+    return null;
+  }
+
+  return (
+    <Animated.View
+      pointerEvents={expanded ? 'auto' : 'none'}
+      style={[
+        innerStyle,
+        {
+          opacity,
+          transform: [{ scaleX }, { scaleY }],
+        },
+      ]}
+    >
+      {children}
+    </Animated.View>
   );
 }
 
@@ -2623,15 +2788,15 @@ function CollapsibleSettingsGroup({
     if (expanded) {
       Animated.spring(chevronAnim, {
         toValue: 1,
-        stiffness: 170,
-        damping: 10.5,
-        mass: 1,
+        stiffness: 90,
+        damping: 7.2,
+        mass: 1.2,
         useNativeDriver: true,
       }).start();
     } else {
       Animated.timing(chevronAnim, {
         toValue: 0,
-        duration: 320,
+        duration: 480,
         easing: Easing.inOut(Easing.cubic),
         useNativeDriver: true,
       }).start();
@@ -2651,7 +2816,6 @@ function CollapsibleSettingsGroup({
         style={styles.navRow}
         onPress={() => {
           Haptics.selectionAsync();
-          configureCollapsibleLayout(!expanded);
           onToggle();
         }}
       >
@@ -2673,17 +2837,9 @@ function CollapsibleSettingsGroup({
         </Animated.View>
       </BouncyButton>
 
-      <View
-        pointerEvents={expanded ? 'auto' : 'none'}
-        accessibilityElementsHidden={!expanded}
-        importantForAccessibility={expanded ? 'auto' : 'no-hide-descendants'}
-        style={[
-          styles.collapsibleClipOuter,
-          expanded ? null : styles.collapsibleClipCollapsed,
-        ]}
-      >
+      <LiquidCollapsiblePanel expanded={expanded} keepMounted innerStyle={styles.collapsibleInnerPad}>
         <View style={styles.collapsibleInnerWrap}>{children}</View>
-      </View>
+      </LiquidCollapsiblePanel>
     </View>
   );
 }
@@ -2765,22 +2921,22 @@ const styles = StyleSheet.create({
     letterSpacing: -0.2,
     textAlign: 'center',
   },
-  collapsibleClipOuter: {
-    overflow: 'hidden',
-    opacity: 1,
+  collapsibleInnerPad: {
+    overflow: 'visible',
   },
-  collapsibleClipCollapsed: {
-    height: 0,
-    opacity: 0,
+  inlineSubPanelWrap: {
+    gap: 10,
+    paddingTop: 4,
+    overflow: 'visible',
   },
   collapsibleInnerWrap: {
     backgroundColor: 'rgba(255, 255, 255, 0.045)',
-    borderRadius: 22,
+    borderRadius: 26,
     borderWidth: 1,
     borderColor: 'rgba(255, 255, 255, 0.14)',
-    marginHorizontal: 10,
-    marginTop: 4,
-    marginBottom: 8,
+    marginHorizontal: 12,
+    marginTop: 8,
+    marginBottom: 10,
     overflow: 'hidden',
   },
   faceIdSubHeader: {

@@ -781,6 +781,7 @@ function RootAppContent() {
     const next = queuedPlayerParamsRef.current;
     queuedPlayerParamsRef.current = null;
     if (next) {
+      ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.LANDSCAPE).catch(() => {});
       setPlayerParams(next);
       setPlayerPhase('active');
     } else {
@@ -1340,10 +1341,10 @@ function RootAppContent() {
   };
 
   const isFullscreenPlayer = playerPhase !== 'idle' && !pipMinimized;
-  const usePureBlackRoot = isFullscreenPlayer || portraitRevealingFromBlack;
+  const usePureBlackRoot = isFullscreenPlayer || portraitRevealingFromBlack || shortsVisible;
 
   const renderMainContent = () => {
-    const hidePortraitStage = isFullscreenPlayer;
+    const hidePortraitStage = isFullscreenPlayer || shortsVisible;
 
     if (offlineModeActive) {
       return (
@@ -1613,6 +1614,7 @@ function RootAppContent() {
           onOpenFullMovie={({ videosId, streamCode, title, resumeSeconds }) => {
             setShortsVisible(false);
             if (streamCode) {
+              ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.LANDSCAPE).catch(() => {});
               launchPlayerWithCurtain({
                 videosId,
                 streamCode,
@@ -1620,6 +1622,7 @@ function RootAppContent() {
                 initialResumeSec: resumeSeconds && resumeSeconds > 0 ? resumeSeconds : undefined,
               });
             } else if (videosId > 0) {
+              ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {});
               setDetailInstant(false);
               setDetailId(videosId);
             }

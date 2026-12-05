@@ -3,7 +3,6 @@ import {
   Animated,
   AppState,
   Easing,
-  FlatList,
   Image,
   LayoutChangeEvent,
   Modal,
@@ -12,6 +11,7 @@ import {
   PanResponder,
   Platform,
   Pressable,
+  ScrollView,
   StyleProp,
   StyleSheet,
   Text,
@@ -106,6 +106,8 @@ const NEXT_BATCH_COUNT = 15;
 const FETCH_MORE_THRESHOLD = 8;
 const DOUBLE_TAP_DELAY_MS = 230;
 const LANDSCAPE_HUD_HIDE_MS = 4000;
+const LOCAL_PRIME_TIMEOUT_MS = 2200;
+const REMOTE_PRIME_TIMEOUT_MS = 4000;
 const SHORTS_SPEED_OPTIONS = [0.75, 1.0, 1.25, 1.5, 2.0];
 
 function formatClock(sec: number): string {
@@ -636,6 +638,8 @@ interface ShortItemCardProps {
   totalCount: number;
   isActive: boolean;
   isNextUp: boolean;
+  isPrevDown: boolean;
+  scrollY: Animated.Value;
   appForegroundActive: boolean;
   subscribeFeedScrolling: (cb: (scrolling: boolean) => void) => () => void;
   shouldMountPlayer: boolean;
@@ -672,6 +676,8 @@ const ShortItemCard = React.memo(function ShortItemCard({
   totalCount,
   isActive,
   isNextUp,
+  isPrevDown,
+  scrollY,
   appForegroundActive,
   subscribeFeedScrolling,
   shouldMountPlayer,
@@ -776,6 +782,28 @@ const ShortItemCard = React.memo(function ShortItemCard({
     () => (isLandscape ? itemWidth : Math.max(itemWidth, itemHeight * (16 / 9))),
     [isLandscape, itemWidth, itemHeight]
   );
+  const seamGradHeight = useMemo(
+    () => Math.max(110, Math.round(itemHeight * 0.28)),
+    [itemHeight]
+  );
+  const seamOpacity = useMemo(() => {
+    const safeH = Math.max(120, itemHeight);
+    const pageY = index * safeH;
+    const edgeRamp = Math.min(64, Math.max(20, Math.round(safeH * 0.09)));
+    return scrollY.interpolate({
+      inputRange: [
+        pageY - safeH,
+        pageY - edgeRamp,
+        pageY - 2,
+        pageY,
+        pageY + 2,
+        pageY + edgeRamp,
+        pageY + safeH,
+      ],
+      outputRange: [1, 1, 0, 0, 0, 1, 1],
+      extrapolate: 'clamp',
+    });
+  }, [scrollY, index, itemHeight]);
   const maxPanX = useMemo(
     () => (isLandscape ? 0 : Math.max(0, (videoWidth - itemWidth) / 2)),
     [isLandscape, videoWidth, itemWidth]
@@ -1649,6 +1677,7 @@ const ShortItemCard = React.memo(function ShortItemCard({
                 index={index}
                 isActive={isActive}
                 isNextUp={isNextUp}
+                isPrevDown={isPrevDown}
                 appForegroundActive={appForegroundActive}
                 isMuted={isMuted}
                 isLandscape={isLandscape}
@@ -1726,7 +1755,7 @@ const ShortItemCard = React.memo(function ShortItemCard({
                     blurRadius={12}
                   />
                 ) : (
-                  <View style={[StyleSheet.absoluteFill, { backgroundColor: '#0A0D16' }]} />
+                  <View style={[StyleSheet.absoluteFill, { backgroundColor: '#000000' }]} />
                 )}
                 <View
                   pointerEvents="none"
@@ -1737,6 +1766,46 @@ const ShortItemCard = React.memo(function ShortItemCard({
           </Animated.View>
         </Pressable>
       </View>
+
+      {/* Seam-blending top & bottom linear gradients shown strictly while dragging/scrolling between clips */}
+      {index > 0 ? (
+        <Animated.View
+          pointerEvents="none"
+          style={[styles.seamTopGrad, { height: seamGradHeight, opacity: seamOpacity }]}
+        >
+          <LinearGradient
+            colors={[
+              'rgba(0, 0, 0, 1)',
+              'rgba(0, 0, 0, 0.96)',
+              'rgba(0, 0, 0, 0.72)',
+              'rgba(0, 0, 0, 0.34)',
+              'rgba(0, 0, 0, 0.1)',
+              'rgba(0, 0, 0, 0)',
+            ]}
+            locations={[0, 0.22, 0.48, 0.72, 0.88, 1]}
+            style={StyleSheet.absoluteFill}
+          />
+        </Animated.View>
+      ) : null}
+      {index < totalCount - 1 ? (
+        <Animated.View
+          pointerEvents="none"
+          style={[styles.seamBottomGrad, { height: seamGradHeight, opacity: seamOpacity }]}
+        >
+          <LinearGradient
+            colors={[
+              'rgba(0, 0, 0, 0)',
+              'rgba(0, 0, 0, 0.1)',
+              'rgba(0, 0, 0, 0.34)',
+              'rgba(0, 0, 0, 0.72)',
+              'rgba(0, 0, 0, 0.96)',
+              'rgba(0, 0, 0, 1)',
+            ]}
+            locations={[0, 0.12, 0.28, 0.52, 0.78, 1]}
+            style={StyleSheet.absoluteFill}
+          />
+        </Animated.View>
+      ) : null}
 
       {/* Buffering Skeleton Play Indicator (matching iOS PlayerModal) */}
       {isActive && isBuffering && !userPaused && (!isLandscape || !landscapeHudVisible) ? (
@@ -2462,6 +2531,7 @@ interface ShortItemPlayerSurfaceProps {
   index: number;
   isActive: boolean;
   isNextUp: boolean;
+  isPrevDown: boolean;
   appForegroundActive: boolean;
   isMuted: boolean;
   isLandscape: boolean;
@@ -2507,6 +2577,7 @@ function ShortItemPlayerSurface({
   index,
   isActive,
   isNextUp,
+  isPrevDown,
   appForegroundActive,
   isMuted,
   isLandscape,
@@ -2539,6 +2610,11 @@ function ShortItemPlayerSurface({
   isActiveRef.current = isActive;
   const isNextUpRef = useRef<boolean>(isNextUp);
   isNextUpRef.current = isNextUp;
+  const isPrevDownRef = useRef<boolean>(isPrevDown);
+  isPrevDownRef.current = isPrevDown;
+  const shouldWarmupFrame = !isActive && (isNextUp || isPrevDown);
+  const shouldWarmupFrameRef = useRef<boolean>(shouldWarmupFrame);
+  shouldWarmupFrameRef.current = shouldWarmupFrame;
   const appForegroundActiveRef = useRef<boolean>(appForegroundActive);
   appForegroundActiveRef.current = appForegroundActive;
   const isMutedRef = useRef<boolean>(isMuted);
@@ -2566,6 +2642,8 @@ function ShortItemPlayerSurface({
   const isPrimingRef = useRef(false);
   const hasPrimedKeyRef = useRef<string>('');
   const primeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const primeStaggerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const primePostSeekBaselineRef = useRef<number | null>(null);
   const initialLocalSource = useMemo(() => getPreloadedShortSync(item), [item]);
   const [resolvedSource, setResolvedSource] = useState<ResolvedShortPlaybackSource>(() => {
     if (initialLocalSource) return initialLocalSource;
@@ -2589,9 +2667,14 @@ function ShortItemPlayerSurface({
       firstFrameReportedRef.current = false;
       isPrimingRef.current = false;
       hasPrimedKeyRef.current = '';
+      primePostSeekBaselineRef.current = null;
       if (primeTimerRef.current) {
         clearTimeout(primeTimerRef.current);
         primeTimerRef.current = null;
+      }
+      if (primeStaggerTimerRef.current) {
+        clearTimeout(primeStaggerTimerRef.current);
+        primeStaggerTimerRef.current = null;
       }
       onFirstFrameReadyChangeRef.current(false);
       if (localSync) {
@@ -2676,7 +2759,7 @@ function ShortItemPlayerSurface({
   }, [resolvedSource]);
 
   const player = useVideoPlayer(source, (p) => {
-    p.timeUpdateEventInterval = 0.2;
+    p.timeUpdateEventInterval = 0.1;
     p.keepScreenOnWhilePlaying = true;
     p.staysActiveInBackground = false;
     p.showNowPlayingNotification = false;
@@ -2689,6 +2772,7 @@ function ShortItemPlayerSurface({
     };
   });
 
+  const handlePlayerReadyToPlayRef = useRef<() => void>(() => {});
   const prevSourceKeyRef = useRef<string>(`${resolvedSource.mode}|${source.uri}`);
   const activatedAtRef = useRef<number>(Date.now());
   useEffect(() => {
@@ -2704,9 +2788,14 @@ function ShortItemPlayerSurface({
     firstFrameReportedRef.current = false;
     isPrimingRef.current = false;
     hasPrimedKeyRef.current = '';
+    primePostSeekBaselineRef.current = null;
     if (primeTimerRef.current) {
       clearTimeout(primeTimerRef.current);
       primeTimerRef.current = null;
+    }
+    if (primeStaggerTimerRef.current) {
+      clearTimeout(primeStaggerTimerRef.current);
+      primeStaggerTimerRef.current = null;
     }
     pendingSeekRef.current = null;
     onFirstFrameReadyChangeRef.current(false);
@@ -2719,6 +2808,9 @@ function ShortItemPlayerSurface({
         isTrimmedRef.current = resolvedSource.mode !== 'remote_full';
         trimmedBaseSecRef.current = resolvedSource.actualStartSec;
         trimmedDurationRef.current = resolvedSource.durationSec;
+        if (player.status === 'readyToPlay') {
+          handlePlayerReadyToPlayRef.current();
+        }
       })
       .catch(() => {
         if (sourceGenRef.current === gen) {
@@ -2741,7 +2833,12 @@ function ShortItemPlayerSurface({
       clearTimeout(primeTimerRef.current);
       primeTimerRef.current = null;
     }
+    if (primeStaggerTimerRef.current) {
+      clearTimeout(primeStaggerTimerRef.current);
+      primeStaggerTimerRef.current = null;
+    }
     isPrimingRef.current = false;
+    primePostSeekBaselineRef.current = null;
     try {
       player.staysActiveInBackground = false;
       player.showNowPlayingNotification = false;
@@ -2761,16 +2858,23 @@ function ShortItemPlayerSurface({
   }, []);
 
   const finishMicroPrime = useCallback(
-    (pauseAfterPrime: boolean) => {
+    (pauseAfterPrime: boolean, frameConfirmed: boolean) => {
       if (primeTimerRef.current) {
         clearTimeout(primeTimerRef.current);
         primeTimerRef.current = null;
       }
+      if (primeStaggerTimerRef.current) {
+        clearTimeout(primeStaggerTimerRef.current);
+        primeStaggerTimerRef.current = null;
+      }
       if (!isPrimingRef.current) return;
       isPrimingRef.current = false;
-      hasPrimedKeyRef.current = prevSourceKeyRef.current;
-      if (isTrimmedRef.current || !pendingSeekRef.current) {
-        markFirstFrameReady();
+      primePostSeekBaselineRef.current = null;
+      if (frameConfirmed) {
+        hasPrimedKeyRef.current = prevSourceKeyRef.current;
+        if (isTrimmedRef.current || !pendingSeekRef.current) {
+          markFirstFrameReady();
+        }
       }
       if (pauseAfterPrime && !isActiveRef.current) {
         try {
@@ -2783,10 +2887,10 @@ function ShortItemPlayerSurface({
     [player, markFirstFrameReady]
   );
 
-  const startMicroPrimeIfEligible = useCallback(() => {
+  const executeMicroPrimeNow = useCallback(() => {
     if (
       isActiveRef.current ||
-      !isNextUpRef.current ||
+      !shouldWarmupFrameRef.current ||
       !appForegroundActiveRef.current ||
       AppState.currentState !== 'active' ||
       replacingGenRef.current !== 0 ||
@@ -2797,6 +2901,7 @@ function ShortItemPlayerSurface({
       return;
     }
     isPrimingRef.current = true;
+    primePostSeekBaselineRef.current = null;
     try {
       player.staysActiveInBackground = false;
       player.showNowPlayingNotification = false;
@@ -2806,20 +2911,47 @@ function ShortItemPlayerSurface({
       if (primeTimerRef.current) {
         clearTimeout(primeTimerRef.current);
       }
+      const timeoutMs = isTrimmedRef.current ? LOCAL_PRIME_TIMEOUT_MS : REMOTE_PRIME_TIMEOUT_MS;
       primeTimerRef.current = setTimeout(() => {
-        finishMicroPrime(true);
-      }, 180);
+        finishMicroPrime(true, false);
+      }, timeoutMs);
     } catch {
       isPrimingRef.current = false;
     }
   }, [player, finishMicroPrime]);
+
+  const startMicroPrimeIfEligible = useCallback(() => {
+    if (
+      isActiveRef.current ||
+      !shouldWarmupFrameRef.current ||
+      !appForegroundActiveRef.current ||
+      AppState.currentState !== 'active' ||
+      replacingGenRef.current !== 0 ||
+      isPrimingRef.current ||
+      firstFrameReportedRef.current ||
+      hasPrimedKeyRef.current === prevSourceKeyRef.current
+    ) {
+      return;
+    }
+    if (isPrevDownRef.current && !isNextUpRef.current) {
+      if (primeStaggerTimerRef.current) {
+        clearTimeout(primeStaggerTimerRef.current);
+      }
+      primeStaggerTimerRef.current = setTimeout(() => {
+        primeStaggerTimerRef.current = null;
+        executeMicroPrimeNow();
+      }, 180);
+      return;
+    }
+    executeMicroPrimeNow();
+  }, [executeMicroPrimeNow]);
 
   const handleNativeFirstFrameRender = useCallback(() => {
     if (replacingGenRef.current !== 0) return;
     if (isTrimmedRef.current || !pendingSeekRef.current) {
       markFirstFrameReady();
       if (isPrimingRef.current && !isActiveRef.current) {
-        finishMicroPrime(true);
+        finishMicroPrime(true, true);
       }
     }
   }, [markFirstFrameReady, finishMicroPrime]);
@@ -2880,6 +3012,88 @@ function ShortItemPlayerSurface({
     pausePlayerImmediately,
   ]);
 
+  const handlePlayerReadyToPlay = useCallback(() => {
+    if (replacingGenRef.current !== 0) return;
+    onBufferingChangeRef.current(false);
+
+    if (isTrimmedRef.current) {
+      const rawDur = Number(player.duration || 0);
+      if (!windowValidatedRef.current) {
+        windowValidatedRef.current = true;
+        const maxSaneTrimDur = Math.max(90, trimmedDurationRef.current + 30);
+        const resolvedDur =
+          rawDur > 5 && rawDur <= maxSaneTrimDur ? rawDur : trimmedDurationRef.current;
+        const base = trimmedBaseSecRef.current;
+        onWindowResolvedRef.current(base, base + resolvedDur);
+        seenKeysRef.current.add(item.id);
+      }
+
+      if (!initialSeekDoneRef.current) {
+        initialSeekDoneRef.current = true;
+        try {
+          player.currentTime = 0;
+          onTimeUpdateRef.current(trimmedBaseSecRef.current);
+        } catch {}
+      }
+    } else {
+      // Validate 30s/60s window against actual video duration
+      const dur = Number(player.duration || 0);
+      if (dur > 0 && !windowValidatedRef.current) {
+        windowValidatedRef.current = true;
+        const validated = pickNonOverlappingWindow(
+          item.fileKey,
+          dur,
+          item.startSec,
+          usedWindowsRef.current,
+          item.clipDurationSec || 60
+        );
+        onWindowResolvedRef.current(validated.startSec, validated.endSec);
+        seenKeysRef.current.add(
+          `${item.fileKey}|${validated.startSec}|${Math.max(20, Math.round(validated.endSec - validated.startSec))}`
+        );
+      }
+
+      // Initial seek into the start of the window for instant playback
+      if (!initialSeekDoneRef.current) {
+        initialSeekDoneRef.current = true;
+        const targetStart = windowStartRef.current;
+        pendingSeekRef.current = { targetSec: targetStart, expiresAt: Date.now() + 4500 };
+        try {
+          player.currentTime = targetStart;
+          onTimeUpdateRef.current(targetStart);
+        } catch {}
+      }
+    }
+
+    try {
+      if (canPlayNow()) {
+        player.staysActiveInBackground = false;
+        player.showNowPlayingNotification = false;
+        player.muted = isMutedRef.current;
+        player.volume = isMutedRef.current ? 0 : 1;
+        player.play();
+      } else {
+        pausePlayerImmediately();
+        startMicroPrimeIfEligible();
+      }
+    } catch {}
+  }, [
+    player,
+    item.id,
+    item.fileKey,
+    item.startSec,
+    item.clipDurationSec,
+    windowStartRef,
+    windowValidatedRef,
+    initialSeekDoneRef,
+    usedWindowsRef,
+    seenKeysRef,
+    canPlayNow,
+    pausePlayerImmediately,
+    startMicroPrimeIfEligible,
+  ]);
+  handlePlayerReadyToPlayRef.current = handlePlayerReadyToPlay;
+
   // Listen to AVPlayer status, playing state, and time updates
   useEffect(() => {
     const statusSub = player.addListener('statusChange', (ev) => {
@@ -2888,69 +3102,7 @@ function ShortItemPlayerSurface({
       if (ev.status === 'loading') {
         onBufferingChangeRef.current(true);
       } else if (ev.status === 'readyToPlay') {
-        onBufferingChangeRef.current(false);
-
-        if (isTrimmedRef.current) {
-          const rawDur = Number(player.duration || 0);
-          if (!windowValidatedRef.current) {
-            windowValidatedRef.current = true;
-            const maxSaneTrimDur = Math.max(90, trimmedDurationRef.current + 30);
-            const resolvedDur =
-              rawDur > 5 && rawDur <= maxSaneTrimDur ? rawDur : trimmedDurationRef.current;
-            const base = trimmedBaseSecRef.current;
-            onWindowResolvedRef.current(base, base + resolvedDur);
-            seenKeysRef.current.add(item.id);
-          }
-
-          if (!initialSeekDoneRef.current) {
-            initialSeekDoneRef.current = true;
-            try {
-              player.currentTime = 0;
-              onTimeUpdateRef.current(trimmedBaseSecRef.current);
-            } catch {}
-          }
-        } else {
-          // Validate 30s/60s window against actual video duration
-          const dur = Number(player.duration || 0);
-          if (dur > 0 && !windowValidatedRef.current) {
-            windowValidatedRef.current = true;
-            const validated = pickNonOverlappingWindow(
-              item.fileKey,
-              dur,
-              item.startSec,
-              usedWindowsRef.current,
-              item.clipDurationSec || 60
-            );
-            onWindowResolvedRef.current(validated.startSec, validated.endSec);
-            seenKeysRef.current.add(
-              `${item.fileKey}|${validated.startSec}|${Math.max(20, Math.round(validated.endSec - validated.startSec))}`
-            );
-          }
-
-          // Initial seek into the start of the window for instant playback
-          if (!initialSeekDoneRef.current) {
-            initialSeekDoneRef.current = true;
-            const targetStart = windowStartRef.current;
-            pendingSeekRef.current = { targetSec: targetStart, expiresAt: Date.now() + 4500 };
-            try {
-              player.currentTime = targetStart;
-              onTimeUpdateRef.current(targetStart);
-            } catch {}
-          }
-        }
-
-        try {
-          if (canPlayNow()) {
-            player.staysActiveInBackground = false;
-            player.showNowPlayingNotification = false;
-            player.muted = isMutedRef.current;
-            player.volume = isMutedRef.current ? 0 : 1;
-            player.play();
-          } else {
-            pausePlayerImmediately();
-            startMicroPrimeIfEligible();
-          }
-        } catch {}
+        handlePlayerReadyToPlay();
       } else if (ev.status === 'error') {
         if (isTrimmedRef.current && item.videoUrl) {
           isTrimmedRef.current = false;
@@ -2978,6 +3130,9 @@ function ShortItemPlayerSurface({
             .then(() => {
               if (sourceGenRef.current === gen) {
                 replacingGenRef.current = 0;
+                if (player.status === 'readyToPlay') {
+                  handlePlayerReadyToPlayRef.current();
+                }
               }
             })
             .catch(() => {
@@ -3018,13 +3173,24 @@ function ShortItemPlayerSurface({
         if (pendingSeek !== null) {
           if (Math.abs(t - pendingSeek.targetSec) <= 2.2 || Date.now() > pendingSeek.expiresAt) {
             pendingSeekRef.current = null;
-          } else {
-            return;
+            if (!isTrimmedRef.current) {
+              primePostSeekBaselineRef.current = t;
+            }
           }
+          return;
         }
-        if (isTrimmedRef.current ? rawT > 0.04 : Math.abs(t - windowStartRef.current) <= 2.2) {
-          markFirstFrameReady();
-          finishMicroPrime(true);
+        if (isTrimmedRef.current) {
+          if (rawT >= 0.04) {
+            markFirstFrameReady();
+            finishMicroPrime(true, true);
+          }
+        } else {
+          if (primePostSeekBaselineRef.current === null) {
+            primePostSeekBaselineRef.current = t;
+          } else if (t - primePostSeekBaselineRef.current >= 0.05) {
+            markFirstFrameReady();
+            finishMicroPrime(true, true);
+          }
         }
         return;
       }
@@ -3081,6 +3247,10 @@ function ShortItemPlayerSurface({
       }
     });
 
+    if (replacingGenRef.current === 0 && player.status === 'readyToPlay' && !initialSeekDoneRef.current) {
+      handlePlayerReadyToPlay();
+    }
+
     return () => {
       statusSub.remove();
       playingSub.remove();
@@ -3090,37 +3260,32 @@ function ShortItemPlayerSurface({
   }, [
     player,
     index,
-    item.id,
-    item.fileKey,
+    item.videoUrl,
     item.startSec,
     item.clipDurationSec,
-    item.videoUrl,
     windowStartRef,
     windowEndRef,
     windowValidatedRef,
     initialSeekDoneRef,
     autoAdvancedRef,
     isScrubbingRef,
-    usedWindowsRef,
-    seenKeysRef,
-    canPlayNow,
+    handlePlayerReadyToPlay,
     pausePlayerImmediately,
     markFirstFrameReady,
     finishMicroPrime,
-    startMicroPrimeIfEligible,
   ]);
 
-  // Silent micro-prime when card is positioned immediately next in vertical deck
+  // Silent micro-prime when card is positioned immediately next (+1) or previous (-1) in vertical deck
   useEffect(() => {
-    if (!isActive && isNextUp && appForegroundActive && player.status === 'readyToPlay') {
+    if (!isActive && (isNextUp || isPrevDown) && appForegroundActive && player.status === 'readyToPlay') {
       startMicroPrimeIfEligible();
     }
     return () => {
-      if (!isActiveRef.current && !isNextUpRef.current) {
-        finishMicroPrime(true);
+      if (!isActiveRef.current && !shouldWarmupFrameRef.current) {
+        finishMicroPrime(true, false);
       }
     };
-  }, [isActive, isNextUp, appForegroundActive, player, startMicroPrimeIfEligible, finishMicroPrime]);
+  }, [isActive, isNextUp, isPrevDown, appForegroundActive, player, startMicroPrimeIfEligible, finishMicroPrime]);
 
   // Sync active/inactive & foreground transitions immediately without rewinding on mute toggles
   useEffect(() => {
@@ -3138,6 +3303,10 @@ function ShortItemPlayerSurface({
       if (primeTimerRef.current) {
         clearTimeout(primeTimerRef.current);
         primeTimerRef.current = null;
+      }
+      if (primeStaggerTimerRef.current) {
+        clearTimeout(primeStaggerTimerRef.current);
+        primeStaggerTimerRef.current = null;
       }
       if (isPrimingRef.current) {
         isPrimingRef.current = false;
@@ -3306,6 +3475,10 @@ function ShortItemPlayerSurface({
         clearTimeout(primeTimerRef.current);
         primeTimerRef.current = null;
       }
+      if (primeStaggerTimerRef.current) {
+        clearTimeout(primeStaggerTimerRef.current);
+        primeStaggerTimerRef.current = null;
+      }
       isPrimingRef.current = false;
       try {
         (player as any)?.setDvaFaceTracking?.(false);
@@ -3323,6 +3496,7 @@ function ShortItemPlayerSurface({
       contrastEnhance={contrastEnhance}
       nativeControls={false}
       allowsPictureInPicture={false}
+      allowsVideoFrameAnalysis={false}
       onFirstFrameRender={handleNativeFirstFrameRender}
     />
   );
@@ -4195,7 +4369,16 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
   );
   const [activeOnlineNotice, setActiveOnlineNotice] = useState<boolean>(false);
 
-  const flatListRef = useRef<FlatList<ShortClipItem> | null>(null);
+  const scrollViewRef = useRef<React.ComponentRef<typeof Animated.ScrollView> | null>(null);
+  const scrollY = useRef(new Animated.Value(0)).current;
+  const handleNativeScroll = useMemo(
+    () =>
+      Animated.event(
+        [{ nativeEvent: { contentOffset: { y: scrollY } } }],
+        { useNativeDriver: true }
+      ),
+    [scrollY]
+  );
   const activeIndexRef = useRef<number>(0);
   activeIndexRef.current = activeIndex;
   const itemsRef = useRef<ShortClipItem[]>(items);
@@ -4207,6 +4390,10 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
   const prevScreenHeightRef = useRef<number>(screenHeight);
   const rotateUnlockTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const rotateSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const rotateStageOpacity = useRef(new Animated.Value(1)).current;
+  const pendingOrientationTargetRef = useRef<'landscape' | 'portrait' | null>(null);
+  const rotationRevealTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const rotationFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrollSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fetchingMoreRef = useRef<boolean>(false);
   const seenKeysRef = useRef<Set<string>>(new Set());
@@ -4365,6 +4552,8 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
       if (rotateUnlockTimerRef.current) clearTimeout(rotateUnlockTimerRef.current);
       if (rotateSettleTimerRef.current) clearTimeout(rotateSettleTimerRef.current);
+      if (rotationRevealTimerRef.current) clearTimeout(rotationRevealTimerRef.current);
+      if (rotationFallbackTimerRef.current) clearTimeout(rotationFallbackTimerRef.current);
       if (scrollSettleTimerRef.current) clearTimeout(scrollSettleTimerRef.current);
       if (programmaticIndexTimerRef.current) clearTimeout(programmaticIndexTimerRef.current);
     };
@@ -4481,19 +4670,20 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
         lockedRotationIndexRef.current !== null
           ? lockedRotationIndexRef.current
           : activeIndexRef.current;
-      if (!items.length || !flatListRef.current) return;
+      if (!items.length || !scrollViewRef.current) return;
       const pageH = heightOverride && heightOverride > 0 ? heightOverride : screenHeight;
       if (pageH <= 0) return;
       const idx = Math.max(0, Math.min(items.length - 1, targetIdx));
       const targetOffset = idx * pageH;
       try {
-        flatListRef.current.scrollToOffset({ offset: targetOffset, animated: false });
+        scrollViewRef.current.scrollTo({ y: targetOffset, animated: false });
+        scrollY.setValue(targetOffset);
       } catch {}
     },
-    [items.length, screenHeight]
+    [items.length, screenHeight, scrollY]
   );
 
-  // Detect screenHeight orientation transitions before paint and keep FlatList pinned to activeIndex
+  // Detect screenHeight orientation transitions before paint and keep ScrollView pinned to activeIndex
   useLayoutEffect(() => {
     if (Math.abs(screenHeight - prevScreenHeightRef.current) > 2) {
       prevScreenHeightRef.current = screenHeight;
@@ -4503,7 +4693,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
   }, [screenHeight, lockRotationAtCurrentIndex, snapListToLockedIndex]);
 
   useEffect(() => {
-    if (!items.length || !flatListRef.current || screenHeight <= 0) return;
+    if (!items.length || !scrollViewRef.current || screenHeight <= 0) return;
     if (lockedRotationIndexRef.current === null && !isRotatingRef.current) return;
     snapListToLockedIndex(screenHeight);
     const rafId = requestAnimationFrame(() => {
@@ -4528,25 +4718,96 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
     }
   }, [isLandscape]);
 
+  const completeOrientationReveal = useCallback(
+    (targetLandscape: boolean) => {
+      if (rotationRevealTimerRef.current) {
+        clearTimeout(rotationRevealTimerRef.current);
+        rotationRevealTimerRef.current = null;
+      }
+      if (rotationFallbackTimerRef.current) {
+        clearTimeout(rotationFallbackTimerRef.current);
+        rotationFallbackTimerRef.current = null;
+      }
+      if (pendingOrientationTargetRef.current === null) return;
+      pendingOrientationTargetRef.current = null;
+      setIsLandscape(targetLandscape);
+      snapListToLockedIndex(screenHeight);
+      rotateStageOpacity.stopAnimation();
+      Animated.timing(rotateStageOpacity, {
+        toValue: 1,
+        duration: 240,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }).start();
+    },
+    [rotateStageOpacity, screenHeight, snapListToLockedIndex]
+  );
+  const completeOrientationRevealRef = useRef(completeOrientationReveal);
+  completeOrientationRevealRef.current = completeOrientationReveal;
+
+  useEffect(() => {
+    const pending = pendingOrientationTargetRef.current;
+    if (!pending) return;
+    const matched =
+      pending === 'landscape' ? screenWidth > screenHeight : screenHeight > screenWidth;
+    if (!matched) return;
+    const targetLandscape = pending === 'landscape';
+    snapListToLockedIndex(screenHeight);
+    if (rotationFallbackTimerRef.current) {
+      clearTimeout(rotationFallbackTimerRef.current);
+      rotationFallbackTimerRef.current = null;
+    }
+    if (rotationRevealTimerRef.current) {
+      clearTimeout(rotationRevealTimerRef.current);
+    }
+    rotationRevealTimerRef.current = setTimeout(() => {
+      rotationRevealTimerRef.current = null;
+      snapListToLockedIndex(screenHeight);
+      completeOrientationRevealRef.current(targetLandscape);
+    }, 130);
+  }, [screenWidth, screenHeight, snapListToLockedIndex]);
+
   const handleToggleLandscape = useCallback(() => {
+    if (pendingOrientationTargetRef.current !== null) return;
+    const targetLandscape = !isLandscape;
+    pendingOrientationTargetRef.current = targetLandscape ? 'landscape' : 'portrait';
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     setIsManualPanLocked(false);
     setIsLandscapeScreenLocked(false);
     // Lock activeIndex changes while orientation dimensions transition so AVPlayer never remounts
-    lockRotationAtCurrentIndex(1200);
+    lockRotationAtCurrentIndex(1600);
 
-    setIsLandscape((prev) => {
-      const next = !prev;
-      if (next) {
-        ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.LANDSCAPE_RIGHT).catch(
-          () => {}
-        );
-      } else {
-        ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {});
+    if (rotationRevealTimerRef.current) {
+      clearTimeout(rotationRevealTimerRef.current);
+      rotationRevealTimerRef.current = null;
+    }
+    if (rotationFallbackTimerRef.current) {
+      clearTimeout(rotationFallbackTimerRef.current);
+      rotationFallbackTimerRef.current = null;
+    }
+
+    rotateStageOpacity.stopAnimation();
+    Animated.timing(rotateStageOpacity, {
+      toValue: 0,
+      duration: 150,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    }).start(() => {
+      if (pendingOrientationTargetRef.current !== (targetLandscape ? 'landscape' : 'portrait')) {
+        return;
       }
-      return next;
+      setIsLandscape(targetLandscape);
+      ScreenOrientation.lockAsync(
+        targetLandscape
+          ? ScreenOrientation.OrientationLock.LANDSCAPE_RIGHT
+          : ScreenOrientation.OrientationLock.PORTRAIT_UP
+      ).catch(() => {});
+      rotationFallbackTimerRef.current = setTimeout(() => {
+        rotationFallbackTimerRef.current = null;
+        completeOrientationRevealRef.current(targetLandscape);
+      }, 720);
     });
-  }, [lockRotationAtCurrentIndex]);
+  }, [isLandscape, lockRotationAtCurrentIndex, rotateStageOpacity]);
 
   const handleToggleLandscapeFillMode = useCallback(() => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
@@ -4605,7 +4866,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
       setIsLandscapeScreenLocked(false);
       markFeedScrolling(520);
       try {
-        flatListRef.current?.scrollToIndex({ index: targetIdx, animated: true });
+        scrollViewRef.current?.scrollTo({ y: targetIdx * screenHeight, animated: true });
         if (programmaticIndexTimerRef.current) {
           clearTimeout(programmaticIndexTimerRef.current);
         }
@@ -4617,7 +4878,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
         commitActiveIndex(targetIdx);
       }
     },
-    [items.length, showToast, markFeedScrolling, commitActiveIndex]
+    [items.length, screenHeight, showToast, markFeedScrolling, commitActiveIndex]
   );
 
   const handleAutoAdvance = useCallback(
@@ -4629,7 +4890,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
         setIsManualPanLocked(false);
         markFeedScrolling(520);
         try {
-          flatListRef.current?.scrollToIndex({ index: nextIndex, animated: true });
+          scrollViewRef.current?.scrollTo({ y: nextIndex * screenHeight, animated: true });
           if (programmaticIndexTimerRef.current) {
             clearTimeout(programmaticIndexTimerRef.current);
           }
@@ -4642,7 +4903,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
         }
       }
     },
-    [items.length, markFeedScrolling, commitActiveIndex]
+    [items.length, screenHeight, markFeedScrolling, commitActiveIndex]
   );
 
   const handleCloseClean = useCallback(() => {
@@ -4655,7 +4916,11 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
 
   const handleOpenFullMovieClean = useCallback(
     (clip: ShortClipItem, currentTimeSec: number) => {
-      ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {});
+      // Only restore portrait if opening MovieDetailScreen (no streamCode);
+      // PlayerModal is strictly landscape-only so never force PORTRAIT_UP before handing off.
+      if (!clip.streamCode) {
+        ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {});
+      }
       setShortsOnlineStreamingActive(false);
       commitEvictedShortsOnModalClose();
       clearShortsCache().catch(() => {});
@@ -4744,88 +5009,17 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
     }
   }, [snapListToLockedIndex, screenHeight]);
 
-  const getItemLayout = useCallback(
-    (_data: ArrayLike<ShortClipItem> | null | undefined, index: number) => ({
-      length: screenHeight,
-      offset: screenHeight * index,
-      index,
-    }),
-    [screenHeight]
-  );
-
-  // Mount up to 3 AVPlayers: activeIndex - 1, activeIndex, activeIndex + 1
-  const renderItem = useCallback(
-    ({ item, index }: { item: ShortClipItem; index: number }) => (
-      <ShortItemCard
-        item={item}
-        index={index}
-        totalCount={items.length}
-        isActive={index === activeIndex}
-        isNextUp={index === activeIndex + 1}
-        appForegroundActive={appForegroundActive}
-        subscribeFeedScrolling={subscribeFeedScrolling}
-        shouldMountPlayer={index >= activeIndex - 1 && index <= activeIndex + 1}
-        itemWidth={screenWidth}
-        itemHeight={screenHeight}
-        isLandscape={isLandscape}
-        landscapeFillMode={landscapeFillMode}
-        isMuted={isMuted}
-        subLang={subLang}
-        aiGimbalEnabled={aiGimbalEnabled}
-        usedWindowsRef={usedWindowsRef}
-        seenKeysRef={seenKeysRef}
-        activeCardControlRef={activeCardControlRef}
-        onActiveTelemetry={emitActiveTelemetry}
-        onToggleMute={handleToggleMute}
-        onSelectSubLang={handleSelectSubLang}
-        onToggleAiGimbal={handleToggleAiGimbal}
-        onToggleLandscape={handleToggleLandscape}
-        onToggleLandscapeFillMode={handleToggleLandscapeFillMode}
-        onManualPanLockChange={handleManualPanLockChange}
-        onScreenLockChange={handleScreenLockChange}
-        onNavigateClip={handleNavigateClip}
-        onAutoAdvance={handleAutoAdvance}
-        onClose={handleCloseClean}
-        onOpenFullMovie={handleOpenFullMovieClean}
-        onWishlistChanged={handleWishlistChanged}
-        onShowToast={showToast}
-        onActiveSourceOnlineChange={handleActiveSourceOnlineChange}
-      />
-    ),
-    [
-      activeIndex,
-      appForegroundActive,
-      subscribeFeedScrolling,
-      items.length,
-      screenWidth,
-      screenHeight,
-      isLandscape,
-      landscapeFillMode,
-      isMuted,
-      subLang,
-      aiGimbalEnabled,
-      emitActiveTelemetry,
-      handleToggleMute,
-      handleSelectSubLang,
-      handleToggleAiGimbal,
-      handleToggleLandscape,
-      handleToggleLandscapeFillMode,
-      handleManualPanLockChange,
-      handleScreenLockChange,
-      handleNavigateClip,
-      handleAutoAdvance,
-      handleCloseClean,
-      handleOpenFullMovieClean,
-      handleWishlistChanged,
-      showToast,
-      handleActiveSourceOnlineChange,
-    ]
-  );
+  const windowStartIdx = Math.max(0, activeIndex - 2);
+  const windowEndIdx = items.length > 0 ? Math.min(items.length - 1, activeIndex + 2) : -1;
+  const topSpacerHeight = windowStartIdx * screenHeight;
+  const bottomSpacerHeight =
+    windowEndIdx >= 0 ? Math.max(0, items.length - 1 - windowEndIdx) * screenHeight : 0;
 
   return (
     <View style={styles.rootContainer}>
       <StatusBar style="light" hidden={isLandscape} />
 
+      <Animated.View style={[styles.rotateStageWrap, { opacity: rotateStageOpacity }]}>
       {loadingInitial ? (
         <ShortsLoadingSkeleton onClose={handleCloseClean} />
       ) : loadError && items.length === 0 ? (
@@ -4847,28 +5041,76 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
           </ShortsGlass>
         </View>
       ) : (
-        <FlatList
-          ref={flatListRef}
-          data={items}
-          keyExtractor={(item) => item.id}
-          renderItem={renderItem}
+        <Animated.ScrollView
+          ref={scrollViewRef}
+          style={styles.feedScrollView}
+          contentContainerStyle={styles.feedScrollContent}
           pagingEnabled
           decelerationRate="fast"
           showsVerticalScrollIndicator={false}
           scrollEnabled={!isManualPanLocked && !isLandscapeScreenLocked}
-          windowSize={3}
-          initialNumToRender={2}
-          maxToRenderPerBatch={1}
-          removeClippedSubviews={false}
-          getItemLayout={getItemLayout}
+          scrollEventThrottle={16}
+          onScroll={handleNativeScroll}
           onLayout={handleFlatListLayout}
           onContentSizeChange={handleFlatListContentSizeChange}
           onScrollBeginDrag={handleFlatListScrollBeginDrag}
           onScrollEndDrag={handleFlatListScrollEndDrag}
           onMomentumScrollEnd={handleMomentumScrollEnd}
-          onScrollToIndexFailed={() => {}}
-          extraData={`${activeIndex}-${appForegroundActive}-${items.length}-${isLandscape}-${landscapeFillMode}-${isMuted}-${subLang}-${aiGimbalEnabled}`}
-        />
+        >
+          <View
+            key="__shorts_top_spacer__"
+            style={{ width: screenWidth, height: topSpacerHeight, backgroundColor: '#000000' }}
+          />
+          {windowEndIdx >= windowStartIdx
+            ? items.slice(windowStartIdx, windowEndIdx + 1).map((item, offset) => {
+                const index = windowStartIdx + offset;
+                return (
+                  <ShortItemCard
+                    key={item.id}
+                    item={item}
+                    index={index}
+                    totalCount={items.length}
+                    isActive={index === activeIndex}
+                    isNextUp={index === activeIndex + 1}
+                    isPrevDown={index === activeIndex - 1}
+                    scrollY={scrollY}
+                    appForegroundActive={appForegroundActive}
+                    subscribeFeedScrolling={subscribeFeedScrolling}
+                    shouldMountPlayer={index >= activeIndex - 1 && index <= activeIndex + 1}
+                    itemWidth={screenWidth}
+                    itemHeight={screenHeight}
+                    isLandscape={isLandscape}
+                    landscapeFillMode={landscapeFillMode}
+                    isMuted={isMuted}
+                    subLang={subLang}
+                    aiGimbalEnabled={aiGimbalEnabled}
+                    usedWindowsRef={usedWindowsRef}
+                    seenKeysRef={seenKeysRef}
+                    activeCardControlRef={activeCardControlRef}
+                    onActiveTelemetry={emitActiveTelemetry}
+                    onToggleMute={handleToggleMute}
+                    onSelectSubLang={handleSelectSubLang}
+                    onToggleAiGimbal={handleToggleAiGimbal}
+                    onToggleLandscape={handleToggleLandscape}
+                    onToggleLandscapeFillMode={handleToggleLandscapeFillMode}
+                    onManualPanLockChange={handleManualPanLockChange}
+                    onScreenLockChange={handleScreenLockChange}
+                    onNavigateClip={handleNavigateClip}
+                    onAutoAdvance={handleAutoAdvance}
+                    onClose={handleCloseClean}
+                    onOpenFullMovie={handleOpenFullMovieClean}
+                    onWishlistChanged={handleWishlistChanged}
+                    onShowToast={showToast}
+                    onActiveSourceOnlineChange={handleActiveSourceOnlineChange}
+                  />
+                );
+              })
+            : null}
+          <View
+            key="__shorts_bottom_spacer__"
+            style={{ width: screenWidth, height: bottomSpacerHeight, backgroundColor: '#000000' }}
+          />
+        </Animated.ScrollView>
       )}
 
       {/* Fixed Portrait HUD Overlay (Top Bar, Right Column, MaskedView Bottom Info + Seek Bar) */}
@@ -4927,6 +5169,7 @@ function ShortsFeedContent({ onClose, onOpenFullMovie }: ShortsFeedContentProps)
           </ShortsGlass>
         </View>
       ) : null}
+      </Animated.View>
     </View>
   );
 }
@@ -4937,16 +5180,35 @@ export function ShortsModal({
   onOpenFullMovie,
 }: ShortsModalProps): React.JSX.Element | null {
   const wasVisibleRef = useRef<boolean>(false);
+  const skipPortraitRestoreRef = useRef<boolean>(false);
+
+  const handleOpenFullMovieWrapped = useCallback(
+    (params: {
+      videosId: number;
+      streamCode?: string;
+      title: string;
+      resumeSeconds?: number;
+    }) => {
+      if (params.streamCode) {
+        skipPortraitRestoreRef.current = true;
+      }
+      onOpenFullMovie(params);
+    },
+    [onOpenFullMovie]
+  );
 
   useEffect(() => {
     if (visible) {
       wasVisibleRef.current = true;
+      skipPortraitRestoreRef.current = false;
     } else if (wasVisibleRef.current) {
       wasVisibleRef.current = false;
       setNativeVideoPlaybackActive(false);
       setShortsOnlineStreamingActive(false);
       commitEvictedShortsOnModalClose();
-      ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {});
+      if (!skipPortraitRestoreRef.current) {
+        ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {});
+      }
       clearShortsCache().catch(() => {});
     }
   }, [visible]);
@@ -4958,7 +5220,9 @@ export function ShortsModal({
         setNativeVideoPlaybackActive(false);
         setShortsOnlineStreamingActive(false);
         commitEvictedShortsOnModalClose();
-        ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {});
+        if (!skipPortraitRestoreRef.current) {
+          ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {});
+        }
         clearShortsCache().catch(() => {});
       }
     };
@@ -4975,7 +5239,7 @@ export function ShortsModal({
       supportedOrientations={['portrait', 'landscape-left', 'landscape-right']}
       onRequestClose={onClose}
     >
-      <ShortsFeedContent onClose={onClose} onOpenFullMovie={onOpenFullMovie} />
+      <ShortsFeedContent onClose={onClose} onOpenFullMovie={handleOpenFullMovieWrapped} />
     </Modal>
   );
 }
@@ -4983,6 +5247,17 @@ export function ShortsModal({
 const styles = StyleSheet.create({
   rootContainer: {
     flex: 1,
+    backgroundColor: '#000000',
+  },
+  rotateStageWrap: {
+    flex: 1,
+    backgroundColor: '#000000',
+  },
+  feedScrollView: {
+    flex: 1,
+    backgroundColor: '#000000',
+  },
+  feedScrollContent: {
     backgroundColor: '#000000',
   },
   skeletonRoot: {
@@ -5028,6 +5303,20 @@ const styles = StyleSheet.create({
   videoCanvas: {
     backgroundColor: '#000000',
     overflow: 'hidden',
+  },
+  seamTopGrad: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    zIndex: 6,
+  },
+  seamBottomGrad: {
+    position: 'absolute',
+    bottom: 0,
+    left: 0,
+    right: 0,
+    zIndex: 6,
   },
   centerOverlay: {
     position: 'absolute',
